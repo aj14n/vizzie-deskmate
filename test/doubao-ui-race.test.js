@@ -1,0 +1,1442 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+import ts from 'typescript';
+import { updateFeedback, updateIssue } from '../src/components/connector-update-feedback.js';
+import { hasNewerRelease, parseConnectorCatalog, releaseFeed } from '../src/doubao-updates.js';
+import { readUpdateInteractions } from '../src/doubao-update-interactions.js';
+import { doubaoReplies, latestTurnOutcome } from '../bridge/doubao-reply.js';
+
+const source = fs.readFileSync(new URL('../src/components/DoubaoApp.svelte', import.meta.url), 'utf8').match(/<script lang="ts">([\s\S]*?)<\/script>/)[1];
+const ast = ts.createSourceFile('DoubaoApp.ts', source, ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS);
+const tested = [
+  'cancel', 'submit', 'openChat', 'registerChatView', 'changePermissionMode', 'teamSkills', 'skillReady', 'checkReleases', 'pair',
+  'canvasStatusLabel', 'permissionOptionLabel', 'togglePanel', 'applyPanelState', 'native', 'permission', 'connectEvents', 'receive', 'rememberEvents',
+  'boundRecovery', 'recoverUpdate', 'copyUpdateHelp',
+  'setLocalIssue', 'clearVerifiedRecovery', 'decodeUpdate', 'noteUpdateDelay', 'readConnectorUpdate', 'updateConnector', 'useMigrationHelper', 'validateCapabilities', 'recordInstalled',
+  'readCapabilities', 'hasUnloadedTeamSkills', 'syncInstalled', 'refreshConnection', 'refreshTeamOnReturn',
+  'readKnowledge', 'updateKnowledge', 'shouldRefreshTeamOnReturn', 'blockChangedAccount', 'teamGuidance', 'connect',
+  'showEvents', 'eventState', 'stopSynchronization', 'synchronizeEvents', 'historyWithEvents', 'mergeHistory',
+];
+const functions = ast.statements
+  .filter(node => ts.isFunctionDeclaration(node) && tested.includes(node.name?.text))
+  .map(node => node.getText(ast)).join('\n');
+const compiled = ts.transpileModule(functions, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+const lifecycle = ast.statements
+  .filter(node => ts.isExpressionStatement(node) && ts.isCallExpression(node.expression) &&
+    ['onMount', 'onDestroy'].includes(node.expression.expression.getText(ast)))
+  .map(node => node.getText(ast)).join('\n');
+
+function view(overrides = {}) {
+  let finish, sent;
+  const requestSent = new Promise(resolve => sent = resolve);
+  const context = vm.createContext({
+    chatId: 'A', view: 'chat',
+    drafts: { A: { prompt: 'task', attachments: [] }, B: { prompt: '', attachments: [] } },
+    model: 'sol', effort: 'medium', skill: '', savedPermissionMode: 'ask_always',
+    capabilities: { models: [], preferred: { model: 'sol', effort: 'medium' } },
+    viewGeneration: 0, openingChat: '', executionOpen: {}, eventCache: new Map(), save: () => {},
+    selection: null, fileIndex: undefined,
+    inventoryRevision: 0, readingInventory: 0, refreshing: false, teamRefreshPending: false, teamInstallPending: false,
+    teamReturnTimer: undefined, teamConfig: null, knowledge: null, knowledgeRevision: 0, checkingKnowledge: false, knowledgeNotice: '', knowledgeUpdating: false, teamVersion: '',
+    updateRevision: 0, updateRead: undefined, updateNotice: '', statusUnavailableSince: 0,
+    repairFor: undefined, copiedFor: undefined, actionBusy: false, actionIssue: '', helperFailed: false, copyMessage: '', copiedUpdateHelp: '已复制，发给豆包工作 Agent 修复',
+    storageOpened: false, catalogMessage: '', connectorAhead: false,
+    updateFeedback, updateIssue, document: { hidden: false },
+    reviewedCatalog: true, recoveryVersion: '0.2.15', releases: { connector: { version: '0.2.15' } },
+    releaseFeed, parseConnectorCatalog, checkingReleases: false, releaseError: false,
+    catalogRequest: undefined, catalogPairing: undefined, checkedAt: 0, updateInterval: 1800000, updateRetryInterval: 60000,
+    submittingUpdate: false, awaitingUpdateReceipt: false, updating: false, verifyingUpdate: false, offlineWithoutCatalog: false, updater: 'unknown', downloadingHelper: false,
+    connectorUpdate: { phase: 'idle' }, installed: { connector: '' }, migrationHint: '', migrationTarget: '', hasNewerRelease, executorProtocol: 4,
+    reconnect: null, showView: async () => {}, recoveryNeeded: false,
+    socket: null, WebSocket: { OPEN: 1 }, socketGeneration: 0, token: 'local', syncRun: undefined,
+    disposed: false, connection: 'online', synchronization: 'synced', chats: [], minimized: true, latestTurnOutcome,
+    AbortSignal, AbortController, setTimeout, clearTimeout, syncReadTimeout: 5000,
+    sending: false, canSend: true, state: 'running', error: '',
+    makeId: () => 'request', snapshot: async () => ({ pageId: 'page-a' }),
+    refreshHistory: async () => {}, scrollToLatest: async () => {}, effortLabels: {},
+    fail: error => { throw error; },
+    api: () => new Promise(resolve => { finish = resolve; sent(); }),
+    ...overrides,
+  });
+  for (const [name, get] of [
+    ['connected', () => context.connection === 'online'],
+    ['synchronized', () => context.connected && context.synchronization === 'synced'],
+    ['updating', () => context.submittingUpdate || context.awaitingUpdateReceipt || ['preparing', 'waiting', 'installing'].includes(context.connectorUpdate.phase)],
+  ]) Object.defineProperty(context, name, { get });
+  vm.runInContext(compiled, context);
+  if (Object.hasOwn(overrides, 'connect')) context.connect = overrides.connect;
+  return { context, requestSent, respond: () => finish({}) };
+}
+
+test('canvas status needs a successful write and permission labels preserve custom scope', () => {
+  const { context: panel } = view({ livePermissionLabels: { allow_once: '本次允许', allow_always: '始终允许' } });
+  for (const status of ['verified', 'mixed']) assert.equal(panel.canvasStatusLabel(status), '画布已修改');
+  for (const status of ['uncertain', null]) assert.equal(panel.canvasStatusLabel(status), '');
+  assert.equal(panel.permissionOptionLabel({ kind: 'allow_once', name: 'Allow once' }), '本次允许');
+  const scoped = '仅允许在当前文件夹中读取';
+  assert.equal(panel.permissionOptionLabel({ kind: 'allow_always', name: scoped }), scoped);
+});
+
+const settled = () => new Promise(resolve => setImmediate(resolve));
+const event = (seq, kind, data = {}, requestId = 'turn-a') => ({ seq, at: seq, kind, data, requestId });
+const user = event(1, 'user', { text: 'First turn' });
+const started = event(2, 'started');
+const done = event(3, 'finished', { state: 'done' });
+const row = (id, seq, state, latestOutcome = null) => ({ id, seq, state, updatedAt: seq, title: id, latestOutcome });
+const outcome = { requestId: 'turn-a', reply: 'done', canvas: null };
+
+const liveCapabilities = () => ({ models: [], preferred: { model: 'sol', effort: 'medium' }, version: '0.2.14', connected: true, canvas: { protocol: 4 } });
+
+function reconnectingPanel(read, readCapabilities = liveCapabilities) {
+  const sent = [], native = [], timers = new Map();
+  let timerId = 0;
+  class Socket {
+    static OPEN = 1;
+    readyState = 1;
+    send(data) { sent.push({ socket: this, ...JSON.parse(data) }); }
+    close() { this.readyState = 3; this.onclose?.(); }
+    message(payload) { this.onmessage({ data: JSON.stringify(payload) }); }
+    event(chatId, value) { this.message({ type: 'event', chatId, event: value }); }
+  }
+  const { context } = view({
+    WebSocket: Socket, reconnect: null, receiptLookup: undefined, executorReceiptLookup: 1,
+    connection: 'reconnecting', synchronization: 'syncing',
+    chats: [row('A', 2, 'running')], events: [user, started],
+    api(route, body, signal) {
+      assert.equal(body, undefined, 'recovery must use only reads');
+      if (route === '/capabilities') return readCapabilities();
+      if (route === '/connector-update') return { phase: 'idle', updateProtocol: 2 };
+      return read(route, signal);
+    },
+    syncInstalled() {}, registerTarget() {}, sendNative: message => native.push(message),
+    showView: async next => { context.view = next; }, fail: e => { context.error = e.message; },
+    AbortController,
+    setTimeout(fn, delay) { timers.set(++timerId, { fn, delay }); return timerId; },
+    clearTimeout(id) { timers.delete(id); },
+  });
+  context.rememberEvents('A', [user, started]);
+  context.connectEvents();
+  return {
+    context, sent, native, ws: context.socket,
+    delays: () => [...timers.values()].map(timer => timer.delay),
+    async advance(delay) {
+      const match = [...timers].find(([, timer]) => timer.delay === delay);
+      assert.ok(match, `expected ${delay} ms timer`);
+      timers.delete(match[0]);
+      match[1].fn();
+      await settled();
+    },
+  };
+}
+
+test('each update issue offers its own recovery and unclassified receipts never imply a permission problem', () => {
+  const expected = {
+    access_denied: 'releases', network: 'retry', release_changed: 'catalog', package_invalid: 'retry',
+    package_pending: 'catalog', doubao_login: 'login', disk_full: 'storage', restored: 'retry', repair: 'copy', interrupted: 'retry',
+    local_problem: 'copy', policy_blocked: 'copy', uninstalled: 'copy',
+  };
+  for (const [issue, action] of Object.entries(expected)) assert.equal(updateFeedback({ issue }, () => true).action, action);
+  assert.equal(updateFeedback({ issue: 'access_denied' }, () => true).label, '查看发布页');
+  assert.equal(updateFeedback({ issue: 'disk_full' }, () => false).action, 'retry');
+  assert.match(updateFeedback({ issue: 'disk_full', missingBytes: 1048577 }, () => true).message, /2 MB/);
+  assert.doesNotMatch(updateFeedback({ issue: 'disk_full', missingBytes: -8 }, () => true).message, /MB/);
+  assert.equal(updateFeedback({ issue: 'package_invalid', failureCount: 2 }, () => true).action, 'copy');
+  assert.equal(updateFeedback({ issue: 'restored', failureCount: 2 }, () => true).action, 'copy');
+  for (const issue of ['doubao_login', 'network', 'disk_full', 'policy_blocked', 'access_denied']) {
+    assert.equal(updateFeedback({ issue, failureCount: 3 }, () => true).action, expected[issue]);
+  }
+  assert.equal(updateIssue({ error: '更新未完成，已恢复之前的连接器，可以重试。' }), 'restored');
+  assert.equal(updateIssue({ issue: 'unknown', error: '403 access denied at a proxy' }), 'local_problem');
+  assert.equal(updateIssue({ error: '下载没有完成。' }), 'local_problem');
+});
+
+function updateAccessPanel(issue = 'access_denied') {
+  const calls = [], opened = [];
+  let receipt = { phase: 'failed', version: '0.2.15', attemptId: 'attempt-a', issue };
+  const { context } = view({
+    connectorUpdate: { ...receipt }, updater: 'available',
+    openUpdateDestination: async key => { opened.push(key); },
+    async api(route, body) {
+      assert.equal(route, '/connector-update');
+      if (body) { calls.push(JSON.parse(JSON.stringify(body))); receipt = { phase: 'preparing', version: body.version }; }
+      return { ...receipt, updateProtocol: 2 };
+    },
+  });
+  return { context, calls, opened, change: next => { receipt = { ...receipt, ...next }; } };
+}
+
+test('opening the release page never submits an update or sends local details', async () => {
+  const { context, calls, opened } = updateAccessPanel();
+  await context.recoverUpdate('releases', 'access_denied');
+  assert.deepEqual(opened, ['releases']);
+  assert.deepEqual(calls, []);
+});
+
+test('a package received outside the current panel can be selected without an earlier permission visit', async () => {
+  const { context, calls } = updateAccessPanel();
+  context.downloadMigrationHelper = async (version, options) => {
+    assert.equal(version, '0.2.15'); assert.equal(options.selectArchive, true); return '更新助手.command';
+  };
+  await context.recoverUpdate('helper', 'access_denied');
+  assert.match(context.migrationHint, /更新助手.command/);
+  assert.deepEqual(calls, []);
+});
+
+test('Doubao sign-in requires an explicit click and a matching receipt', async () => {
+  const { context, calls } = updateAccessPanel('doubao_login');
+  await context.readConnectorUpdate();
+  assert.deepEqual(calls, []);
+  await context.recoverUpdate('login', 'doubao_login');
+  assert.deepEqual(calls, [{ version: '0.2.15', recovery: { issue: 'doubao_login', attemptId: 'attempt-a' } }]);
+});
+
+test('a replaced login receipt cannot retry a different attempt', async () => {
+  const { context, calls, change } = updateAccessPanel('doubao_login');
+  await context.readConnectorUpdate();
+  change({attemptId: 'next-attempt'});
+  await context.recoverUpdate('login', 'doubao_login');
+  assert.deepEqual(calls, []);
+});
+
+test('copying repair instructions passes only bounded context and displays an acknowledgment', async () => {
+  let copied;
+  const { context } = view({
+    connectorUpdate: { phase: 'failed', version: '0.2.15', error: '/private/path-should-not-leak', attemptId: 'local-only' },
+    installed: { connector: '0.2.13' }, helperFailed: true,
+    copyRepairInstruction: async data => { copied = JSON.parse(JSON.stringify(data)); },
+  });
+  await context.recoverUpdate('copy', 'repair');
+  assert.deepEqual(copied, { currentVersion: '0.2.13', targetVersion: '0.2.15', phase: 'migration', issue: 'repair' });
+  assert.equal(context.copyMessage, '已复制，发给豆包工作 Agent 修复');
+});
+
+test('checking a retired recommendation or an unpublished package does not submit the stale version', async () => {
+  for (const [issue, releases] of [['release_changed', {}], ['release_changed', { connector: {version:'0.2.16'} }], ['package_pending', { connector: {version:'0.2.15'} }]]) {
+    const { context, calls } = updateAccessPanel(issue);
+    context.releases = releases;
+    context.checkReleases = async () => true;
+    await context.recoverUpdate('catalog', issue);
+    assert.deepEqual(calls, []);
+  }
+});
+
+const releaseCatalog = { connector: {
+  version: '0.2.16',
+  url: 'https://github.com/aj14n/vizzie-deskmate/releases/download/v0.2.16/vizzie-deskmate-doubao-0.2.16.zip',
+  sha256: 'a'.repeat(64), commit: 'b'.repeat(40), size: 1024,
+} };
+const rateLimited = () => Object.assign(Error('rate limited'), { code: 'rate_limited' });
+const waitForAbort = signal => new Promise((_, reject) => {
+  signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+});
+
+test('only detected rate limits use the paired connector release route', async () => {
+  for (const [token, failure, expectedReads] of [
+    ['local', rateLimited(), 1],
+    ['', rateLimited(), 0],
+    ['local', Error('network failure'), 0],
+    ['local', undefined, 0],
+  ]) {
+    const calls = [];
+    const { context } = view({
+      token,
+      fetchCatalog: async (feed, signal) => {
+        assert.equal(feed, releaseFeed);
+        assert.equal(signal.aborted, false);
+        if (failure) throw failure;
+        return {};
+      },
+      api: async (route, body, signal) => {
+        calls.push(route);
+        assert.equal(body, undefined);
+        assert.equal(signal.aborted, false);
+        return releaseCatalog;
+      },
+    });
+    await context.checkReleases();
+    assert.deepEqual(calls, expectedReads ? ['/connector-release'] : []);
+    assert.equal(context.releases.connector?.version, expectedReads ? '0.2.16' : undefined);
+    assert.equal(context.releaseError, !!failure && !expectedReads);
+  }
+});
+
+test('empty or malformed paired release data replaces stale recommendations and refreshes are throttled', async () => {
+  let calls = 0, now = 1000000;
+  const { context } = view({
+    Date: { now: () => now },
+    fetchCatalog: async () => { throw rateLimited(); },
+    api: async () => ++calls === 1 ? {} : { connector: { ...releaseCatalog.connector, size: 0 } },
+  });
+  assert.equal(await context.checkReleases(), true);
+  assert.equal(context.releases.connector, undefined);
+  await Promise.all([context.checkReleases(), context.checkReleases(true)]);
+  assert.equal(calls, 1);
+  now += context.updateRetryInterval;
+  assert.equal(await context.checkReleases(true), false);
+  assert.equal(calls, 2);
+  assert.equal(context.releases.connector, undefined);
+  assert.equal(context.releaseError, true);
+});
+
+test('a healthy paired release check can finish after the browser deadline', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let rejectBrowser, completeFallback, fallbackSignal;
+  const { context } = view({
+    fetchCatalog: () => new Promise((_, reject) => { rejectBrowser = reject; }),
+    api: (route, body, signal) => {
+      fallbackSignal = signal;
+      return new Promise(resolve => { completeFallback = resolve; });
+    },
+  });
+  const pending = context.checkReleases();
+  t.mock.timers.tick(4900);
+  rejectBrowser(rateLimited());
+  await settled();
+  t.mock.timers.tick(9000);
+  assert.equal(fallbackSignal.aborted, false);
+  completeFallback(releaseCatalog);
+  assert.equal(await pending, true);
+  assert.deepEqual(context.releases, releaseCatalog);
+  t.mock.timers.tick(12000);
+  assert.equal(fallbackSignal.aborted, false, 'a completed query clears its active timer');
+});
+
+test('release queries have bounded browser and paired stages', async t => {
+  for (const fallback of [false, true]) {
+    await t.test(fallback ? 'paired fallback' : 'browser query', async t => {
+      t.mock.timers.enable({ apis: ['setTimeout'] });
+      let rejectBrowser, activeSignal;
+      const { context } = view({
+        fetchCatalog: (_, signal) => {
+          activeSignal = signal;
+          if (!fallback) return waitForAbort(signal);
+          return new Promise((_, reject) => { rejectBrowser = reject; });
+        },
+        api: (route, body, signal) => {
+          activeSignal = signal;
+          return waitForAbort(signal);
+        },
+      });
+      const pending = context.checkReleases();
+      t.mock.timers.tick(4999);
+      assert.equal(activeSignal.aborted, false);
+      if (fallback) {
+        rejectBrowser(rateLimited());
+        await settled();
+        t.mock.timers.tick(11999);
+        assert.equal(activeSignal.aborted, false);
+      }
+      t.mock.timers.tick(1);
+      assert.equal(activeSignal.aborted, true);
+      assert.equal(await pending, false);
+      assert.equal(context.releaseError, true);
+      assert.equal(context.checkingReleases, false);
+    });
+  }
+});
+
+test('unmount aborts a pending paired release check without applying an error or result', async () => {
+  const cleanup = [];
+  let fallbackSignal;
+  const { context } = view({
+    onMount: mount => cleanup.push(mount()),
+    onDestroy: destroy => cleanup.push(destroy),
+    window: { addEventListener() {}, removeEventListener() {} },
+    setInterval() {}, clearInterval() {},
+    sendNative() {}, nativeInitId: 'fixture', snapshots: new Map(),
+    fetchCatalog: async () => { throw rateLimited(); },
+    api: (route, body, signal) => {
+      fallbackSignal = signal;
+      return waitForAbort(signal);
+    },
+  });
+  vm.runInContext(lifecycle, context);
+  const pending = context.checkReleases();
+  await settled();
+  for (const dispose of cleanup) dispose();
+  assert.equal(fallbackSignal.aborted, true);
+  await pending;
+  assert.equal(context.releaseError, false);
+  assert.equal(context.releases.connector?.version, '0.2.15');
+});
+
+test('a late connector release result cannot update a different pairing', async () => {
+  let complete, fallbackSignal, attempt = 0;
+  const { context } = view({
+    tokenDraft: 'replacement', connecting: false,
+    async connect() { assert.equal(fallbackSignal.aborted, true); },
+    fetchCatalog: async () => { if (++attempt === 1) throw rateLimited(); return {}; },
+    api: (route, body, signal) => {
+      fallbackSignal = signal;
+      return new Promise(resolve => { complete = resolve; });
+    },
+  });
+  const pending = context.checkReleases();
+  await settled();
+  await context.pair();
+  complete(releaseCatalog);
+  await pending;
+  assert.equal(context.releases.connector, undefined);
+  assert.equal(context.releaseError, false);
+});
+
+test('a release withdrawn during the updater capability check is never submitted', async () => {
+  let complete;
+  const calls = [];
+  const { context } = view({
+    api: (route, body) => {
+      calls.push({ route, body });
+      return new Promise(resolve => { complete = resolve; });
+    },
+  });
+  const pending = context.updateConnector('0.2.15');
+  context.releases = {};
+  complete({ phase: 'idle', updateProtocol: 2 });
+  await pending;
+  assert.deepEqual(calls, [{ route: '/connector-update', body: undefined }]);
+});
+
+test('updating from settings works during a turn without accessing the chat or selection', async () => {
+  const calls = [];
+  let state = { phase: 'idle' };
+  const { context } = view({
+    view: 'settings', chatId: '', selection: null, drafts: {}, state: 'running',
+    async api(route, body) {
+      assert.equal(route, '/connector-update');
+      calls.push(body ? { ...body } : 'GET');
+      if (body) state = { phase: 'waiting', version: body.version };
+      return { ...state, updateProtocol: 2 };
+    },
+  });
+  await Promise.all([context.updateConnector('0.2.15'), context.updateConnector('0.2.15')]);
+  await settled();
+  assert.deepEqual(calls, ['GET', { version: '0.2.15' }, 'GET']);
+  assert.equal(context.view, 'settings');
+  assert.equal(context.connectorUpdate.phase, 'waiting');
+  state = { phase: 'failed', version: '0.2.15', error: '下载失败，请重试。' };
+  await context.readConnectorUpdate();
+  assert.equal(context.connectorUpdate.error, state.error);
+  await context.updateConnector('0.2.15');
+  assert.equal(context.connectorUpdate.phase, 'waiting');
+});
+
+test('a paired connector with an older download protocol uses the helper after any active job ends', async () => {
+  for (const phase of ['idle', 'failed', 'waiting', 'installing']) {
+    const downloads = [];
+    const {context} = view({
+      installed: { connector: '0.2.14' },
+      async api(route, body) {
+        assert.equal(route, '/connector-update');
+        assert.equal(body, undefined);
+        return {phase, version: '0.2.14'};
+      },
+      downloadMigrationHelper: async version => { downloads.push(version); return '更新助手'; },
+    });
+    await context.updateConnector('0.2.15');
+    assert.equal(context.updater, 'legacy');
+    assert.deepEqual(downloads, ['waiting', 'installing'].includes(phase) ? [] : ['0.2.15']);
+  }
+});
+
+test('an older updater with a different status shape uses only the helper', async () => {
+  const downloads = [];
+  const { context } = view({
+    async api(route, body) {
+      assert.equal(route, '/connector-update');
+      assert.equal(body, undefined);
+      return { ready: true };
+    },
+    downloadMigrationHelper: async version => { downloads.push(version); return '更新助手'; },
+  });
+  await context.updateConnector('0.2.15');
+  assert.equal(context.updater, 'legacy');
+  assert.deepEqual(downloads, ['0.2.15']);
+});
+
+test('only a known paired legacy connector switches an update click to the migration helper', async () => {
+  for (const [installed, status, support] of [['0.2.13', 404, 'legacy'], ['0.2.13', 401, 'unknown'], ['', 404, 'unknown']]) {
+    const downloads = [];
+    const { context } = view({
+      installed: { connector: installed }, connection: 'incompatible', canSend: false,
+      async api(route, body) {
+        assert.equal(route, '/connector-update');
+        assert.equal(body, undefined);
+        throw Object.assign(Error('unavailable'), { status });
+      },
+      downloadMigrationHelper: async version => { downloads.push(version); return '更新助手'; },
+    });
+    await context.updateConnector('0.2.15');
+    assert.equal(context.updater, support);
+    assert.deepEqual(downloads, support === 'legacy' ? ['0.2.15'] : []);
+  }
+});
+
+test('upgrade settings recover only unresolved prompts in actually waiting tasks, including legacy summaries', async () => {
+  const routes = [];
+  let resumed = false;
+  const api = async route => {
+    routes.push(route);
+    if (route === '/chats') return [
+      { id: 'old', title: '继续任务', updatedAt: 3, state: resumed ? 'running' : 'waiting_permission' },
+      { id: 'waiting', updatedAt: 5, state: 'waiting_input', seq: 5 },
+      { id: 'busy', state: 'running' }, { id: 'finished', state: 'done' },
+    ];
+    if (route.includes('/old/')) return { seq: 3, state: 'waiting_permission', events: [
+      user, event(2, 'permission', { id: 'p', tool: { title: '写入文档' }, options: [{ optionId: 'once' }] }),
+    ] };
+    return { seq: 5, state: 'waiting_input', events: [
+      user, event(2, 'question', { id: 'answered' }), event(3, 'question_resolved', { id: 'answered', action: 'cancel' }),
+      event(4, 'question', { id: 'still-waiting' }),
+    ] };
+  };
+  const first = await readUpdateInteractions(api, [], undefined);
+  assert.deepEqual(first.map(t => [t.id, t.permissions.map(p => p.id), t.questions.map(q => q.id)]), [
+    ['old', ['p'], []], ['waiting', [], ['still-waiting']],
+  ]);
+  resumed = true;
+  const second = await readUpdateInteractions(api, first, undefined);
+  assert.deepEqual(second.map(t => t.id), ['waiting']);
+  assert.deepEqual(routes, ['/chats', '/chats/old/events?after=0', '/chats/waiting/events?after=0', '/chats']);
+});
+
+test('a dropped submission response is reconciled without replaying the POST', async () => {
+  let posts = 0, polls = 0;
+  const { context } = view({
+    async api(route, body) {
+      if (body) { posts++; throw Object.assign(Error('restart'), { network: true }); }
+      if (++polls === 2) throw Object.assign(Error('restarting'), { network: true });
+      return polls === 1 ? { phase: 'idle', updateProtocol: 2 } : { phase: 'installing', version: '0.2.15', updateProtocol: 2 };
+    },
+  });
+  await context.updateConnector('0.2.15');
+  await settled();
+  assert.equal(context.awaitingUpdateReceipt, true);
+  await context.updateConnector('0.2.15');
+  await context.readConnectorUpdate();
+  assert.equal(context.connectorUpdate.phase, 'installing');
+  assert.equal(context.awaitingUpdateReceipt, false);
+  assert.equal(posts, 1);
+});
+
+test('both an accepted and an unacknowledged update expose recovery after a stalled restart and clear it when verified', async () => {
+  const recoveryCondition = ast.statements.filter(ts.isVariableStatement).flatMap(s => [...s.declarationList.declarations])
+    .find(d => d.name.getText(ast) === 'assistantFallback').initializer.arguments[0].getText(ast);
+  for (const accepted of [false, true]) {
+    let now = 1_000, online = false;
+    const { context } = view({
+      Date: { now: () => now }, connection: 'reconnecting', feedback: null,
+      installed: { connector: '0.2.15' }, connectorUpdate: accepted ? { phase: 'installing', version: '0.2.15' } : { phase: 'idle' },
+      awaitingUpdateReceipt: !accepted, async api(route, body) {
+        assert.equal(body, undefined, 'polling must never replay the installation');
+        if (!online) throw Object.assign(Error('restart'), { network: true });
+        return { phase: 'done', version: '0.2.15', updateProtocol: 2 };
+      },
+    });
+    await context.readConnectorUpdate();
+    assert.equal(context.recoveryNeeded, false);
+    now += 46_000;
+    await context.readConnectorUpdate();
+    assert.equal(context.updating, true);
+    assert.equal(context.recoveryNeeded, true);
+    assert.equal(vm.runInContext(recoveryCondition, context), true);
+    online = true;
+    context.connection = 'online';
+    await context.readConnectorUpdate();
+    assert.equal(context.recoveryNeeded, false);
+    assert.equal(context.awaitingUpdateReceipt, false);
+    assert.equal(vm.runInContext(recoveryCondition, context), false);
+  }
+});
+
+test('cold offline startup with no catalog offers repair without inventing an installer version', async () => {
+  let now = 1_000, copied;
+  const { context } = view({
+    Date: { now: () => now }, connection: 'offline', offlineWithoutCatalog: true, releases: {}, recoveryVersion: undefined,
+    api: async () => { throw Object.assign(Error('unreachable'), { network: true }); },
+    copyRepairInstruction: async info => { copied = info; },
+  });
+  await context.readConnectorUpdate();
+  assert.equal(context.recoveryNeeded, false);
+  now += 46_000;
+  await context.readConnectorUpdate();
+  assert.equal(context.recoveryNeeded, true);
+  await context.recoverUpdate('copy', 'repair');
+  assert.equal(context.copyMessage, context.copiedUpdateHelp);
+  assert.equal(copied.targetVersion, undefined);
+  assert.equal(copied.phase, 'offline');
+});
+
+test('a late capability read on a different pairing cannot start an update', async () => {
+  let respond;
+  const { context } = view({ api(route, body) {
+    assert.equal(body, undefined);
+    return new Promise(resolve => { respond = resolve; });
+  } });
+  const pending = context.updateConnector('0.2.15');
+  context.token = 'other-pairing';
+  respond({ phase: 'idle' });
+  await pending;
+  assert.equal(context.updater, 'unknown');
+});
+
+test('migration instructions clear only after authenticating a compatible connector at the requested version', async () => {
+  for (const version of ['0.2.13', '0.2.14', '0.2.15']) {
+    const panel = reconnectingPanel(route => route === '/chats' ? [] : { seq: 2, state: 'done', events: [] },
+      () => ({ ...liveCapabilities(), version }));
+    panel.context.migrationTarget = '0.2.14';
+    panel.context.migrationHint = '请打开更新助手';
+    panel.ws.message({ type: 'ready' });
+    await settled();
+    assert.equal(panel.context.migrationHint, version === '0.2.13' ? '请打开更新助手' : '');
+    assert.equal(panel.context.migrationTarget, version === '0.2.13' ? '0.2.14' : '');
+  }
+});
+
+test('an idle receipt preserves a rejected update until the paired socket verifies the requested version', async () => {
+  for (const [version, protocol, repaired] of [['0.2.14', 4, false], ['0.2.15', 3, false], ['0.2.15', 4, true], ['0.2.16', 4, true]]) {
+    const { context, ws } = reconnectingPanel(route => route === '/chats' ? [] : { seq: 2, state: 'done', events: [] },
+      () => ({ ...liveCapabilities(), version, canvas: { protocol } }));
+    const read = context.api;
+    let posts = 0;
+    context.api = (route, body, signal) => {
+      if (!body) return read(route, body, signal);
+      assert.equal(route, '/connector-update');
+      assert.equal(body.version, '0.2.15');
+      posts++;
+      throw Object.assign(Error('installation record requires repair'), { status: 409, issue: 'repair' });
+    };
+    await context.updateConnector('0.2.15');
+    await settled();
+    context.copyRepairInstruction = async () => {};
+    await context.copyUpdateHelp('repair');
+    await context.readConnectorUpdate();
+    assert.equal(context.connectorUpdate.phase, 'idle');
+    assert.equal(context.actionIssue, 'repair');
+    assert.equal(context.repairFor.version, '0.2.15');
+    assert.equal(context.copyMessage, context.copiedUpdateHelp);
+    ws.message({ type: 'ready' });
+    await settled();
+    assert.equal(context.actionIssue, repaired ? '' : 'repair');
+    assert.equal(context.copyMessage, repaired ? '' : context.copiedUpdateHelp);
+    assert.equal(posts, 1);
+  }
+});
+
+test('repairing a failed helper clears the hint only for its pairing and target', async () => {
+  for (const [pairing, version, cleared] of [['local', '0.2.15', true], ['local', '0.2.13', false], ['other', '0.2.15', false]]) {
+    const { context, ws } = reconnectingPanel(route => route === '/chats' ? [] : { seq: 2, state: 'done', events: [] },
+      () => ({ ...liveCapabilities(), version }));
+    context.downloadMigrationHelper = async () => { throw Error('download failed'); };
+    await context.useMigrationHelper('0.2.15');
+    assert.equal(context.helperFailed, true);
+    context.token = pairing;
+    context.connectEvents();
+    context.socket.message({ type: 'ready' });
+    await settled();
+    assert.equal(context.helperFailed, !cleared);
+    assert.equal(!!context.migrationHint, !cleared);
+    assert.equal(context.actionIssue, cleared ? '' : 'repair');
+    assert.notEqual(ws, context.socket);
+  }
+});
+
+test('a verified local repair preserves a copy confirmation for a different update target', async () => {
+  const { context, ws } = reconnectingPanel(route => route === '/chats' ? [] : { seq: 2, state: 'done', events: [] });
+  context.copyRepairInstruction = async () => {};
+  context.setLocalIssue('repair', '0.2.15');
+  await context.copyUpdateHelp('repair');
+  context.setLocalIssue('repair', '0.2.14');
+  ws.message({ type: 'ready' });
+  await settled();
+  assert.equal(context.actionIssue, '');
+  assert.equal(context.copyMessage, context.copiedUpdateHelp);
+});
+
+test('a cold offline copy with no version clears on verified recovery even while the Agent is opening', async () => {
+  const { context, ws } = reconnectingPanel(route => route === '/chats' ? [] : { seq: 2, state: 'done', events: [] });
+  context.offlineWithoutCatalog = true;
+  context.recoveryVersion = undefined;
+  context.copyRepairInstruction = async () => {};
+  await context.copyUpdateHelp('repair');
+  let opened;
+  context.openUpdateDestination = () => new Promise(resolve => { opened = resolve; });
+  const opening = context.recoverUpdate('agent', 'repair');
+  assert.equal(context.copyMessage, context.copiedUpdateHelp);
+  context.offlineWithoutCatalog = false;
+  ws.message({ type: 'ready' });
+  await settled();
+  assert.equal(context.connected, true);
+  opened();
+  await opening;
+  assert.equal(context.copyMessage, '');
+});
+
+test('a typed status read failure exposes the remedy without installing, and a healthy read clears it', async () => {
+  let healthy = false;
+  const { context } = view({ async api(route, body) {
+    assert.equal(route, '/connector-update');
+    assert.equal(body, undefined);
+    if (healthy) return { phase: 'idle', updateProtocol: 2 };
+    throw Object.assign(Error('cannot read receipt'), { status: 409, issue: 'disk_full', missingBytes: 4096 });
+  } });
+  await context.updateConnector('0.2.15');
+  assert.equal(context.actionIssue, 'disk_full');
+  assert.equal(context.repairFor.missingBytes, 4096);
+  assert.equal(context.repairFor.version, undefined);
+  healthy = true;
+  await context.readConnectorUpdate();
+  assert.equal(context.actionIssue, '');
+});
+
+test('a reconnected incompatible connector cannot receive canvas calls or submit new design work', async () => {
+  let respond;
+  const panel = reconnectingPanel(() => assert.fail('business requests require compatibility'),
+    () => new Promise(resolve => { respond = resolve; }));
+  panel.ws.message({ type: 'ready' });
+  panel.ws.message({ type: 'canvas_call' });
+  assert.equal(panel.context.connected, false);
+  assert.equal(panel.native.length, 0);
+  respond({ ...liveCapabilities(), version: '0.2.13', canvas: { protocol: 2 } });
+  await settled();
+  assert.equal(panel.context.view, 'settings');
+  assert.equal(panel.context.connection, 'incompatible');
+  assert.equal(panel.context.installed.connector, '0.2.13');
+  assert.equal(panel.context.synchronized, false);
+  assert.equal(panel.native.length, 0);
+});
+
+test('recovery retries the same socket from the contiguous cursor and merges sparse live events once', async t => {
+  for (const failedRead of ['history', 'events']) await t.test(failedRead, async () => {
+    const routes = [];
+    let first = true;
+    const late = event(4, 'session');
+    const panel = reconnectingPanel(async route => {
+      routes.push(route);
+      const isHistory = route === '/chats';
+      if (first && isHistory === (failedRead === 'history')) { first = false; throw Error('temporary failure'); }
+      if (isHistory) return [row('A', 4, 'done', outcome)];
+      return { events: [done, late], seq: 4, state: 'done' };
+    });
+
+    panel.ws.message({ type: 'ready' });
+    await settled();
+    assert.equal(panel.context.connected, true);
+    assert.equal(panel.context.synchronized, false);
+    assert.equal(panel.context.synchronization, 'retrying');
+    panel.ws.event('A', late);
+    panel.ws.message({ type: 'canvas_receipt_lookup', lookupId: 'lookup' });
+    assert.deepEqual(panel.native.map(message => [message.type, message.lookupId]), [['canvas_receipt_lookup', 'lookup']]);
+    assert.deepEqual(Array.from(panel.context.events, item => item.seq), [1, 2]);
+    assert.equal(panel.context.state, 'running');
+    assert.deepEqual(panel.delays(), [500]);
+
+    await panel.advance(500);
+    assert.equal(panel.context.socket, panel.ws);
+    assert.equal(panel.context.synchronized, true);
+    assert.equal(panel.context.state, 'done');
+    assert.deepEqual(Array.from(panel.context.events, item => item.seq), [1, 2, 3, 4]);
+    assert.deepEqual(routes.filter(route => route.includes('/events')), Array(2).fill('/chats/A/events?after=2'));
+    assert.equal(panel.sent.filter(message => message.type === 'received').length, 1);
+    assert.deepEqual(panel.delays(), []);
+  });
+});
+
+test('a hung read times out and capped backoff keeps retrying on the authenticated socket', async () => {
+  let attempts = 0;
+  const panel = reconnectingPanel(async (route, signal) => {
+    if (route === '/chats') return [row('A', 3, 'done', outcome)];
+    attempts++;
+    if (attempts === 1) {
+      return new Promise((_, reject) => signal.addEventListener('abort', () => reject(Error('timeout')), { once: true }));
+    }
+    if (attempts < 8) throw Error('still unavailable');
+    return { seq: 3, state: 'done', events: [done] };
+  });
+  panel.ws.message({ type: 'ready' });
+  await settled();
+  assert.deepEqual(panel.delays(), [5000]);
+  await panel.advance(5000);
+  for (const delay of [500, 1000, 2000, 4000, 8000, 8000, 8000]) {
+    assert.equal(panel.context.synchronization, 'retrying');
+    assert.deepEqual(panel.delays(), [delay]);
+    await panel.advance(delay);
+  }
+  assert.equal(panel.context.socket, panel.ws);
+  assert.equal(panel.context.synchronized, true);
+  assert.equal(panel.context.state, 'done');
+  assert.deepEqual(panel.delays(), []);
+});
+
+test('a recovered write updates an unopened history row without importing its events into the current chat', async () => {
+  const stale = row('B', 31, 'failed', { requestId: 'b', reply: 'missing_reply', canvas: 'uncertain' });
+  const fresh = row('B', 32, 'failed', { ...stale.latestOutcome, canvas: 'verified' });
+  const panel = reconnectingPanel(route => route === '/chats' ? [row('A', 2, 'running'), stale] : { events: [], seq: 2, state: 'running' });
+  panel.ws.message({ type: 'ready' });
+  await settled();
+  panel.ws.message({ type: 'event', chatId: 'B', event: event(32, 'canvas_finished', { reconciled: true }, 'b'), summary: fresh });
+  panel.context.mergeHistory([stale]);
+  assert.equal(panel.context.chats.find(c => c.id === 'B').latestOutcome.canvas, 'verified');
+  assert.equal(panel.context.chatId, 'A');
+  assert.equal(panel.context.state, 'running');
+  assert.deepEqual(Array.from(panel.context.events, item => item.seq), [1, 2]);
+});
+
+test('legacy history rows accept fresher timestamps even after a local sequence was cached', () => {
+  const { context } = reconnectingPanel(() => []);
+  context.mergeHistory([{ id: 'A', state: 'done', updatedAt: 5, title: 'First turn' }]);
+  context.mergeHistory([{ id: 'A', state: 'running', updatedAt: 4, title: 'First turn' }]);
+  assert.equal(context.chats.find(chat => chat.id === 'A').state, 'done');
+});
+
+test('an older replay and history response cannot roll back a live turn', async () => {
+  let history, replay;
+  const panel = reconnectingPanel(route => new Promise(resolve => {
+    if (route === '/chats') history = resolve;
+    else replay = resolve;
+  }));
+  panel.ws.message({ type: 'ready' });
+  await settled();
+  panel.ws.event('A', done);
+  const nextUser = event(4, 'user', { text: 'Second turn' }, 'turn-b');
+  panel.ws.event('A', { ...nextUser, at: 1 });
+  panel.ws.event('A', event(5, 'started', {}, 'turn-b'));
+  assert.equal(panel.context.state, 'running');
+  panel.context.mergeHistory([row('new-chat', 0, 'idle')]);
+  history([row('A', 3, 'done', outcome)]);
+  replay({ seq: 3, state: 'done', events: [done] });
+  await settled();
+
+  assert.equal(panel.context.synchronized, true);
+  assert.equal(panel.context.state, 'running');
+  assert.deepEqual(Array.from(panel.context.events, item => item.seq), [1, 2, 3, 4, 5]);
+  assert.equal(panel.context.chats[0].seq, 5);
+  assert.equal(panel.context.chats[0].state, 'running');
+  assert.equal(panel.context.chats[0].latestOutcome.requestId, 'turn-b');
+  assert.equal(panel.context.chats[0].latestOutcome.reply, null);
+  assert.equal(panel.context.chats[1].id, 'new-chat');
+});
+
+test('history ahead of replay keeps recovery pending and the next attempt advances only through known events', async () => {
+  const cursors = [];
+  const panel = reconnectingPanel(async route => {
+    if (route === '/chats') return [row('A', 4, 'done', outcome)];
+    cursors.push(Number(route.split('=').at(-1)));
+    return cursors.length === 1 ? { seq: 3, state: 'done', events: [done] }
+      : { seq: 4, state: 'done', events: [event(4, 'session')] };
+  });
+  panel.ws.message({ type: 'ready' });
+  await settled();
+  assert.equal(panel.context.synchronized, false);
+  assert.equal(panel.context.chats[0].latestOutcome, outcome);
+  await panel.advance(500);
+  assert.equal(panel.context.synchronized, true);
+  assert.deepEqual(cursors, [2, 3]);
+});
+
+test('switching chat aborts the old view recovery and stale replies cannot touch the active transcript or history', async () => {
+  let oldHistory, oldReplay, signal;
+  let historyReads = 0;
+  const panel = reconnectingPanel((route, readSignal) => {
+    switch (route) {
+      case '/chats': return historyReads++ === 0
+        ? new Promise(resolve => { oldHistory = resolve; })
+        : Promise.resolve([row('A', 3, 'done', outcome), row('B', 0, 'idle')]);
+      case '/chats/A/events?after=2':
+        signal = readSignal;
+        return new Promise(resolve => { oldReplay = resolve; });
+      case '/chats/B':
+      case '/chats/B/events?after=0': return Promise.resolve({ seq: 0, state: 'idle', events: [] });
+      default: assert.fail(route);
+    }
+  });
+  panel.ws.message({ type: 'ready' });
+  await settled();
+  await panel.context.openChat('B');
+  await settled();
+  assert.equal(signal.aborted, true);
+  assert.equal(panel.context.synchronized, true);
+  oldHistory([row('stale-chat', 0, 'idle')]);
+  oldReplay({ seq: 3, state: 'done', events: [done] });
+  await settled();
+
+  assert.equal(panel.context.chatId, 'B');
+  assert.equal(panel.context.state, 'idle');
+  assert.equal(panel.context.events.length, 0);
+  assert.equal(panel.context.eventCache.get('A').events.length, 2);
+  assert.deepEqual(Array.from(panel.context.chats, chat => chat.id), ['A', 'B']);
+  assert.deepEqual(panel.delays(), []);
+});
+
+test('a second disconnect discards the old socket reads and restores a restart state at the same sequence', async () => {
+  let oldHistory, oldReplay, signal;
+  let historyReads = 0, eventReads = 0;
+  const panel = reconnectingPanel((route, readSignal) => {
+    if (route === '/chats') {
+      if (historyReads++ === 0) return new Promise(resolve => { oldHistory = resolve; });
+      return Promise.resolve([row('A', 2, 'interrupted')]);
+    }
+    assert.equal(route, '/chats/A/events?after=2');
+    if (eventReads++ === 0) {
+      signal = readSignal;
+      return new Promise(resolve => { oldReplay = resolve; });
+    }
+    return Promise.resolve({ seq: 2, state: 'interrupted', events: [] });
+  });
+  panel.ws.message({ type: 'ready' });
+  await settled();
+  panel.ws.close();
+  assert.equal(signal.aborted, true);
+  assert.equal(panel.context.connected, false);
+  assert.deepEqual(panel.delays(), [2000]);
+  await panel.advance(2000);
+  panel.context.socket.message({ type: 'ready' });
+  await settled();
+  assert.equal(panel.context.synchronized, true);
+  assert.equal(panel.context.state, 'interrupted');
+  panel.ws.event('A', done);
+  oldHistory([row('A', 3, 'done', outcome)]);
+  oldReplay({ seq: 3, state: 'done', events: [done] });
+  await settled();
+
+  assert.equal(panel.context.state, 'interrupted');
+  assert.equal(panel.context.chats[0].seq, 2);
+  assert.deepEqual(Array.from(panel.context.events, item => item.seq), [1, 2]);
+  assert.deepEqual(panel.delays(), []);
+});
+
+test('late cancel HTTP response cannot overwrite a different chat or a terminal event', async () => {
+  const a = view();
+  const pending = a.context.cancel();
+  a.context.chatId = 'B';
+  a.context.state = 'running';
+  a.respond();
+  await pending;
+  assert.equal(a.context.state, 'running');
+
+  const same = view();
+  const samePending = same.context.cancel();
+  same.context.state = 'cancelled';
+  same.respond();
+  await samePending;
+  assert.equal(same.context.state, 'cancelled');
+});
+
+test('late submit HTTP response cannot roll a completed native turn back to connecting', async () => {
+  const a = view();
+  a.context.state = 'idle';
+  const pending = a.context.submit();
+  await a.requestSent;
+  a.context.state = 'done';
+  a.respond();
+  await pending;
+  assert.equal(a.context.state, 'done');
+});
+
+test('a connection change while capturing the selection leaves the draft unsent', async () => {
+  const errors = [];
+  let finish;
+  const { context } = view({
+    snapshot: () => new Promise(resolve => { finish = resolve; }),
+    fail: error => errors.push(error.message),
+    api: () => assert.fail('must not submit on a replacement connection'),
+  });
+  const pending = context.submit();
+  context.socketGeneration++;
+  finish({ pageId: 'page-a' });
+  await pending;
+  assert.match(errors[0], /消息未发送/);
+  assert.equal(context.drafts.A.prompt, 'task');
+});
+
+test('submit clears only its own chat draft after navigation', async () => {
+  const a = view();
+  a.context.state = 'idle';
+  const pending = a.context.submit();
+  await a.requestSent;
+  a.context.chatId = 'B';
+  a.context.drafts.B.prompt = 'B draft';
+  a.context.state = 'running';
+  a.respond();
+  await pending;
+  assert.equal(a.context.state, 'running');
+  assert.equal(a.context.drafts.B.prompt, 'B draft');
+  assert.equal(a.context.drafts.A.prompt, '');
+});
+
+test('an ask-always draft survives send failures, reopening, and switching chats', async t => {
+  for (const failure of ['snapshot', 'transport']) await t.test(failure, async () => {
+    let failNext = true;
+    const errors = [], requests = [];
+    const { context } = view({
+      fail: error => errors.push(error.message),
+      snapshot: async () => {
+        if (failNext && failure === 'snapshot') { failNext = false; throw Error('snapshot failed'); }
+        return { pageId: 'page-a' };
+      },
+      api: async (route, body) => {
+        if (!body) return { state: 'idle', events: [], permissionMode: 'always_allow' };
+        requests.push({ route, permissionMode: body.permissionMode });
+        if (failNext) { failNext = false; throw Error('transport failed'); }
+      },
+    });
+
+    await context.openChat('A');
+    assert.equal(context.savedPermissionMode, 'always_allow');
+    context.changePermissionMode('ask_always');
+    await context.submit();
+    assert.deepEqual(errors, [failure + ' failed']);
+    assert.equal(context.drafts.A.prompt, 'task');
+    assert.equal(context.drafts.A.permissionMode, 'ask_always');
+    if (failure === 'snapshot') assert.equal(requests.length, 0);
+    else assert.deepEqual(requests, [{ route: '/chats/A/turn', permissionMode: 'ask_always' }]);
+
+    await context.openChat('B');
+    context.drafts.B.prompt = 'another task';
+    await context.submit();
+    assert.deepEqual(requests.at(-1), { route: '/chats/B/turn', permissionMode: 'always_allow' });
+    await context.openChat('A');
+    await context.submit();
+    assert.deepEqual(requests.at(-1), { route: '/chats/A/turn', permissionMode: 'ask_always' });
+  });
+});
+
+test('a pending send preserves permission and prompt edits for the next turn', async () => {
+  let submitted, finish;
+  const sent = new Promise(resolve => { submitted = resolve; });
+  const requests = [];
+  const { context } = view({
+    api: async (route, body) => {
+      if (!body) return { state: 'idle', events: [], permissionMode: 'always_allow' };
+      requests.push(body);
+      if (requests.length === 1) await new Promise(resolve => { finish = resolve; submitted(); });
+    },
+  });
+  await context.openChat('A');
+  context.changePermissionMode('ask_always');
+  const pending = context.submit();
+  await sent;
+  context.changePermissionMode('ask_risky');
+  context.drafts.A.prompt = 'follow-up task';
+  await context.openChat('B');
+  finish();
+  await pending;
+  await context.openChat('A');
+  await context.submit();
+  assert.deepEqual(requests.map(body => [body.prompt, body.permissionMode]), [
+    ['task', 'ask_always'],
+    ['follow-up task', 'ask_risky'],
+  ]);
+});
+
+test('only the chat that finishes opening as the current view is reported to the bridge', async () => {
+  const sent = [], resolve = new Map();
+  const { context } = view({
+    socket: { readyState: 1, send: data => sent.push(JSON.parse(data)) },
+    api: route => new Promise(done => resolve.set(route, done)),
+  });
+  const older = context.openChat('A');
+  const current = context.openChat('B');
+  resolve.get('/chats/B')({ state: 'idle', events: [] });
+  await current;
+  resolve.get('/chats/A')({ state: 'idle', events: [] });
+  await older;
+  assert.deepEqual(sent, [{ type: 'chat_view', chatId: 'B' }]);
+});
+
+test('canvas navigation is reconstructed from bound receipts and deduplicated per turn', () => {
+  const fileKey = 'file-a', pageId = '1:1', requestId = 'turn-a';
+  const binding = { fileKey, pageId, requestId };
+  const target = { fileKey, nodeId: '3:1', name: '头像框成品' };
+  let seq = 0;
+  const event = (kind, data, turn = requestId) => ({ seq: ++seq, requestId: turn, kind, data });
+  const start = (callId, writes) => event('canvas_started', { callId, binding, writes });
+  const end = (callId, deliverables, other = {}) => event('canvas_finished', {
+    callId, state: 'done', result: { fileKey, pageId, deliverables, ...other },
+  });
+  const history = [
+    event('user', { text: '生成成品' }),
+    start('read', false), end('read', [{ fileKey, nodeId: '3:2', name: '原稿' }]),
+    start('write', true), end('write', [target, { ...target, fileKey: 'wrong-file' }]),
+    end('write', [target]),
+    start('duplicate-write', true), end('duplicate-write', [target]),
+    start('wrong-page', true), end('wrong-page', [target], { pageId: 'other-page' }),
+    event('canvas_finished', { callId: 'unbound', state: 'done', result: { ...binding, deliverables: [target] } }, 'turn-b'),
+    event('native', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '已制作。' } }),
+    event('finished', { state: 'done' }),
+  ];
+  const cards = doubaoReplies(history, 'done').filter(row => row.canvas);
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].body[0].role, 'assistant');
+  assert.equal(cards[0].canvas.needsReadback, true);
+  assert.deepEqual(cards[0].canvas.primary, [target]);
+});
+
+test('a missing write receipt prompts readback after completion and pure reads add no controls', () => {
+  const requestId = 'turn-a';
+  const binding = { requestId, fileKey: 'file-a', pageId: '1:1' };
+  const start = { kind: 'canvas_started', requestId, data: { callId: 'call', binding, writes: true } };
+  const finished = { kind: 'finished', requestId, data: { state: 'done' } };
+  assert.equal(doubaoReplies([start], 'running')[0].canvas, null);
+  assert.equal(doubaoReplies([start, finished], 'done')[0].canvas.needsReadback, true);
+  assert.equal(doubaoReplies([{ ...start, data: { ...start.data, writes: false } }, finished], 'done')[0].canvas, null);
+});
+
+test('skill readiness follows the selected package and each skill independently', () => {
+  const { context } = view();
+  const ready = { name: 'a', available: true, verified: true };
+  const pending = { name: 'b', available: false, verified: true, reason: '豆包还未加载此技能。' };
+  const team = { status: 'partial', packages: [{ version: '0.2.3', skills: [ready, pending] }] };
+  const skills = context.teamSkills(team);
+  assert.deepEqual(skills, [ready, pending]);
+  assert.equal(context.skillReady(ready, team.status), true);
+  assert.equal(context.skillReady(pending, team.status), false);
+  assert.equal(context.skillReady({ ...pending, available: true }, 'ready'), true);
+  assert.equal(context.teamSkills({ ...team, status: 'ambiguous' }).length, 0);
+  assert.equal(context.skillReady(ready, 'version_mismatch'), false);
+});
+
+const exampleTeamConfig = { skillPackage: 'example-team', installUrl: 'https://example.invalid/install' };
+const exampleSkill = { name: 'example-skill', available: true, verified: true, packageHash: 'example-digest' };
+const teamCapabilities = (status, skills = []) => ({
+  ...liveCapabilities(),
+  teamSkillProtocol: 1,
+  team: { status, packages: skills.length ? [{ version: '0.2.3', skills }] : [] },
+});
+
+test('the panel negotiates team scope without sending it to unsupported connectors', async () => {
+  const calls = [];
+  let legacy = true;
+  const { context: panel } = view({
+    teamConfig: exampleTeamConfig,
+    async api(route, body, signal, scoped) {
+      assert.equal(route, '/capabilities');
+      calls.push(scoped);
+      return legacy ? liveCapabilities() : teamCapabilities(scoped ? 'ready' : 'unconfigured', scoped ? [exampleSkill] : []);
+    },
+  });
+  await panel.readCapabilities(() => true, true);
+  assert.deepEqual(calls.splice(0), [false]);
+  legacy = false;
+  assert.equal((await panel.readCapabilities(() => true, true)).team.status, 'ready');
+  assert.deepEqual(calls.splice(0), [false, true]);
+  await panel.readCapabilities(() => false, true);
+  assert.deepEqual(calls.splice(0), [false]);
+  panel.teamConfig = null;
+  await panel.readCapabilities(() => true, true);
+  assert.deepEqual(calls, [false]);
+});
+
+test('nearby return events reload the native catalog once for newly installed team commands', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const calls = [];
+  const { context: panel } = view({
+    teamConfig: exampleTeamConfig, minimized: false,
+    capabilities: teamCapabilities('missing'),
+    async api(route, body, signal, scoped) {
+      calls.push({ route, scoped });
+      if (route === '/capabilities') return teamCapabilities('unavailable', [{ ...exampleSkill, available: false }]);
+      assert.equal(route, '/refresh');
+      return teamCapabilities('ready', [exampleSkill]);
+    },
+  });
+  panel.refreshTeamOnReturn();
+  t.mock.timers.tick(20);
+  panel.refreshTeamOnReturn();
+  t.mock.timers.tick(49);
+  assert.equal(calls.length, 0, 'the most recent return event resets the timer');
+  t.mock.timers.tick(1);
+  await settled();
+  assert.deepEqual(calls, [{ route: '/capabilities', scoped: true }, { route: '/refresh', scoped: true }]);
+  assert.equal(panel.capabilities.team.status, 'ready');
+  assert.equal(panel.refreshing, false);
+  panel.refreshTeamOnReturn();
+  t.mock.timers.tick(100);
+  await settled();
+  assert.equal(calls.length, 2, 'focus on a healthy team does not reread the catalog');
+  panel.teamInstallPending = true;
+  panel.refreshTeamOnReturn();
+  t.mock.timers.tick(50);
+  await settled();
+  assert.equal(calls.length, 4, 'a requested installation permits a focus refresh');
+  assert.equal(panel.teamInstallPending, false);
+});
+
+test('unusable team states have actionable guidance without exposing connector diagnostics', () => {
+  const { context: panel } = view();
+  assert.match(panel.teamGuidance({ status: 'ambiguous' }), /只保留一个团队插件版本/);
+  assert.match(panel.teamGuidance({ status: 'incompatible' }), /更新团队插件/);
+  assert.match(panel.teamGuidance({ status: 'version_mismatch' }), /新建对话/);
+  assert.match(panel.teamGuidance({ status: 'unavailable' }), /启用团队插件/);
+  assert.equal(panel.teamGuidance({ status: 'unavailable', issue: 'account_unavailable', message: 'private fixture' }),
+    '暂时无法确认豆包账号。请确认已登录豆包工作，再点「刷新」。');
+  for (const status of ['missing', 'ready', 'unconfigured']) assert.equal(panel.teamGuidance({ status }), '');
+});
+
+test('a confirmed account switch discards visible and cached state and ignores older reads', async () => {
+  let closed = false, failure;
+  const { context: panel } = view({
+    teamConfig: exampleTeamConfig, capabilities: teamCapabilities('ready', [exampleSkill]), skill: exampleSkill.name,
+    chats: [row('A', 1, 'running')], events: [user], selection: { pageId: 'previous' },
+    fileIndex: { chatId: 'A' }, eventCache: new Map([['A', {}]]),
+    socket: { close: () => { closed = true; } },
+    fail: error => { failure = error.message; },
+    api: async () => { throw Object.assign(Error('账号已切换'), { issue: 'account_changed' }); },
+  });
+  await panel.syncInstalled();
+  assert.equal(failure, '账号已切换');
+  assert.equal(panel.skill, '');
+  assert.equal(panel.capabilities, null);
+  assert.equal(panel.connected, false);
+  assert.equal(closed, true);
+  assert.equal(panel.socketGeneration, 1);
+  assert.equal(panel.viewGeneration, 1);
+  assert.equal(panel.chats.length, 0);
+  assert.equal(panel.events.length, 0);
+  assert.equal(panel.eventCache.size, 0);
+  assert.equal(panel.selection, null);
+  assert.equal(panel.fileIndex, undefined);
+  assert.equal(panel.chatId, '');
+  assert.equal(Object.keys(panel.drafts).length, 0);
+});
+
+test('initial organization pairing verifies the account before fetching any chat history', async () => {
+  const calls = [];
+  let failure;
+  const { context: panel } = view({
+    teamConfig: exampleTeamConfig, connection: 'offline', chatId: 'previous-chat',
+    fail: error => { failure = error.message; },
+    async api(route, body, signal, scoped) {
+      calls.push({ route, scoped });
+      assert.equal(route, '/capabilities');
+      if (!scoped) return teamCapabilities('unconfigured');
+      throw Object.assign(Error('账号已切换'), { issue: 'account_changed' });
+    },
+    refreshHistory: () => assert.fail('previous account history must not be fetched'),
+  });
+  await panel.connect();
+  assert.deepEqual(calls, [{ route: '/capabilities', scoped: false }, { route: '/capabilities', scoped: true }]);
+  assert.equal(failure, '账号已切换');
+  assert.equal(panel.connection, 'offline');
+  assert.equal(panel.chatId, '');
+});
+
+test('an older focus read cannot restore a missing team over the newly installed catalog', async () => {
+  const complete = [];
+  const { context: panel } = view({
+    teamConfig: exampleTeamConfig, capabilities: teamCapabilities('missing'),
+    api: () => new Promise(resolve => complete.push(resolve)),
+  });
+  const older = panel.syncInstalled(true), newer = panel.syncInstalled(true);
+  complete[1](teamCapabilities('ready', [exampleSkill]));
+  await newer;
+  complete[0](teamCapabilities('missing'));
+  await older;
+  assert.equal(panel.capabilities.team.status, 'ready');
+});
+
+test('the result of an automatic catalog refresh cannot overwrite the next connection', async () => {
+  let finish;
+  const { context: panel } = view({
+    teamConfig: exampleTeamConfig, capabilities: teamCapabilities('unavailable', [{ ...exampleSkill, available: false }]),
+    api: () => new Promise(resolve => { finish = resolve; }),
+  });
+  const refresh = panel.refreshConnection(true);
+  panel.socketGeneration++;
+  panel.validateCapabilities(teamCapabilities('ready', [exampleSkill]));
+  finish(teamCapabilities('missing'));
+  await refresh;
+  assert.equal(panel.capabilities.team.status, 'ready');
+  assert.equal(panel.refreshing, false);
+});
+
+test('submitting a selected skill carries its version and digest through the snapshot', async () => {
+  const requests = [];
+  const { context } = view({
+    skill: 'a', teamVersion: '0.2.3', selectedSkill: { packageHash: 'hash-a' },
+    capabilities: teamCapabilities('ready', [exampleSkill]),
+    api: async (route, body, signal, scoped) => requests.push({ route, body, scoped }),
+  });
+  await context.submit();
+  const { route, body, scoped } = requests[0];
+  assert.equal(route, '/chats/A/turn');
+  assert.equal(scoped, true);
+  assert.equal(body.skill, 'a');
+  assert.equal(body.expectedTeamVersion, '0.2.3');
+  assert.equal(body.expectedSkillHash, 'hash-a');
+  context.skill = '';
+  context.drafts.A.prompt = 'regular turn';
+  await context.submit();
+  assert.equal(requests[1].scoped, false);
+});
+
+test('collapse leaves the native message relay live and expansion opens the same pending approval', async () => {
+  const source = {}, origin = 'https://www.figma.com';
+  const actions = [];
+  const { context } = view({
+    nativeSender: { source, origin }, minimized: false, resizingPanel: false, popover: 'selection',
+    socket: { readyState: 1, send: data => actions.push(JSON.parse(data)) }, WebSocket: { OPEN: 1 },
+    sendNative: message => actions.push(message), draft: {}, view: 'chat', tick: async () => {},
+    restoreButton: { focus: () => actions.push('focus-restore') },
+    minimizeButton: { focus: () => actions.push('focus-minimize') },
+    scrollToLatest: async () => actions.push('scroll'),
+    api: async (route, body) => actions.push({ route, body }), sendingPermission: '',
+  });
+
+  context.togglePanel();
+  assert.equal(actions.at(-1).type, 'set-panel-minimized');
+  assert.equal(actions.at(-1).minimized, true);
+  await context.applyPanelState(true);
+  assert.equal(actions.at(-1), 'focus-restore');
+  context.native({ source, origin, data: { pluginMessage: { type: 'canvas_result', callId: 'write-a' } } });
+  assert.equal(actions.at(-1).callId, 'write-a');
+  context.togglePanel();
+  assert.equal(actions.at(-1).minimized, false);
+  context.state = 'waiting_permission';
+  context.awayFromLatest = true;
+  await context.applyPanelState(false);
+  assert.deepEqual(actions.slice(-2), ['scroll', 'focus-minimize']);
+  await context.permission('permission-a', 'allow-a');
+  assert.equal(actions.at(-1).route, '/chats/A/permission');
+  assert.equal(actions.at(-1).body.id, 'permission-a');
+});
+
+test('expired approval is identified when its original reply is restored', () => {
+  const requestId = 'turn-a', id = 'permission-a';
+  const [turn] = doubaoReplies([
+    { kind: 'permission', requestId, data: { id, options: [] } },
+    { kind: 'permission_resolved', requestId, data: { id, outcome: 'cancelled' } },
+    { kind: 'finished', requestId, data: { state: 'cancelled' } },
+  ], 'cancelled');
+  assert.equal(turn.steps[0].resolution, '确认已失效');
+});
+
+function nativeHost(executeOperations) {
+  const calls = [], sent = [], stored = new Map();
+  const page = { type: 'PAGE', id: '1:1', selection: [{ id: '1:3' }] };
+  const node = { type: 'FRAME', id: '2:1', parent: page };
+  let position = { x: 40, y: 120 };
+  const viewport = {
+    bounds: { x: 100, y: 200, width: 600 },
+    zoom: 2,
+    scrollAndZoomIntoView: nodes => calls.push(['zoom', ...nodes]),
+  };
+  const figma = {
+    fileKey: 'file-a', viewport, currentPage: page,
+    showUI: () => calls.push(['show']), on: () => {},
+    setCurrentPageAsync: async page => calls.push(['page', page]),
+    getNodeByIdAsync: async id => id === node.id ? node : null,
+    clientStorage: {
+      getAsync: async key => stored.get(key),
+      setAsync: async (key, value) => stored.set(key, value),
+      deleteAsync: async key => stored.delete(key),
+    },
+    ui: {
+      postMessage: message => sent.push(message),
+      resize: (width, height) => calls.push(['resize', width, height]),
+      getPosition: () => ({
+        windowSpace: position,
+        canvasSpace: {
+          x: viewport.bounds.x + position.x / viewport.zoom,
+          y: viewport.bounds.y + position.y / viewport.zoom,
+        },
+      }),
+      reposition: (x, y) => {
+        calls.push(['reposition', x, y]);
+        position = { x: (x - viewport.bounds.x) * viewport.zoom, y: (y - viewport.bounds.y) * viewport.zoom };
+      },
+    },
+  };
+  const source = fs.readFileSync(new URL('../src/doubao-code.ts', import.meta.url), 'utf8');
+  const code = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
+  vm.runInNewContext(code, {
+    figma, __html__: '', exports: {}, setTimeout, clearTimeout,
+    require: name => name === './doubao-operations' ? { executeOperations } : { CANVAS_PROTOCOL: 1 },
+  });
+  return { figma, calls, sent, node };
+}
+
+test('native collapse docks the existing panel and restores its position without touching the canvas', async () => {
+  const { figma, calls, sent } = nativeHost();
+  const selection = figma.currentPage.selection;
+  await figma.ui.onmessage({ type: 'set-panel-minimized', minimized: true });
+  assert.equal(sent.at(-1).minimized, true);
+  assert.deepEqual(calls, [['show'], ['resize', 200, 38], ['reposition', 594, 206]]);
+  figma.viewport.bounds.x = 400;
+  figma.viewport.zoom = 1;
+  await figma.ui.onmessage({ type: 'set-panel-minimized', minimized: false });
+  assert.equal(sent.at(-1).minimized, false);
+  assert.deepEqual(calls.slice(3), [['resize', 400, 680], ['reposition', 440, 320]]);
+  assert.equal(figma.currentPage.selection, selection);
+});
+
+test('node navigation distinguishes a different file and a deleted target', async () => {
+  const { figma, calls, sent, node } = nativeHost();
+  await figma.ui.onmessage({ type: 'open-node', fileKey: 'other-file', nodeId: node.id });
+  assert.equal(sent.at(-1).type, 'error');
+  assert.match(sent.at(-1).error, /另一个 Figma 文件.*打开设计同桌插件后重试/);
+  await figma.ui.onmessage({ type: 'open-node', fileKey: figma.fileKey, nodeId: 'deleted' });
+  assert.match(sent.at(-1).error, /已删除/);
+  assert.deepEqual(calls, [['show']]);
+  await figma.ui.onmessage({ type: 'open-node', fileKey: figma.fileKey, nodeId: node.id });
+  assert.equal(figma.currentPage.selection[0], node);
+  assert.deepEqual(calls.slice(1).map(call => call[0]), ['page', 'zoom']);
+});
+
+test('a compact native receipt preserves its named deliverables for retries', async () => {
+  const deliverables = [{ fileKey: 'file-a', nodeId: '2:1', name: '交付实例' }];
+  let executions = 0;
+  const { figma, sent } = nativeHost(async () => {
+    executions++;
+    return { fileKey: 'file-a', pageId: '1:1', deliverables, results: [{ id: 'op', nodeId: '2:1', text: 'x'.repeat(9000) }] };
+  });
+  const call = {
+    type: 'canvas_call', operationKey: 'user/chat/turn/call', callId: 'call',
+    binding: { chatId: 'chat', requestId: 'turn' }, expiresAt: Date.now() + 5000, digest: 'digest', operations: [],
+  };
+  await figma.ui.onmessage(call);
+  await figma.ui.onmessage(call);
+  assert.equal(executions, 1);
+  assert.equal(sent.at(-1).result.requiresReadback, true);
+  assert.deepEqual(sent.at(-1).result.deliverables, deliverables);
+});
+
+test('a late knowledge check cannot change the newly paired panel', async () => {
+  let resolve;
+  const {context}=view({knowledge:{phase:'idle'},api:()=>new Promise(r=>resolve=r)});
+  const pending=context.readKnowledge(true);
+  context.token='other'; context.capabilities={teamUpdate:{phase:'idle',installedVersion:'2.0.0'}};
+  resolve({phase:'done',installedVersion:'1.0.0'});
+  await pending;
+  assert.equal(context.capabilities.teamUpdate.installedVersion,'2.0.0');
+});
+
+test('knowledge install sends only the chosen version with team scope and stops on permission failure', async () => {
+  const calls=[];
+  const {context}=view({knowledge:{phase:'idle'},api:async(route,body,signal,scoped)=>{
+    calls.push({route,body,scoped});return route.endsWith('/check')?{latestVersion:'1.0.0'}:{phase:'downloading'};
+  }});
+  await context.updateKnowledge();
+  assert.deepEqual(calls.map(c=>c.route),['/team-plugin/check','/team-plugin/update']);
+  assert.equal(calls[1].body.version,'1.0.0');
+  assert.ok(calls.every(c=>c.scoped));
+  assert.deepEqual(Object.keys(calls[1].body).sort(),['login','version']);
+  calls.length=0;
+  context.api=async route=>{calls.push(route);return {checkIssue:'permission'};};
+  await context.updateKnowledge();
+  assert.deepEqual(calls,['/team-plugin/check']);
+});
+
+test('first verified connection checks knowledge immediately without waiting for the interval', async () => {
+  const panel=reconnectingPanel(route=>route==='/chats'?[]:{seq:2,state:'done',events:[]});
+  const original=panel.context.api, calls=[];
+  panel.context.knowledge={phase:'idle'};
+  panel.context.api=(route,body,signal,scoped)=>{
+    if(route==='/team-plugin/check'){calls.push({body,scoped});return {phase:'idle',latestVersion:'1.0.0'};}
+    return original(route,body,signal,scoped);
+  };
+  panel.ws.message({type:'ready'});
+  await settled();
+  assert.equal(calls.length,1);assert.equal(calls[0].scoped,true);assert.deepEqual(Object.keys(calls[0].body),[]);
+});

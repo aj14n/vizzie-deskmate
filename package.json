@@ -1,0 +1,44 @@
+{
+  "name": "vizzie-deskmate",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Vizzie Deskmate Figma plugin and connector for local agents.",
+  "type": "module",
+  "license": "MIT",
+  "contributors": [
+    "Pavel Laptev (original FigClaw author)"
+  ],
+  "scripts": {
+    "build": "node scripts/build.js",
+    "build:doubao": "npm run build",
+    "bridge:doubao": "node bridge/doubao-server.js",
+    "figma:prepare": "node scripts/figma-prepare.mjs",
+    "check": "npm run build && npm run test",
+    "test": "node --test test/*.test.js",
+    "package:connector": "npm run build && node scripts/package-doubao.mjs",
+    "release:prepare": "node scripts/prepare-release.mjs"
+  },
+  "devDependencies": {
+    "@figma/plugin-typings": "^1.110.0",
+    "@rollup/plugin-commonjs": "^25.0.8",
+    "@rollup/plugin-image": "^3.0.3",
+    "@rollup/plugin-node-resolve": "^15.3.1",
+    "@rollup/plugin-terser": "1.0.0",
+    "@rollup/plugin-typescript": "12.1.2",
+    "autoprefixer": "^10.4.21",
+    "cssnano": "^6.1.2",
+    "postcss": "^8.5.3",
+    "rollup": "^3.29.5",
+    "rollup-plugin-html-bundle": "^0.0.3",
+    "rollup-plugin-postcss": "^4.0.2",
+    "rollup-plugin-svelte": "^7.2.2",
+    "svelte": "^5.0.0",
+    "tslib": "^2.8.1",
+    "typescript": "5.8.3"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.30.0",
+    "jszip": "3.10.1",
+    "ws": "^8.18.3"
+  }
+}

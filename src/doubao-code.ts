@@ -1,0 +1,211 @@
+import { executeOperations } from './doubao-operations';
+import { CANVAS_PROTOCOL, MAX_TEXT_LENGTH, EXPORT_CHUNK_BYTES } from '../bridge/doubao-operation-contract.js';
+const DOUBAO_STORAGE = 'vizzie_doubao_connection_v1';
+const PANEL_SIZE = { width: 400, height: 680 };
+const STATUS_SIZE = { width: 200, height: 38 };
+let minimized = false;
+let expandedPosition: Vector | undefined;
+figma.showUI(__html__, { themeColors: true, ...PANEL_SIZE });
+
+function setPanelMinimized(next: boolean) {
+  if (next === minimized) return;
+  const { windowSpace, canvasSpace } = figma.ui.getPosition();
+  const { bounds, zoom } = figma.viewport;
+  if (next) {
+    expandedPosition = windowSpace;
+    figma.ui.resize(STATUS_SIZE.width, STATUS_SIZE.height);
+    minimized = true;
+    const inset = 12 / zoom;
+    figma.ui.reposition(bounds.x + Math.max(inset, bounds.width - STATUS_SIZE.width / zoom - inset), bounds.y + inset);
+  } else {
+    figma.ui.resize(PANEL_SIZE.width, PANEL_SIZE.height);
+    minimized = false;
+    if (expandedPosition) {
+      figma.ui.reposition(
+        canvasSpace.x + (expandedPosition.x - windowSpace.x) / zoom,
+        canvasSpace.y + (expandedPosition.y - windowSpace.y) / zoom,
+      );
+      expandedPosition = undefined;
+    }
+  }
+}
+
+async function selection(includePreview = false) {
+  const page = figma.currentPage;
+  // A page deep link can expose a PageNode in selection at runtime.
+  const selected = (page.selection as readonly BaseNode[]).filter((node): node is SceneNode =>
+    node.type !== 'PAGE' && node.type !== 'DOCUMENT');
+  if (includePreview && selected.length > 12) {
+    throw Error('消息未发送：最多可附带 12 个图层。请缩小选区后重试。');
+  }
+  const nodes = selected.slice(0, 12);
+  return { fileKey: figma.fileKey || '', pageId: page.id, pageName: page.name,
+    total: selected.length,
+    nodes: await Promise.all(nodes.map(async (node, index) => {
+      let previewDataUrl: string | undefined;
+      const { width, height, x, y } = node;
+      const finiteWidth = Number.isFinite(width), finiteHeight = Number.isFinite(height);
+      const text = includePreview && (node.type === 'TEXT' || node.type === 'TEXT_PATH') ? node.characters : undefined;
+      const snapshot = { id: node.id, name: node.name.slice(0, 300), type: node.type,
+        width: finiteWidth ? width : undefined, height: finiteHeight ? height : undefined,
+        x: Number.isFinite(x) ? x : undefined, y: Number.isFinite(y) ? y : undefined,
+        ...(text !== undefined ? { text: text.slice(0, MAX_TEXT_LENGTH), textTruncated: text.length > MAX_TEXT_LENGTH } : {}) };
+      if (includePreview && index < 3 && finiteWidth && finiteHeight && 'exportAsync' in node) {
+        try {
+          const bytes = await node.exportAsync({ format: 'PNG', constraint: { type: 'SCALE', value: Math.min(1, 768 / Math.max(width, height, 1)) } });
+          if (bytes.length <= 4 * 1024 * 1024) previewDataUrl = 'data:image/png;base64,' + figma.base64Encode(bytes);
+        } catch {
+          throw Error('无法预览所选图层，消息未发送。请调整选区后重试。');
+        }
+      }
+      return { ...snapshot, previewDataUrl };
+    })) };
+}
+async function changed() { figma.ui.postMessage({ type: 'selection', selection: await selection() }); }
+figma.on('selectionchange', () => void changed());
+figma.on('currentpagechange', () => void changed());
+let canvasQueue: Promise<void> = Promise.resolve();
+const revoked = new Set<string>();
+const canvasReceiptPrefix = 'vizzie-doubao-tool-v2/';
+const isCallId = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9-]{36}$/i.test(value);
+
+async function lookupCanvasReceipt(message: any) {
+  const {lookupId,operationKey,tenantId,chatId,requestId,callId,digest,fileKey,pageId}=message;
+  if(![lookupId,chatId,requestId,callId].every(isCallId)||
+    typeof tenantId!=='string'||!/^[a-z0-9_-]{1,160}$/i.test(tenantId)||
+    operationKey!==`${tenantId}/${chatId}/${requestId}/${callId}`||
+    typeof digest!=='string'||!/^[a-f0-9]{64}$/.test(digest)||
+    typeof fileKey!=='string'||!fileKey||fileKey.length>160||typeof pageId!=='string'||!pageId||pageId.length>120)return;
+  const matchesTarget=()=>figma.fileKey===fileKey&&figma.currentPage.id===pageId;
+  const response={type:'canvas_receipt_result',lookupId,operationKey,tenantId,chatId,requestId,callId,digest,fileKey,pageId};
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    if(matchesTarget()) {
+      const prior=await Promise.race([
+        figma.clientStorage.getAsync(canvasReceiptPrefix+operationKey),
+        new Promise<undefined>(resolve=>{timer=setTimeout(resolve,3000);}),
+      ]);
+      const stored=prior?.result;
+      // The execution deadline is not a receipt deadline. Read only a persisted, complete batch.
+      if(matchesTarget()&&prior?.state==='done'&&prior.digest===digest&&stored?.fileKey===fileKey&&stored.pageId===pageId&&
+        Array.isArray(stored.results)&&stored.results.length>=1&&stored.results.length<=100&&
+        stored.results.every((item:unknown)=>item&&typeof item==='object'&&!Array.isArray(item))&&Array.isArray(stored.deliverables)) {
+        const deliverables=stored.deliverables.slice(0,100).flatMap((item:{fileKey?:unknown;nodeId?:unknown;name?:unknown}|null)=>{
+          if(item?.fileKey!==fileKey||typeof item.nodeId!=='string'||item.nodeId.length>160||
+            !/^I?\d+:\d+(?:;I?\d+:\d+)*$/.test(item.nodeId)||typeof item.name!=='string')return [];
+          return [{fileKey,nodeId:item.nodeId,name:item.name.slice(0,300).replace(/[\x00-\x1f\x7f]/g,' ')}];
+        });
+        figma.ui.postMessage({...response,state:'done',result:{fileKey,pageId,completedOperations:stored.results.length,deliverables}});
+        return;
+      }
+    }
+  } catch { /* An unreadable receipt does not establish an outcome. */ }
+  finally { clearTimeout(timer); }
+  figma.ui.postMessage({...response,state:'unavailable'});
+}
+
+const exportAcks = new Map<string, { scope: string; digest: string; finish: (ack: any) => void }>();
+
+async function runCanvas(message: any) {
+  const binding=message.binding;
+  if(!binding||typeof message.operationKey!=='string'||!message.operationKey.endsWith('/'+binding.chatId+'/'+binding.requestId+'/'+message.callId))throw Error('画布调用绑定无效。');
+  const scope=binding.chatId+'/'+binding.requestId;
+  const expiresAt=message.expiresAt;
+  if(!Number.isSafeInteger(expiresAt)||expiresAt>Date.now()+60000)throw Error('画布截止时间无效，请更新连接程序和插件。');
+  const active=()=>{if(revoked.has(scope))throw Error('本轮画布调用已撤销。');if(Date.now()>=expiresAt)throw Error('画布调用已过期，未执行剩余操作。请先回读目标。');};
+  async function storage<T>(promise:Promise<T>):Promise<T>{active();let timer:ReturnType<typeof setTimeout>;try{const value=await Promise.race([promise,new Promise<T>((_,reject)=>{timer=setTimeout(()=>reject(Error('画布回执存储超时，请先回读目标。')),Math.max(1,Math.min(10000,expiresAt-Date.now())));})]);active();return value;}finally{clearTimeout(timer!);}}
+  active();
+  const key=canvasReceiptPrefix+message.operationKey;
+  const prior=await storage(figma.clientStorage.getAsync(key));
+  if(prior){
+    if(prior.digest!==message.digest)throw Error('画布调用标识冲突。');
+    if(prior.state==='done')return prior.result;
+    throw Error('此操作已经开始过，请先回读目标，不能重复执行。');
+  }
+  await storage(figma.clientStorage.setAsync(key,{state:'started',digest:message.digest}));
+  const journal=await storage(figma.clientStorage.getAsync('vizzie-doubao-tool-journal'))||[];
+  journal.push(key);
+  while(journal.length>128){const old=journal.shift();if(old!==key)await storage(figma.clientStorage.deleteAsync(old));}
+  await storage(figma.clientStorage.setAsync('vizzie-doubao-tool-journal',journal));
+  const result=await executeOperations(figma,binding,message.operations,()=>revoked.has(scope),{expiresAt},async(file,index)=>{
+    let asset: Record<string, unknown> | undefined;
+    for(let offset=0;offset<file.bytes.length;offset+=EXPORT_CHUNK_BYTES){
+      active();
+      const key=message.operationKey+'/'+index+'/'+offset;
+      const data=figma.base64Encode(file.bytes.subarray(offset,offset+EXPORT_CHUNK_BYTES));
+      const ack:any=await new Promise((resolve,reject)=>{
+        const timer=setTimeout(()=>finish({error:'导出文件传输超时，请重新导出。'}),Math.max(1,Math.min(10000,expiresAt-Date.now())));
+        const finish=(value:any)=>{clearTimeout(timer);exportAcks.delete(key);value.error?reject(Error(value.error)):resolve(value);};
+        exportAcks.set(key,{scope,digest:message.digest,finish});
+        figma.ui.postMessage({type:'canvas_export_chunk',key,operationKey:message.operationKey,digest:message.digest,
+          chatId:binding.chatId,requestId:binding.requestId,callId:message.callId,index,offset,total:file.bytes.length,
+          nodeId:file.nodeId,format:file.format,data});
+      });
+      active();
+      if(ack.asset)asset=ack.asset;
+    }
+    if(!asset)throw Error('未收到导出文件回执。');
+    return asset;
+  });
+  const json=JSON.stringify(result);if(json.length>6*1024*1024)throw Error('结果超过大小限制，请回读精简结果。');
+  const receipt=json.length<8192?result:{fileKey:result.fileKey,pageId:result.pageId,deliverables:result.deliverables,requiresReadback:true,results:result.results.map(item=>({id:item.id,nodeId:item.nodeId,type:item.type,name:item.name}))};
+  await storage(figma.clientStorage.setAsync(key,{state:'done',digest:message.digest,result:receipt}));
+  return result;
+}
+figma.ui.onmessage = async (message: any) => {
+  try {
+    if (message.type === 'canvas_export_ack') {
+      const pending=exportAcks.get(message.key);
+      if(pending&&pending.digest===message.digest)pending.finish(message);
+    } else if (message.type === 'revoke_request') {
+      revoked.add(message.chatId+'/'+message.requestId);
+      for(const pending of exportAcks.values())if(pending.scope===message.chatId+'/'+message.requestId)pending.finish({error:'导出请求已撤销。'});
+      figma.ui.postMessage({type:'request_revoked',revokeId:message.revokeId,chatId:message.chatId,requestId:message.requestId});
+    } else if (message.type === 'canvas_receipt_lookup') {
+      await lookupCanvasReceipt(message);
+    } else if (message.type === 'init') {
+      const config = await figma.clientStorage.getAsync(DOUBAO_STORAGE);
+      figma.ui.postMessage({ type: 'init', requestId: message.requestId, protocol:CANVAS_PROTOCOL,receiptLookup:1,config: config || {}, selection: await selection() });
+    } else if (message.type === 'save-config') {
+      const token = String(message.token || '').trim();
+      if (token && !/^[a-f0-9]{64}$/.test(token)) throw Error('配对码格式不正确。');
+      await figma.clientStorage.setAsync(DOUBAO_STORAGE, { token, chatId: String(message.chatId || '') });
+      figma.ui.postMessage({ type: 'config-saved' });
+    } else if (message.type === 'close-plugin') {
+      figma.closePlugin();
+      return;
+    } else if (message.type === 'snapshot') {
+      figma.ui.postMessage({ type: 'snapshot', requestId: message.requestId, selection: await selection(true) });
+    } else if (message.type === 'set-panel-minimized' && typeof message.minimized === 'boolean') {
+      try {
+        setPanelMinimized(message.minimized);
+        figma.ui.postMessage({ type: 'panel-state', minimized });
+      } catch {
+        figma.ui.postMessage({ type: 'panel-state', minimized, error: '无法调整插件窗口，请重试。' });
+      }
+    } else if (message.type === 'open-node') {
+      if (message.fileKey !== figma.fileKey) throw Error('结果在另一个 Figma 文件中。请在该文件中打开设计同桌插件后重试。');
+      const node = await figma.getNodeByIdAsync(String(message.nodeId || '')).catch(() => null);
+      if (!node || node.removed || node.type === 'DOCUMENT') throw Error('找不到这个图层或页面，可能已删除或无法访问。');
+      let page: BaseNode | null = node;
+      while (page && page.type !== 'PAGE') page = page.parent;
+      if (!page || page.type !== 'PAGE') throw Error('找不到结果所在的页面。');
+      await figma.setCurrentPageAsync(page).catch(() => { throw Error('无法打开结果所在的页面，请重试。'); });
+      if (node.type !== 'PAGE') {
+        if (node.removed) throw Error('这个图层已删除。');
+        page.selection = [node as SceneNode];
+        figma.viewport.scrollAndZoomIntoView([node as SceneNode]);
+      }
+    } else if (message.type === 'canvas_call') {
+      canvasQueue = canvasQueue.then(async () => {
+        try { const result = await runCanvas(message); figma.ui.postMessage({ type: 'canvas_result', operationKey:message.operationKey,digest:message.digest,chatId:message.binding.chatId,callId: message.callId, requestId: message.binding.requestId, result }); }
+        catch (error) { figma.ui.postMessage({ type: 'canvas_result',operationKey:message.operationKey,digest:message.digest,chatId:message.binding?.chatId, callId: message.callId, requestId: message.binding?.requestId, error: error instanceof Error ? error.message : String(error) }); }
+      });
+      await canvasQueue;
+    }
+  } catch (error) {
+    figma.ui.postMessage({ type: 'error', requestId: message.requestId, error: error instanceof Error ? error.message : String(error) });
+  }
+};
+
+export {};

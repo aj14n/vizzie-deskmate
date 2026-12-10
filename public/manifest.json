@@ -1,0 +1,21 @@
+{
+  "id": "YOUR_FIGMA_PLUGIN_ID",
+  "name": "Vizzie Deskmate Local 设计同桌",
+  "api": "1.0.0",
+  "main": "code.js",
+  "ui": "index.html",
+  "capabilities": [],
+  "enableProposedApi": false,
+  "editorType": [
+    "figma"
+  ],
+  "documentAccess": "dynamic-page",
+  "networkAccess": {
+    "allowedDomains": [
+      "http://localhost:4322",
+      "ws://localhost:4322",
+      "https://p5-flow-imagex-sign.byteimg.com"
+    ],
+    "reasoning": "Connect to the paired local Doubao Work bridge for requests, real-time events and Figma results. Display generated image previews from the Doubao image CDN."
+  }
+}

@@ -1,0 +1,154 @@
+name: Connector release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (for example, v0.2.16)
+        required: true
+        type: string
+      publish:
+        description: Publish the verified draft as the latest release
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: connector-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'aj14n/vizzie-deskmate'
+    runs-on: ubuntu-24.04
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+      TZ: UTC
+    steps:
+      - name: Validate tag input
+        run: '[[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2}$ ]]'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - name: Record tagged commit
+        id: source
+        run: |
+          commit=$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")
+          [[ "$commit" =~ ^[0-9a-f]{40}$ && "$commit" == "$(git rev-parse HEAD)" ]] || exit 1
+          printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.14.0
+      - name: Install locked dependencies
+        run: npm ci --registry=https://registry.npmjs.org/ --no-audit --no-fund
+      - name: Build and test tagged source
+        run: npm run release:prepare -- "$RELEASE_TAG"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-files
+          path: dist-doubao/${{ inputs.tag }}/
+          if-no-files-found: error
+
+  stage:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ inputs.tag }}
+      RELEASE_COMMIT: ${{ needs.build.outputs.commit }}
+      PUBLISH: ${{ inputs.publish }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-files
+          path: release-files
+      - name: Verify files and prepare draft
+        working-directory: release-files
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${RELEASE_TAG#v}
+          connector="vizzie-deskmate-doubao-$version.zip"
+          assets=(
+            "$connector"
+            vizzie-release.json
+            "vizzie-deskmate-figma-$version.zip"
+            "vizzie-deskmate-migration-mac-$version.zip"
+            "vizzie-deskmate-migration-windows-$version.zip"
+          )
+          shopt -s nullglob dotglob
+          files=(*)
+          [[ ${#files[@]} -eq ${#assets[@]} ]] || exit 1
+          for file in "${assets[@]}"; do
+            [[ -f "$file" && ! -L "$file" && -s "$file" ]] || exit 1
+          done
+          hash() { sha256sum "$1" | cut -d ' ' -f 1; }
+          size() { stat -c %s "$1"; }
+          jq -e --arg version "$version" --arg commit "$RELEASE_COMMIT" \
+            --arg sha256 "$(hash "$connector")" --argjson size "$(size "$connector")" '
+              . == {version: $version, commit: $commit, sha256: $sha256, size: $size}
+              and ($size > 0 and $size <= 16777216)
+            ' vizzie-release.json >/dev/null
+
+          verify_tag() {
+            local object kind oid
+            object=$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq '.object | [.type, .sha] | @tsv') || return 1
+            read -r kind oid <<< "$object" || return 1
+            for i in {1..5}; do
+              [[ "$kind" == tag ]] || break
+              object=$(gh api "repos/$GH_REPO/git/tags/$oid" --jq '.object | [.type, .sha] | @tsv') || return 1
+              read -r kind oid <<< "$object" || return 1
+            done
+            [[ "$kind" == commit && "$oid" == "$RELEASE_COMMIT" ]]
+          }
+          verify_tag || exit 1
+          release() {
+            gh release view "$RELEASE_TAG" --json databaseId,isDraft,isPrerelease,tagName,targetCommitish
+          }
+          if ! metadata=$(release); then
+            gh release create "$RELEASE_TAG" --draft --verify-tag --target "$RELEASE_COMMIT" \
+              --title "Vizzie Deskmate $version" \
+              --notes '下载连接器 ZIP，解压后按 docs/guide.md 安装。更新助手供已有安装使用。'
+            metadata=$(release)
+          fi
+          jq -e --arg tag "$RELEASE_TAG" --arg commit "$RELEASE_COMMIT" '
+            .tagName == $tag and .targetCommitish == $commit and .isPrerelease == false
+          ' <<< "$metadata" >/dev/null
+
+          release_id=$(jq -er '.databaseId' <<< "$metadata")
+          list_assets() {
+            gh api --paginate --slurp "repos/$GH_REPO/releases/$release_id/assets?per_page=100" | jq 'add'
+          }
+          exact_asset() {
+            jq -e --arg asset "$1" --arg digest "sha256:$(hash "$1")" --argjson size "$(size "$1")" '
+              map(select(.name == $asset)) | length == 1 and
+              .[0].state == "uploaded" and .[0].digest == $digest and .[0].size == $size
+            ' <<< "$2" >/dev/null
+          }
+          remote=$(list_assets)
+          draft=$(jq -r '.isDraft' <<< "$metadata")
+          for asset in "${assets[@]}"; do
+            if exact_asset "$asset" "$remote"; then continue; fi
+            [[ "$draft" == true ]] || exit 1
+            # A failed or mismatched upload stays in the draft for review.
+            jq -e --arg name "$asset" 'all(.[]; .name != $name)' <<< "$remote" >/dev/null
+            gh release upload "$RELEASE_TAG" "$asset"
+          done
+          remote=$(list_assets)
+          jq -e --argjson count "${#assets[@]}" 'length == $count' <<< "$remote" >/dev/null
+          for asset in "${assets[@]}"; do
+            exact_asset "$asset" "$remote"
+          done
+          if [[ "$PUBLISH" == true && "$draft" == true ]]; then
+            verify_tag || exit 1
+            gh release edit "$RELEASE_TAG" --draft=false --latest --verify-tag
+          fi
+          gh release view "$RELEASE_TAG" --json url,isDraft

@@ -1,0 +1,1139 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { randomBytes, timingSafeEqual, randomUUID, createHash } from 'node:crypto';
+import { pathToFileURL, fileURLToPath } from 'node:url';
+import { WebSocketServer } from 'ws';
+import { DoubaoACP, discoverModels, defaultModel } from './doubao-acp.js';
+import { DoubaoStore, validId } from './doubao-store.js';
+import { account, discoverTeamPackage, nativeSessionForWorkspace } from './doubao-discovery.js';
+import { canvasInstructions, figmaContext, handleMcp } from './doubao-mcp.js';
+import { mcpConfigFile } from './doubao-mcp-connection.js';
+import { VERSION } from './doubao-version.js';
+import { openUpdateDesktop } from './doubao-update-desktop.js';
+import { teamPackageManager, discoverManagedTeam, bindTeamWorkspace } from './doubao-team-package.js';
+import { loadTeamProvider } from './doubao-team-provider.js';
+import { connectorUpdater, validRecovery } from './doubao-connector-update.js';
+import { publicUpdateFailure } from './doubao-update-issues.js';
+import { fetchConnectorCatalog } from './doubao-update-proof.js';
+import { installedPython } from "./doubao-python.js";
+import { CANVAS_PROTOCOL, DELIVERABLE_OPERATIONS, MAX_TEXT_LENGTH } from './doubao-operation-contract.js';
+import { saveAsset, publishImage, assetBytes, captureInputs, imageType, MAX_ASSET_BYTES } from './doubao-assets.js';
+import { listReplyFiles, readReplyFile, recordReplyFiles, verifyReplyFile } from './doubao-reply-files.js';
+import { CanvasExports } from './doubao-canvas-exports.js';
+
+import { readElicitation, validateElicitationAnswer } from './doubao-elicitation.js';
+
+const turnStates = new Set(['running', 'waiting_permission', 'waiting_input']);
+const activeStates = new Set(['connecting', 'cancelling', 'finishing', ...turnStates]);
+const origins = new Set(['null', 'https://www.figma.com', 'https://figma.com']);
+const skillPackageHeader = 'X-Vizzie-Skill-Package';
+const skillPackagePattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const equal = (a,b) => { const x=Buffer.from(a||''),y=Buffer.from(b||'');return x.length===y.length&&timingSafeEqual(x,y); };
+const short = (s,n) => typeof s === 'string' ? s.slice(0,n) : '';
+const receiptLookupLimit = 128; // The executor retains at most this many journal entries.
+const receiptLookupTimeoutMs = 5000;
+const canvasTargetKey = ({fileKey,pageId}) => JSON.stringify([fileKey,pageId]);
+const mcpStdio = fileURLToPath(new URL('./doubao-mcp-stdio.js', import.meta.url));
+const mcpBash = fileURLToPath(new URL('./doubao-mcp-client.js', import.meta.url));
+const workspaceInstructions = [
+  '# Vizzie Deskmate 设计同桌', canvasInstructions,
+  '团队图像脚本所需 Python 可用 local_runtime 查询。', '',
+].join('\n\n');
+
+// Recognize only exact copies of earlier managed files.
+const previousWorkspaceInstructionDigests = new Map([
+  [378, '9c413d37d97b1bb4727247136428cd068fb05910064f1d3b6d02ac75f9d69a7e'],
+  [1091, '5ae95467314da37c2b92c65df84efc4e2bf49f00ebdaa9eb1e17d88e94fc011b'],
+  [1455, 'bfa67279c6d4541d230b29328c89f635137e8e5538e8be59b3a8e11a0ed62959'],
+]);
+
+function initializeWorkspaceInstructions(root, workspace) {
+  const expected=path.join(fs.realpathSync(root),path.relative(root,workspace));
+  if(fs.realpathSync(workspace)!==expected)return;
+  const file=path.join(workspace,'AGENTS.md');
+  try{
+    fs.writeFileSync(file,workspaceInstructions,{mode:0o600,flag:'wx'});
+    return;
+  }catch(error){
+    if(error.code!=='EEXIST')throw error;
+  }
+  const info=fs.lstatSync(file,{throwIfNoEntry:false});
+  const digest=info?.isFile()&&previousWorkspaceInstructionDigests.get(info.size);
+  if(!digest||createHash('sha256').update(fs.readFileSync(file)).digest('hex')!==digest)return;
+  const replacement=path.join(workspace,'.vizzie-instructions-'+randomUUID());
+  fs.writeFileSync(replacement,workspaceInstructions,{mode:0o600,flag:'wx'});
+  try{fs.renameSync(replacement,file);}
+  finally{fs.rmSync(replacement,{force:true});}
+}
+
+function acpRegistrationFailure(error) {
+  if (error.code === -32603 && error.message === 'Internal error: MCP server startup failed.') return 'startup-failed';
+  if (error.code === 'ACP_TIMEOUT' ||
+      (error.code === -32603 && error.message === 'Internal error: MCP servers did not become ready in time.')) return 'timeout';
+  if (error.code === -32602) return 'invalid-params';
+  return 'acp-error';
+}
+export function validateTurn(body) {
+  if (!validId(body.requestId)) throw Error('这条消息格式有误，请重新打开插件。');
+  if (typeof body.prompt !== 'string' || !body.prompt.trim()) throw Error('请先输入消息。');
+  if (body.prompt.length > 32000) throw Error('消息太长，请缩短到 32,000 字符以内。');
+  if (!body.selection || !body.selection.fileKey || !body.selection.pageId || !Array.isArray(body.selection.nodes)) throw Error('未能读取当前 Figma 页面，请在设计文件中重新打开插件。');
+  if(body.selection.nodes.length>12||body.selection.total>12)throw Error('最多可选 12 个图层。请减少选中的图层再发送。');
+  if(body.selection.total!==undefined&&(!Number.isSafeInteger(body.selection.total)||body.selection.total!==body.selection.nodes.length))throw Error('未能读取完整选区，请重新选择图层再发送。');
+  const selection={fileKey:short(body.selection.fileKey,160),pageId:short(body.selection.pageId,120),pageName:short(body.selection.pageName,200),
+    nodes:body.selection.nodes.map(n=>({id:short(n.id,120),name:short(n.name,300),type:short(n.type,60),width:n.width,height:n.height,x:n.x,y:n.y,...(typeof n.text==='string'?{text:n.text.slice(0,MAX_TEXT_LENGTH),textTruncated:n.textTruncated===true||n.text.length>MAX_TEXT_LENGTH}:{})}))};
+  if(selection.nodes.some(n=>!n.id))throw Error('未能读取选中的图层，请重新选择再发送。');
+  if(body.attachments&&(!Array.isArray(body.attachments)||body.attachments.length>8))throw Error('每轮最多 8 个附件。');
+  return selection;
+}
+export function makeTurnPrompt(body, skill) {
+  return skill ? `/${skill}\n${body.prompt}` : body.prompt;
+}
+
+function bashFallback(root, workspace, chatId, requestId, python) {
+  const directory = fs.realpathSync(fs.mkdtempSync(path.join(root, 'bash-')));
+  const launcher = path.join(directory, 'vizzie-figma.mjs');
+  const shellQuote = value => process.platform === 'win32'
+    ? "'" + value.replaceAll("'", "''") + "'"
+    : "'" + value.replaceAll("'", "'\\''") + "'";
+  const command = (process.platform === 'win32' ? '& ' : '') + [process.execPath, launcher].map(shellQuote).join(' ');
+  const instructions = [
+    'This turn can access the Figma and file delivery tools through Bash.',
+    `Run ${command} list to discover the tools, then ${command} call TOOL with the JSON arguments on standard input.`,
+    ...(python ? [`For team image scripts, use Python at ${JSON.stringify(python)}.`] : []),
+  ].join('\n');
+  let resourceDirectory, instructionsPath, canonical;
+  const cleanup = () => {
+    for(const folder of [directory,resourceDirectory]){
+      if(folder)try{fs.rmSync(folder,{recursive:true,force:true});}catch{/* Capabilities have already been revoked. */}
+    }
+  };
+  try {
+    resourceDirectory=fs.mkdtempSync(path.join(workspace,'.vizzie-tools-'));
+    instructionsPath=path.join(resourceDirectory,'figma-tools.txt');
+    fs.writeFileSync(launcher, `process.argv.splice(2, 0, ...${JSON.stringify([chatId, root, requestId])});\nawait import(${JSON.stringify(pathToFileURL(mcpBash).href)});\n`, { mode: 0o400, flag: 'wx' });
+    fs.writeFileSync(instructionsPath, instructions, { mode: 0o400, flag: 'wx' });
+    canonical=fs.realpathSync(instructionsPath);
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+  return {
+    cleanup, instructions, instructionPaths:new Set([instructionsPath,canonical]),
+    resource: { type: 'resource_link', uri: pathToFileURL(instructionsPath).href, name: 'Figma and file delivery tools', mimeType: 'text/plain' },
+  };
+}
+
+async function attachmentBlocks(chat, attachments, resources) {
+  const blocks=[];
+  for(const {id,name,mimeType,path:file,bytes} of attachments){
+    const textual=mimeType.startsWith('text/')||mimeType==='application/json'||
+      mimeType==='application/octet-stream'&&/\.(?:txt|md|csv|tsv|json)$/i.test(name);
+    if(textual&&bytes<=64*1024){
+      const {bytes:data}=await assetBytes(chat,id);
+      try{
+        const content=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(data);
+        if(!content.includes('\0')){
+          const canonical=await fs.promises.realpath(file);
+          resources.set(file,id);
+          resources.set(canonical,id);
+          blocks.push({type:'resource_link',uri:pathToFileURL(file).href,name,mimeType});
+          continue;
+        }
+      }catch(error){
+        if(!(error instanceof TypeError))throw error;
+        // Some files declared as text contain binary data.
+      }
+    }
+    blocks.push({type:'text',text:'用户附件（可通过本机文件工具读取）\n'+JSON.stringify({name,mimeType,path:file})});
+  }
+  return blocks;
+}
+
+export async function createDoubaoBridge({ root, binary='doubao', port=4322, acpFactory=options=>new DoubaoACP(options), models, identity, discoverTeam=discoverTeamPackage, teamPackageOptions, eventLimit=40000, prewarm=true, prewarmTtlMs=60000 }={}) {
+  fs.mkdirSync(root,{recursive:true,mode:0o700});
+  const tokenFile=path.join(root,'pairing-token');
+  let token;
+  try { token=fs.readFileSync(tokenFile,'utf8').trim(); } catch { token=randomBytes(32).toString('hex');fs.writeFileSync(tokenFile,token,{mode:0o600}); }
+  if(!/^[a-f0-9]{64}$/.test(token))throw Error('本地配对数据损坏。');
+  const userId=identity||await account(binary,true);
+  const store=new DoubaoStore(path.join(root,'chats'),userId,{eventLimit});
+  const cwd=path.join(store.root,'workspace');fs.mkdirSync(cwd,{recursive:true,mode:0o700});
+  const catalog=models||await discoverModels(binary);const preferred=defaultModel(catalog);
+  let discoveryClient=acpFactory({binary,cwd,...preferred,sessionSetupTimeoutMs:60_000});
+  const mcpRoot=path.resolve(store.root,'mcp');
+  const turns=new Map(),commands=new Map(),permissions=new Map(),peers=new Set(),mcpScopes=new Map(),canvasCalls=new Map(),requestPeers=new Map(),revocations=new Map(),revokedRequests=new Map();
+  const unresolvedCanvasWrites=new Map();
+  const questions = new Map();
+  const requestKey=(chatId,requestId)=>`${chatId}/${requestId}`;
+  const operationKey=(binding,callId)=>`${userId}/${binding.chatId}/${binding.requestId}/${callId}`;
+  let healthy=false,closing=false,maintenanceUntil=0,maintenanceOwner=null;
+  let recentChatId, prewarmEpoch=0, standby;
+  const instanceId=randomUUID();
+  const updater=connectorUpdater({root,ready:()=>healthy});
+  const provider = teamPackageOptions ?? await loadTeamProvider(root);
+  const knowledge = provider ? teamPackageManager({root, ...provider,
+    busy:()=>[...store.chats.values()].some(c=>activeStates.has(c.state)) || maintenanceUntil>Date.now(),
+    reload:async installed=>{ await checkAccount(); await invalidatePrewarm(); return reloadDiscovery(installed); },
+  }) : null;
+  const isManaged = name => !!knowledge && name === knowledge.paths.name;
+  function broadcast(chat,event) {
+    if (!event || !peers.size) return event;
+    // An open panel can see a background chat's terminal event without having its earlier events.
+    const changesStatus = ['user','started','permission','question','state','finished'].includes(event.kind) || (event.kind === 'canvas_finished' && event.data.reconciled === true);
+    const packet = JSON.stringify({type:'event',chatId:chat.id,event,...(changesStatus ? {summary:store.summary(chat)} : {})});
+    for (const peer of peers) if (peer.authenticated && peer.readyState===1) peer.send(packet);
+    return event;
+  }
+  const quotaError='这段对话已达保存上限，请在新对话中继续。';
+  function stopForQuota(chat){
+    if(chat.eventLimitReached)return;
+    chat.eventLimitReached=true;chat.cancelRequested=true;chat.limitError=quotaError;
+    const active=activeStates.has(chat.state);if(active)chat.state='cancelling';
+    broadcast(chat,store.event(chat,'state',{state:chat.state,error:quotaError},chat.requestId,true));store.save(chat);
+    if(active){void revoke(chat,chat.requestId);cancelNative(chat);}
+  }
+  const publish=(chat,kind,data,requestId=chat.requestId)=>{
+    const terminal=['finished','session'].includes(kind);
+    if(chat.eventLimitReached&&!terminal)return null;
+    if(chat.eventLimitReached&&kind==='finished')data={...data,error:chat.limitError};
+    const event=store.event(chat,kind,data,requestId,terminal);
+    if(!event){stopForQuota(chat);return null;}return broadcast(chat,event);
+  };
+  function clearPermissions(chat,requestId){for(const[id,p]of permissions)if(p.chatId===chat.id&&p.requestId===requestId){permissions.delete(id);try{p.client.respond(p.rpcId,{outcome:{outcome:'cancelled'}});}catch{}if(!chat.eventLimitReached)publish(chat,'permission_resolved',{id,outcome:'cancelled'},requestId);}}
+  function clearQuestions(chat, requestId) {
+    for (const [id, question] of questions) {
+      if (question.chatId !== chat.id || question.requestId !== requestId) continue;
+      questions.delete(id);
+      try { question.client.respond(question.rpcId, { action: 'cancel' }); } catch { /* The turn may have disconnected. */ }
+      if (!chat.eventLimitReached) publish(chat, 'question_resolved', { id, action: 'cancel' }, requestId);
+    }
+  }
+  function resumeTurn(chat) {
+    const belongsToTurn = item => item.chatId === chat.id && item.requestId === chat.requestId;
+    chat.state = [...questions.values()].some(belongsToTurn) ? 'waiting_input'
+      : [...permissions.values()].some(belongsToTurn) ? 'waiting_permission' : 'running';
+    publish(chat, 'state', { state: chat.state });
+  }
+  function revoke(chat,requestId){
+    const key=requestKey(chat.id,requestId);
+    for(const[hash,scope]of mcpScopes)if(scope.binding.chatId===chat.id&&scope.binding.requestId===requestId)mcpScopes.delete(hash);
+    const turn=turns.get(chat.id);
+    if(turn?.requestId===requestId&&turn.mcpConfig){
+      try { fs.rmSync(turn.mcpConfig,{force:true}); } catch { /* The capability is already revoked. */ }
+    }
+    clearPermissions(chat,requestId);
+    clearQuestions(chat,requestId);
+    for(const call of canvasCalls.values())if(call.chat===chat&&call.binding.requestId===requestId)void call.exports.close();
+    if(revokedRequests.has(key))return revokedRequests.get(key);
+    const targets=[...(requestPeers.get(key)||[])].filter(peer=>Object.values(chat.toolReceipts||{}).some(r=>r.requestId===requestId&&r.peerConnectionId===peer.connectionId&&['pending','unknown'].includes(r.state)));requestPeers.delete(key);
+    const promise=Promise.all(targets.map(peer=>new Promise(resolve=>{
+      if(peer.readyState!==1){resolve(false);return;}
+      const id=randomUUID();const timer=setTimeout(()=>{revocations.delete(id);resolve(false);},5000);
+      revocations.set(id,{peer,resolve,timer});peer.send(JSON.stringify({type:'revoke_request',revokeId:id,chatId:chat.id,requestId}));
+    }))).then(results=>results.every(Boolean));revokedRequests.set(key,promise);return promise;
+  }
+  function cancelNative(chat) {
+    const turn=turns.get(chat.id);
+    if(turn?.prompted)try{turn.connection.client.cancel(turn.sessionId);}catch{/* Disconnect handling owns an unavailable backend. */}
+    else if(turn?.warmSlot)void retireStandby(turn.warmSlot);
+    else if(turn)void closeConnection(turn.connection);
+  }
+  function turnActive(chat, requestId) {
+    return chat.requestId===requestId&&!chat.cancelRequested&&turnStates.has(chat.state);
+  }
+  function closeConnection(connection) {
+    if(!connection)return;
+    connection.closing??=Promise.resolve().then(()=>connection.client.close()).catch(()=>false);
+    return connection.closing;
+  }
+  function createConnection(chatWorkspace, id, readTextFile) {
+    const client=acpFactory({binary,cwd:chatWorkspace,...preferred,readTextFile,formElicitation:true});
+    const connection={client,id};
+    const isCurrent=turn=>turn&&turns.get(turn.chat.id)===turn&&turn.connection===connection;
+    const activeRequest=(turn,message)=>!connection.disconnected&&!connection.closing&&isCurrent(turn)&&turn.prompted&&turn.sessionId===message.params?.sessionId&&turnActive(turn.chat,turn.requestId);
+    client.on('notification',message=>{
+      if(connection.closing||message.method!=='session/update')return;
+      const {sessionId,update}=message.params;
+      if(update.sessionUpdate==='available_commands_update')return;
+      // Ignore session/load history and configuration updates before session/prompt.
+      const turn=connection.turn;
+      if(!activeRequest(turn,message)||update.sessionUpdate==='agent_thought_chunk')return;
+      publish(turn.chat,'native',update,turn.requestId);
+    });
+    client.on('request',message=>{
+      const turn=connection.turn;
+      const reply=(error,result)=>{
+        try{
+          if(error)client.reject(message.id,error);
+          else client.respond(message.id,result);
+        }catch{/* The turn process may have closed since emitting this request. */}
+      };
+      if(message.method==='fs/read_text_file'){
+        if(activeRequest(turn,message)&&turn.fallback?.instructionPaths.has(message.params.path)){
+          return reply(null,{content:turn.fallback.instructions});
+        }
+        const assetId=activeRequest(turn,message)&&turn.resources.get(message.params.path);
+        if(!assetId)return reply('文件不属于本轮附件或工具说明。');
+        void assetBytes(turn.chat,assetId).then(({bytes})=>{
+          if(!activeRequest(turn,message))throw Error('本轮文件访问已结束。');
+          const content=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);
+          reply(null,{content});
+        }).catch(error=>reply(error.message));
+        return;
+      }
+      if (message.method === 'elicitation/create') {
+        if (!activeRequest(turn, message)) return reply(null, { action: 'cancel' });
+        const { mode, message: prompt, requestedSchema } = message.params;
+        const form = mode === 'form' && readElicitation(prompt, requestedSchema);
+        if (!form) return reply(null, { action: 'decline' });
+        const { chat, requestId } = turn;
+        if (!store.hasCapacity(chat, 3)) {
+          stopForQuota(chat);
+          return reply(null, { action: 'cancel' });
+        }
+        const id = randomUUID();
+        questions.set(id, { chatId: chat.id, requestId, client, rpcId: message.id, form });
+        chat.state = 'waiting_input';
+        publish(chat, 'question', { id, ...form }, requestId);
+        return;
+      }
+      if(message.method!=='session/request_permission')return reply('此 ACP 方法不可用。');
+      if(!activeRequest(turn,message))return reply(null,{outcome:{outcome:'cancelled'}});
+      const chat=turn.chat;
+      if(!store.hasCapacity(chat,3)){
+        stopForQuota(chat);
+        return reply(null,{outcome:{outcome:'cancelled'}});
+      }
+      const permissionId=randomUUID();
+      permissions.set(permissionId,{client,rpcId:message.id,chatId:chat.id,requestId:turn.requestId,options:message.params.options});
+      chat.state='waiting_permission';
+      publish(chat,'permission',{id:permissionId,tool:message.params.toolCall,options:message.params.options},turn.requestId);
+    });
+    client.on('disconnect',error=>{
+      connection.disconnected=error;
+      if(standby?.connection===connection)void retireStandby(standby);
+      const turn=connection.turn;
+      if(turn?.warmSlot?.connection===connection)void retireStandby(turn.warmSlot);
+      if(isCurrent(turn)&&turn.prompted){
+        turn.disconnected=error;
+        void revoke(turn.chat,turn.requestId);
+      }
+    });
+    return connection;
+  }
+  function attachConnection(turn, connection) {
+    connection.turn=turn;
+    turn.connection=connection;
+  }
+  function attachDiscovery(client){client.on('notification',message=>{
+    if(message.method==='session/update'&&message.params.update.sessionUpdate==='available_commands_update'){
+      commands.set(message.params.sessionId,message.params.update.availableCommands||[]);
+    }
+  });
+  client.on('request',message=>{
+    if(message.method==='session/request_permission')return client.respond(message.id,{outcome:{outcome:'cancelled'}});
+    client.reject(message.id,'此 ACP 方法不可用。');
+  });
+  client.on('disconnect',()=>{if(client===discoveryClient){healthy=false;void invalidatePrewarm();}});}
+  attachDiscovery(discoveryClient);
+  // A dedicated unprompted session refreshes the installed-skill catalog without importing task history.
+  let discovery;
+  try{
+    try{if(knowledge)await bindTeamWorkspace(cwd,await knowledge.installed(),knowledge.paths);}catch{/* Surface a broken knowledge install in capabilities without stopping the connector. */}
+    await discoveryClient.start();
+    discovery=await discoveryClient.create(cwd);
+    healthy=true;
+  }catch(error){
+    await discoveryClient.close();
+    throw error;
+  }
+  let discoveryRefresh=Promise.resolve();
+  const pendingDiscoveries=new Set();
+  function reloadDiscovery(expected){
+    const operation=discoveryRefresh.catch(()=>{}).then(async()=>{
+      if(closing)return false;
+      const installed=await knowledge?.installed();
+      if(expected!==undefined && (expected?.version||null)!==(installed?.version||null))return false;
+      if(knowledge)await bindTeamWorkspace(cwd,installed,knowledge.paths);
+      const candidate=acpFactory({binary,cwd,...preferred,sessionSetupTimeoutMs:60_000});
+      pendingDiscoveries.add(candidate);
+      attachDiscovery(candidate);let session;
+      try{
+        await candidate.start();session=await candidate.create(cwd);
+        const deadline=Date.now()+15000;
+        while(installed && !installed.skills.every(name=>(commands.get(session.sessionId)||[]).some(c=>c.name===name)) && Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,50));
+        const loaded=commands.get(session.sessionId)||[];
+        if(closing)return false;
+        if(installed && !installed.skills.every(name=>loaded.some(c=>c.name===name)))return false;
+        const oldClient=discoveryClient,old=discovery;
+        discoveryClient=candidate;discovery=session;healthy=true;
+        await oldClient.close();commands.delete(old.sessionId);
+        return true;
+      }finally{pendingDiscoveries.delete(candidate);if(candidate!==discoveryClient){await candidate.close();if(session)commands.delete(session.sessionId);}}
+    });
+    discoveryRefresh=operation;return operation;
+  }
+  function nativePermissionOption(){return discovery.configOptions?.find(option=>option.id==='_permissions');}
+  async function teamCatalog(skillPackage) {
+    if(isManaged(skillPackage)){
+      const managed=await discoverManagedTeam(knowledge.paths,commands.get(discovery.sessionId)||[]);
+      if(managed)return managed;
+    }
+    return discoverTeam(userId, commands.get(discovery.sessionId) || [], undefined, skillPackage);
+  }
+  async function capabilities(skillPackage, refresh = false) {
+    let team = { status: 'unconfigured', packages: [], message: '' };
+    try {
+      if (refresh) await refreshDiscovery();
+      if (skillPackage) {
+        await checkAccount();
+        team = await teamCatalog(skillPackage);
+      }
+    } catch (error) {
+      if (!skillPackage || error.accountIssue !== 'account_unavailable') throw error;
+      team = { status: 'unavailable', packages: [], issue: 'account_unavailable', message: error.message };
+    }
+    const permissionOptions = nativePermissionOption()?.options || [];
+    return { version: VERSION, connected: healthy, models: catalog, preferred, permissionOptions, teamSkillProtocol: 1, team,
+      ...(isManaged(skillPackage) && !team.issue ? { teamUpdateProtocol: 1, teamUpdate: knowledge.status() } : {}),
+      canvas: { protocol: CANVAS_PROTOCOL, backgroundWrites: false, message: '关闭 Figma 插件后画布工具尚不可用。' } };
+  }
+  async function refreshDiscovery() {
+    await checkAccount();
+    await invalidatePrewarm();
+    if(knowledge?.switching())return;
+    if(!knowledge){
+      const old=discovery; discovery=await discoveryClient.create(cwd);
+      if(old.sessionId!==discovery.sessionId)commands.delete(old.sessionId);
+      return;
+    }
+    if(!await reloadDiscovery())throw Error('知识包尚未被豆包加载，请重试刷新。');
+  }
+  function showImage(chat,asset,requestId,source,canvasCallId){
+    chat.publishedImages||={};
+    const key=[requestId,source,canvasCallId||'',asset.id].join('/');
+    if(!chat.publishedImages[key]){
+      if(!publish(chat,'image',{...asset,source,...(canvasCallId?{canvasCallId}:{})},requestId))throw Error(chat.limitError);
+      chat.publishedImages[key]=true;
+      store.save(chat);
+    }
+    return asset;
+  }
+  async function retainCanvasImages(chat,result,requestId,callId){
+    for(const item of result?.results||[])if(item.image?.base64){
+      const bytes=Buffer.from(item.image.base64,'base64');
+      const name=item.fillIndex===undefined ? `Figma-${item.nodeId}.png`
+        : `Figma-${item.nodeId}-fill-${item.fillIndex}.${imageType(bytes).split('/')[1]}`;
+      const asset=await saveAsset(chat,bytes,{name});
+      delete item.image;
+      item.asset=showImage(chat,{...asset,name},requestId,'canvas',callId);
+    }
+    return result;
+  }
+  function rememberCanvasWrite(chat,binding,callId,at) {
+    const {chatId,requestId,fileKey,pageId}=binding||{};
+    if(chatId!==chat.id||!validId(requestId)||!chat.requests||!Object.hasOwn(chat.requests,requestId)||!validId(callId)||
+      !fileKey||fileKey!==short(fileKey,160)||!pageId||pageId!==short(pageId,120))return;
+    const key=operationKey(binding,callId);
+    const receipt=chat.toolReceipts?.[key];
+    if(!receipt||!['pending','unknown'].includes(receipt.state)||receipt.requestId!==requestId||
+      typeof receipt.digest!=='string'||!/^[a-f0-9]{64}$/.test(receipt.digest))return;
+    const identity={operationKey:key,tenantId:userId,chatId,requestId,callId,digest:receipt.digest,fileKey,pageId};
+    const target=canvasTargetKey(identity);
+    const candidates=unresolvedCanvasWrites.get(target)||new Map();
+    const candidate={chat,receipt,identity,target,at};
+    candidates.set(key,candidate);
+    unresolvedCanvasWrites.set(target,candidates);
+    return candidate;
+  }
+  // Only pending calls found on disk at startup are orphaned. A new pending call is still live.
+  for(const chat of store.chats.values()) {
+    if(!Object.values(chat.toolReceipts||{}).some(r=>['pending','unknown'].includes(r?.state)))continue;
+    for(const {kind,data,requestId,at} of chat.events) {
+      if(kind==='canvas_started'&&data?.writes===true&&data.binding?.requestId===requestId) {
+        rememberCanvasWrite(chat,data.binding,data.callId,at);
+      }
+    }
+  }
+  const canLookUp=(peer,candidate)=>!closing&&peer.authenticated&&peer.readyState===1&&
+    peer.target?.receiptLookup===1&&peer.target.key===candidate.target;
+  const stillUnresolved=({chat,receipt,identity})=>!canvasCalls.has(identity.operationKey)&&
+    store.chats.get(chat.id)===chat&&chat.toolReceipts?.[identity.operationKey]===receipt&&
+    ['pending','unknown'].includes(receipt.state)&&store.hasCapacity(chat);
+  function clearReceiptLookup(peer) {
+    if(peer.receiptLookup)clearTimeout(peer.receiptLookup.timer);
+    peer.receiptLookup=null;
+  }
+  function nextReceiptLookup(peer) {
+    if(peer.receiptLookup)return;
+    while(peer.receiptBudget>0&&peer.receiptQueue.length) {
+      const candidate=peer.receiptQueue.shift();
+      if(!canLookUp(peer,candidate)||!stillUnresolved(candidate))continue;
+      const lookupId=randomUUID();
+      peer.receiptBudget--;
+      const timer=setTimeout(()=>{
+        clearReceiptLookup(peer);
+        nextReceiptLookup(peer);
+      },receiptLookupTimeoutMs);
+      peer.receiptLookup={lookupId,candidate,timer};
+      peer.send(JSON.stringify({type:'canvas_receipt_lookup',lookupId,...candidate.identity}));
+      return;
+    }
+  }
+  function queueReceiptLookup(peer,candidate) {
+    if(peer.receiptQueue.includes(candidate))return;
+    peer.receiptQueue.unshift(candidate);
+    if(peer.receiptQueue.length>peer.receiptBudget)peer.receiptQueue.pop();
+    nextReceiptLookup(peer);
+  }
+  function hintCanvasReceipt(peer,msg) {
+    const candidate=unresolvedCanvasWrites.get(peer.target?.key)?.get(msg.operationKey);
+    if(!candidate||msg.error!==undefined||!canLookUp(peer,candidate)||!stillUnresolved(candidate)||peer.receiptBudget<=0)return;
+    const {operationKey,chatId,requestId,callId,digest,fileKey,pageId}=candidate.identity;
+    if(msg.chatId!==chatId||msg.requestId!==requestId||msg.callId!==callId||msg.digest!==digest||
+      msg.result?.fileKey!==fileKey||msg.result.pageId!==pageId||
+      peer.receiptHints.has(operationKey)||peer.receiptHints.size>=receiptLookupLimit)return;
+    peer.receiptHints.add(operationKey);
+    // An in-flight lookup may have read "started"; a queued lookup has not read yet.
+    queueReceiptLookup(peer,candidate);
+  }
+  function registerCanvasTarget(peer,msg) {
+    const target={fileKey:short(msg.fileKey,160),pageId:short(msg.pageId,120),protocol:msg.protocol};
+    target.key=canvasTargetKey(target);
+    target.receiptLookup=msg.receiptLookup===1&&target.fileKey===msg.fileKey&&target.pageId===msg.pageId?1:0;
+    const changed=target.key!==peer.target?.key||target.receiptLookup!==peer.target?.receiptLookup;
+    peer.target=target;
+    if(!changed)return;
+    clearReceiptLookup(peer);
+    peer.receiptBudget=receiptLookupLimit;
+    peer.receiptQueue=target.receiptLookup!==1?[]:[...(unresolvedCanvasWrites.get(target.key)?.values()||[])]
+      .filter(stillUnresolved).sort((a,b)=>b.at-a.at).slice(0,receiptLookupLimit);
+    nextReceiptLookup(peer);
+  }
+  function receiveCanvasReceipt(peer,msg) {
+    const lookup=peer.receiptLookup;
+    if(!lookup||msg.lookupId!==lookup.lookupId)return;
+    const {candidate}=lookup;
+    const {chat,receipt,identity,target}=candidate;
+    if(!canLookUp(peer,candidate)||!Object.entries(identity).every(([key,value])=>msg[key]===value))return;
+    clearReceiptLookup(peer);
+    const result=msg.result;
+    if(stillUnresolved(candidate)&&msg.state==='done'&&!msg.error&&result?.fileKey===identity.fileKey&&result.pageId===identity.pageId&&
+      Number.isSafeInteger(result.completedOperations)&&result.completedOperations>=1&&result.completedOperations<=100&&
+      (receipt.operationCount===undefined||result.completedOperations===receipt.operationCount)&&Array.isArray(result.deliverables)) {
+      const deliverables=result.deliverables.slice(0,100).flatMap(item=>{
+        if(item?.fileKey!==identity.fileKey||typeof item.nodeId!=='string'||item.nodeId.length>160||
+          !/^I?\d+:\d+(?:;I?\d+:\d+)*$/.test(item.nodeId)||typeof item.name!=='string')return [];
+        return [{fileKey:identity.fileKey,nodeId:item.nodeId,name:item.name.slice(0,300).replace(/[\x00-\x1f\x7f]/g,' ')}];
+      });
+      const {seq,updatedAt}=chat;
+      const state=receipt.state;
+      receipt.state='done';
+      receipt.reconciled=true;
+      let event;
+      try {
+        event=store.event(chat,'canvas_finished',{
+          callId:identity.callId,state:'done',reconciled:true,result:{fileKey:identity.fileKey,pageId:identity.pageId,deliverables},
+        },identity.requestId);
+      } catch(error) {
+        if(chat.seq!==seq)chat.events.pop();
+        chat.seq=seq;chat.updatedAt=updatedAt;
+        receipt.state=state;delete receipt.reconciled;
+        throw error;
+      }
+      const candidates=unresolvedCanvasWrites.get(target);
+      candidates.delete(identity.operationKey);
+      if(!candidates.size)unresolvedCanvasWrites.delete(target);
+      broadcast(chat,event);
+    }
+    nextReceiptLookup(peer);
+  }
+  async function executeCanvas(chat,binding,args,callId){
+    if(!turnActive(chat,binding.requestId))throw Error('本轮任务已结束或终止。');
+    if(!args||!validId(callId)||!Array.isArray(args.operations)||args.operations.length<1||args.operations.length>100||typeof args.description!=='string'||args.description.length>300)throw Error('画布调用参数无效。');
+    const expiresAt=Date.now()+45000;
+    const key=operationKey(binding,callId);
+    const digest=createHash('sha256').update(JSON.stringify({binding,operations:args.operations})).digest('hex');
+    chat.toolReceipts ||= {};
+    function replay(previous){if(previous.digest!==digest||previous.requestId!==binding.requestId)throw Error('画布调用 ID 已绑定其他操作。');if(previous.reconciled)throw Error('此操作已核对完成，但原工具输出未保留。请勿重复写入。');if(previous.state==='done')return previous.result;throw Error('此操作结果尚未确认或已失败；请先用新的只读调用回读目标，不要重复写入。');}
+    if(chat.toolReceipts[key])return replay(chat.toolReceipts[key]);
+    const operations=[];
+    for (const operation of args.operations) {
+      if (operation.op === 'image' || operation.op === 'replace_image_fill') {
+        const { bytes } = await assetBytes(chat, operation.assetId);
+        if(bytes.length>MAX_ASSET_BYTES)throw Error('放入画布的图片不能超过 8 MB，请先用本地工具缩小图片。');
+        imageType(bytes);
+        operations.push({ ...operation, _imageBase64: bytes.toString('base64') });
+      } else operations.push(operation);
+    }
+    if(!turnActive(chat,binding.requestId))throw Error('本轮任务已结束或终止。');
+    if(chat.toolReceipts[key])return replay(chat.toolReceipts[key]);
+    if(Date.now()>=expiresAt)throw Error('画布请求准备超时，未发送操作。');
+    const targets=[...peers].filter(p=>p.authenticated&&p.readyState===1&&p.target?.fileKey===binding.fileKey&&p.target?.pageId===binding.pageId);
+    const peer=targets.find(p=>p.target.protocol===CANVAS_PROTOCOL);
+    if(!peer&&targets.length)throw Error('Figma 插件执行协议不匹配。请更新后关闭并重新打开插件。');
+    if(!peer)throw Error('目标文件的 Figma 插件未连接到原页面。关闭面板后当前路径无法写画布。');
+    chat.toolReceipts[key]={requestId:binding.requestId,digest,state:'pending',peerConnectionId:peer.connectionId,expiresAt,operationCount:operations.length};store.save(chat);
+    const owners=requestPeers.get(requestKey(chat.id,binding.requestId))||new Set();owners.add(peer);requestPeers.set(requestKey(chat.id,binding.requestId),owners);
+    const writes=operations.some(op=>{
+      if(op.op==='set')return op.width!==undefined||op.height!==undefined||Object.keys(op.props??{}).length>0;
+      return op.op==='remove'||DELIVERABLE_OPERATIONS.includes(op.op);
+    });
+    if(!publish(chat,'canvas_started',{callId,description:args.description,binding,expiresAt,writes},binding.requestId)){chat.toolReceipts[key].state='failed';store.save(chat);throw Error(chat.limitError);}
+    return new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>loseCanvasCall(key,'画布回执超时，结果不确定。请先回读。'),60000);
+      const exports=new CanvasExports(chat,operations,()=>canvasCalls.has(key)&&turnActive(chat,binding.requestId)&&!chat.cancelRequested&&Date.now()<expiresAt);
+      canvasCalls.set(key,{peer,chat,binding,callId,digest,writes,resolve,reject,timer,exports});
+      peer.send(JSON.stringify({type:'canvas_call',operationKey:key,callId,digest,operations,binding,expiresAt}));
+    });
+  }
+  function loseCanvasCall(key,message){
+    const call=canvasCalls.get(key);
+    if(!call)return;
+    clearTimeout(call.timer);canvasCalls.delete(key);
+    void call.exports.close();
+    call.chat.toolReceipts[key].state='unknown';store.save(call.chat);
+    publish(call.chat,'canvas_finished',{callId:call.callId,state:'unknown',error:message},call.binding.requestId);
+    call.reject(Error(message));
+    if(!call.writes)return;
+    const candidate=rememberCanvasWrite(call.chat,call.binding,call.callId,Date.now());
+    if(candidate)for(const peer of peers)if(canLookUp(peer,candidate)&&peer.receiptBudget>0)queueReceiptLookup(peer,candidate);
+  }
+  const registration=(startedAt,transport,detail)=>({transport,durationMs:Math.round(performance.now()-startedAt),...detail});
+  const registrationFailure=(startedAt,error,reason,detail)=>Object.assign(error,{mcpRegistration:registration(startedAt,null,{reason,...detail})});
+  const unknownRegistration=startedAt=>registrationFailure(startedAt,Error('无法确认豆包原生 MCP 工具目录已就绪，本轮未发送。'),'readiness-unknown');
+  const openSession=(client,sessionId,workspace,mcpServers)=>sessionId
+    ? client.load(sessionId,workspace,mcpServers) : client.create(workspace,mcpServers);
+  async function registerNative(connection,chat,workspace,sessionId,startedAt,checkCurrent){
+    const configDir=path.join(mcpRoot,chat.id);
+    fs.mkdirSync(configDir,{recursive:true,mode:0o700});
+    const readyFile=path.join(configDir,'.ready-'+randomUUID());
+    fs.writeFileSync(readyFile,'',{mode:0o600,flag:'wx'});
+    const marker=()=>{try{return fs.readFileSync(readyFile,'utf8');}catch{return null;}};
+    const {client}=connection;
+    try{
+      await client.start();
+      checkCurrent();
+      try{
+        const info=await openSession(client,sessionId,workspace,[{name:'vizzie-figma',command:process.execPath,args:[mcpStdio,chat.id,mcpRoot,readyFile,connection.id],env:[]}]);
+        return {info,mcp:marker()==='ready'?registration(startedAt,'native'):null};
+      }catch(error){
+        checkCurrent();
+        const reason=acpRegistrationFailure(error);
+        if(reason!=='startup-failed')throw registrationFailure(startedAt,error,reason);
+        if(marker()!=='')throw unknownRegistration(startedAt);
+        return {fallbackReason:reason};
+      }
+    }finally{
+      try{fs.rmSync(readyFile,{force:true});}catch{/* This marker carries no credentials. */}
+    }
+  }
+  function retireStandby(slot=standby) {
+    if(!slot)return;
+    if(!slot.retired){
+      clearTimeout(slot.timer);
+      slot.accountCheck?.abort();
+      slot.retired=closeConnection(slot.connection).finally(()=>{if(standby===slot)standby=null;});
+      slot.stop();
+    }
+    return slot.retired;
+  }
+  function invalidatePrewarm() {
+    prewarmEpoch++;
+    return retireStandby();
+  }
+  function focusChat(chatId) {
+    if(recentChatId===chatId)return;
+    recentChatId=chatId;
+    void invalidatePrewarm();
+  }
+  function primeConnection(turn) {
+    const {chat,sessionId}=turn;
+    if(!prewarm||standby||!healthy||closing||maintenanceUntil>Date.now()||turn.prewarmEpoch!==prewarmEpoch||
+      chat.id!==recentChatId||store.chats.get(chat.id)!==chat||!store.hasCapacity(chat,8))return;
+    const workspace=chat.cwd;
+    const startedAt=performance.now();
+    let connection;
+    try{connection=createConnection(workspace,'warm-'+randomUUID(),true);}catch{return;}
+    const slot={chat,sessionId,workspace,connection,expiresAt:startedAt+prewarmTtlMs};
+    slot.stopped=new Promise(resolve=>{slot.stop=resolve;});
+    standby=slot;
+    slot.timer=setTimeout(()=>void retireStandby(slot),prewarmTtlMs);
+    slot.timer.unref();
+    const checkStandby=()=>{
+      if(slot.retired||connection.disconnected)throw Error('预热连接已关闭。');
+    };
+    slot.preparing=(async()=>{
+      if(!identity){
+        slot.accountCheck=new AbortController();
+        const currentUser=await account(binary,false,slot.accountCheck.signal);
+        slot.accountCheck=null;
+        if(currentUser!==userId)throw Error('豆包账号已切换。');
+      }
+      checkStandby();
+      const {info,mcp}=await registerNative(connection,chat,workspace,sessionId,startedAt,checkStandby);
+      checkStandby();
+      if(!info||!mcp||info.sessionId&&info.sessionId!==sessionId)throw unknownRegistration(startedAt);
+      return slot.ready={info,mcp};
+    })().catch(()=>{void retireStandby(slot);});
+  }
+  async function claimStandby(turn, workspace) {
+    const slot=standby;
+    if(!slot)return;
+    if(store.chats.get(slot.chat.id)!==slot.chat){await retireStandby(slot);return;}
+    if(slot.chat!==turn.chat)return;
+    if(slot.retired||slot.expiresAt<=performance.now()||slot.workspace!==workspace||
+      slot.sessionId!==turn.chat.sessionId||turn.prewarmEpoch!==prewarmEpoch){
+      await retireStandby(slot);
+      return;
+    }
+    standby=null;
+    attachConnection(turn,slot.connection);
+    turn.sessionId=slot.sessionId;
+    turn.warmSlot=slot;
+    const prewarmState=slot.ready?'ready':'joined';
+    try{
+      const prepared=slot.ready??await Promise.race([slot.preparing,slot.stopped]);
+      if(slot.retired||!prepared||slot.expiresAt<=performance.now()){
+        await retireStandby(slot);
+        return;
+      }
+      return {...prepared,prewarmState};
+    }finally{
+      clearTimeout(slot.timer);
+      turn.warmSlot=null;
+    }
+  }
+  async function ensure(turn,chatWorkspace,checkCancelled,python){
+    const {chat,requestId}=turn;
+    const startedAt=performance.now();
+    const native=createConnection(chatWorkspace,requestId,turn.resources.size>0);
+    attachConnection(turn,native);
+    let {info,mcp,fallbackReason}=await registerNative(native,chat,chatWorkspace,chat.sessionId,startedAt,checkCancelled);
+    if(fallbackReason){
+      await closeConnection(native);
+      checkCancelled();
+      turn.fallback=bashFallback(mcpRoot,chatWorkspace,chat.id,requestId,python);
+      const fallback=createConnection(chatWorkspace,requestId,true);
+      attachConnection(turn,fallback);
+      try{
+        await fallback.client.start();
+        checkCancelled();
+        info=await openSession(fallback.client,chat.sessionId,chatWorkspace,[]);
+      }catch(cause){
+        checkCancelled();
+        throw registrationFailure(startedAt,cause,acpRegistrationFailure(cause),{fallbackReason});
+      }
+      mcp=registration(startedAt,'bash',{fallbackReason});
+    }
+    const sessionId=chat.sessionId||info?.sessionId;
+    if(!info||typeof sessionId!=='string'||!sessionId||info.sessionId&&info.sessionId!==sessionId)throw unknownRegistration(startedAt);
+    if([...store.chats.values()].some(other=>other!==chat&&other.sessionId===sessionId))throw Error('此豆包会话已绑定到设计同桌的其他对话。');
+    // Save a known native ID even when the catalog could not be verified.
+    chat.cwd=chatWorkspace;chat.sessionId=sessionId;
+    if(mcp)chat.config=info.configOptions;
+    store.save(chat);
+    if(!mcp)throw unknownRegistration(startedAt);
+    turn.sessionId=sessionId;
+    return {info,mcp};
+  }
+  async function configureTurn(turn,info,modelId,effort,mode,checkCancelled){
+    const {client}=turn.connection;
+    await client.configure(turn.sessionId,'model',modelId);
+    checkCancelled();
+    const config=await client.configure(turn.sessionId,'effort',effort);
+    checkCancelled();
+    if(config.configOptions.find(o=>o.id==='model')?.currentValue!==modelId||config.configOptions.find(o=>o.id==='effort')?.currentValue!==effort)throw Error('未能应用所选模型或思考深度，消息未发送。');
+    const permissionOption=info.configOptions?.find(o=>o.id==='_permissions');
+    if(permissionOption){
+      if(!permissionOption.options.some(o=>o.value===mode))throw Error('豆包不支持所选权限，请在运行设置中重新选择。');
+      const result=await client.configure(turn.sessionId,'_permissions',mode);
+      if(result.configOptions.find(o=>o.id==='_permissions')?.currentValue!==mode)throw Error('未能应用所选权限，消息未发送。');
+    }else if(mode!=='ask_always')throw Error('当前豆包版本不支持所选权限。请更新豆包工作，或选择「每次询问」。');
+    checkCancelled();
+    if(turn.connection.disconnected)throw turn.connection.disconnected;
+    if(permissionOption)turn.chat.permissionMode=mode;
+    turn.chat.model=modelId;turn.chat.effort=effort;turn.chat.config=info.configOptions;
+  }
+  async function checkAccount() {
+    if (identity) return;
+    const currentUser = await account(binary).catch(() => {
+      void invalidatePrewarm();
+      throw Object.assign(Error('无法确认豆包当前登录身份。请在豆包工作中确认已登录后重试。'), { accountIssue: 'account_unavailable' });
+    });
+    if(currentUser!==userId){
+      void invalidatePrewarm();
+      throw Object.assign(Error('豆包账号已切换。请重启本机连接器，再重新打开插件。'), { accountIssue: 'account_changed' });
+    }
+  }
+  async function run(turn,body,selection){
+    let result,error,canPrewarm=false;
+    const {chat,requestId,skillPackage}=turn;
+    const checkCancelled=()=>{if(chat.cancelRequested||chat.requestId!==requestId)throw Object.assign(Error('会话准备期间已终止，本轮没有发送给豆包。'),{cancelledBeforePrompt:true});};
+    try{
+      if(!healthy)throw Error('豆包连接中断，请重启本地连接程序。');
+      if(!identity)await checkAccount();
+      checkCancelled();
+      const ownedWorkspace=path.join(store.root,'workspaces',chat.id);
+      const chatWorkspace=chat.cwd||(chat.sessionId?cwd:ownedWorkspace);
+      fs.mkdirSync(chatWorkspace,{recursive:true,mode:0o700});
+      if(chatWorkspace===ownedWorkspace||chatWorkspace===cwd)initializeWorkspaceInstructions(store.root,chatWorkspace);
+      if(isManaged(skillPackage))await bindTeamWorkspace(chatWorkspace,await knowledge.installed(),knowledge.paths);
+      chat.cwd=chatWorkspace;
+      const inputs=await captureInputs(chat,body);
+      turn.resources=new Map();
+      const blocks=await attachmentBlocks(chat,inputs.attachments,turn.resources);
+      const python=await installedPython(root);
+      checkCancelled();
+      const modelId=body.model||chat.model||preferred.model;const model=catalog.find(m=>m.id===modelId);
+      if(!model)throw Error('所选模型已不可用，请重新选择。');
+      const effort=body.effort||chat.effort||(model.efforts.includes('medium')?'medium':model.default_effort);
+      if(!model.efforts.includes(effort))throw Error('这个模型不支持所选思考深度，请在运行设置中重新选择。');
+      const mode=body.permissionMode||chat.permissionMode||'ask_always';
+      let skill;
+      if(body.skill){
+        const team=await teamCatalog(skillPackage);
+        const pkg=team.packages[0], selected=pkg?.skills.find(item=>item.name===body.skill);
+        if(!['ready','partial'].includes(team.status)||!selected?.available||!selected.verified)throw Error(selected?.reason||team.message||'所选技能暂不可用，请刷新后重新选择。');
+        if(body.expectedTeamVersion&&body.expectedTeamVersion!==pkg.version||body.expectedSkillHash&&body.expectedSkillHash!==selected.packageHash)throw Error('所选技能已更新，请刷新后重新发送。');
+        skill=selected.name;
+      }
+      checkCancelled();
+      const waitingSince=performance.now();
+      let prepared=await claimStandby(turn,chatWorkspace);
+      let waitMs=Math.round(performance.now()-waitingSince);
+      if(prepared){
+        try{
+          checkCancelled();
+          await configureTurn(turn,prepared.info,modelId,effort,mode,checkCancelled);
+        }catch{
+          await closeConnection(turn.connection);
+          checkCancelled();
+          prepared=null;
+        }
+      }
+      const prewarmHit=!!prepared;
+      if(!prepared){
+        checkCancelled();
+        if(turn.connection&&!identity)await checkAccount();
+        checkCancelled();
+        prepared=await ensure(turn,chatWorkspace,checkCancelled,python);
+        waitMs=Math.round(performance.now()-waitingSince);
+        checkCancelled();
+        await configureTurn(turn,prepared.info,modelId,effort,mode,checkCancelled);
+      }
+      const {fileKey,pageId,nodes}=selection;
+      const binding={chatId:chat.id,requestId,sessionId:turn.sessionId,fileKey,pageId,nodes:nodes.map(({id})=>({id}))};
+      chat.binding=binding;
+      const capability=randomBytes(32).toString('hex');
+      mcpScopes.set(createHash('sha256').update(capability).digest('hex'),{chat,turn,binding,selection,selectionImages:inputs.selectionImages,python});
+      const connectionId=turn.connection.id;
+      turn.mcpConfig=mcpConfigFile(mcpRoot,chat.id,connectionId);
+      fs.writeFileSync(turn.mcpConfig,JSON.stringify({
+        url:`http://127.0.0.1:${server.address().port}/mcp`,token:capability,requestId,chatId:chat.id,connectionId,
+      }),{mode:0o600,flag:'wx'});
+      if(turn.fallback)blocks.push(turn.fallback.resource);
+      chat.state='running';
+      publish(chat,'started',{sessionId:turn.sessionId,model:modelId,modelName:model.name,effort,permissionMode:chat.permissionMode,binding,mcpRegistration:{...prepared.mcp,prewarmHit,prewarmState:prepared.prewarmState||'cold',waitMs}});
+      checkCancelled();
+      turn.prompted=true;
+      result=await turn.connection.client.prompt(turn.sessionId,makeTurnPrompt(body,skill),blocks);
+    }catch(cause){
+      error=cause;
+      if(!turn.prompted)try{checkCancelled();}catch(cancelled){error=cancelled;}
+    }
+    try{
+      chat.state='finishing';
+      turn.prompted=false;
+      const revoked=revoke(chat,requestId);
+      const closed=await closeConnection(turn.connection);
+      const canvasStopped=await revoked;
+      const terminalState=turn.disconnected?'interrupted':error?(error.cancelledBeforePrompt?'cancelled':'failed'):result.stopReason==='cancelled'?'cancelled':'done';
+      chat.replyFiles ||= {};
+      chat.replyFiles[requestId]=await recordReplyFiles(store.root,chat,requestId,terminalState).catch(()=>[]);
+      chat.state=terminalState;
+      chat.requests[requestId].state=chat.state;publish(chat,'finished',{state:chat.state,stopReason:result?.stopReason,error:turn.disconnected?.message||error?.message,mcpRegistration:error?.mcpRegistration,...(!canvasStopped?{canvasOutcome:'unknown',warning:'画布撤销没有得到回执，请先回读结果。'}:{})},requestId);
+      canPrewarm=closed===true&&canvasStopped&&!!result&&['done','cancelled'].includes(terminalState);
+    }finally{
+      turn.fallback?.cleanup();
+      revokedRequests.delete(requestKey(chat.id,requestId));
+      if(turns.get(chat.id)===turn)turns.delete(chat.id);
+    }
+    if(canPrewarm)primeConnection(turn);
+    if(!identity&&chat.cwd)void nativeSessionForWorkspace(binary,chat.cwd).then(nativeId=>{if(nativeId){chat.nativeSessionId=nativeId;publish(chat,'session',{nativeSessionId:nativeId},requestId);}}).catch(()=>{});
+  }
+  const server=http.createServer(async(req,res)=>{
+    const send=(status,value)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(JSON.stringify(value));};
+    const host=req.headers.host;const origin=req.headers.origin;
+    if(!['127.0.0.1:'+server.address().port,'localhost:'+server.address().port].includes(host)||origin&&!origins.has(origin))return send(403,{error:'来源不匹配。'});
+    if(origin)res.setHeader('Access-Control-Allow-Origin',origin);res.setHeader('Vary','Origin');
+    if(req.method==='OPTIONS'){res.setHeader('Access-Control-Allow-Headers',`Authorization, Content-Type, ${skillPackageHeader}`);res.setHeader('Access-Control-Allow-Methods','GET, POST, OPTIONS');res.setHeader('Access-Control-Allow-Private-Network','true');return send(200,{});}
+    if(req.url==='/health'&&req.method==='GET')return send(200,{product:'vizzie-deskmate',version:VERSION,connected:healthy,maintenance:maintenanceUntil>Date.now()});
+    if(req.url==='/mcp'){
+      const supplied=String(req.headers.authorization||'').replace(/^Bearer /,'');
+      const hash=createHash('sha256').update(supplied).digest('hex');
+      const scope=mcpScopes.get(hash);
+      const active=()=>scope&&mcpScopes.get(hash)===scope&&scope.turn.prompted&&turnActive(scope.chat,scope.binding.requestId);
+      if(!active()||req.headers['x-vizzie-request-id']!==scope.binding.requestId)return send(401,{error:'本轮 MCP 连接已过期。'});
+      if(req.method!=='POST')return send(405,{error:'Only POST is supported.'});
+      try{
+        let size=0;
+        const chunks=[];
+        for await(const chunk of req){
+          size+=chunk.length;
+          if(size>256*1024)throw Error('MCP request too large.');
+          chunks.push(chunk);
+        }
+        if(!active())return send(401,{error:'本轮 MCP 连接已过期。'});
+        const body=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const {chat,binding,selection,selectionImages,python}=scope;
+        const {requestId}=binding;
+        const checkActive=()=>{if(!active())throw Error('本轮 MCP 连接已过期。');};
+        await handleMcp(req,res,body,{
+          context:nodeId=>figmaContext(selection,selectionImages,nodeId),
+          runtime:{workspace:chat.cwd,...(python?{python}:{})},
+          checkActive,
+          execute:(args,callId)=>executeCanvas(chat,binding,args,callId),
+          observe:data=>publish(chat,'mcp',data,requestId),
+          publish:async file=>{
+            const asset=await publishImage(chat,file);
+            checkActive();
+            return showImage(chat,asset,requestId,'published');
+          },
+          deliver:async file=>{
+            const reference=await verifyReplyFile(store.root,chat,requestId,file);
+            checkActive();
+            if(!chat.events.some(e=>e.kind==='file'&&e.requestId===requestId&&e.data.path===reference.path)){
+              if(!publish(chat,'file',reference,requestId))throw Error(chat.limitError);
+            }
+            return reference;
+          },
+        });
+      }catch(error){if(!res.headersSent)send(400,{error:error.message});else res.end();}
+      return;
+    }
+    if(!equal(req.headers.authorization,'Bearer '+token))return send(401,{error:'配对码无效，请在连接设置中重新输入。'});
+    const skillPackage = req.headers[skillPackageHeader.toLowerCase()];
+    if (skillPackage !== undefined && (typeof skillPackage !== 'string' || !skillPackagePattern.test(skillPackage))) {
+      return send(400, { error: '团队技能包标识无效。' });
+    }
+    try{
+      const url=new URL(req.url,'http://localhost');
+      if(url.pathname==='/connector-release'){
+        if(req.method!=='GET')return send(405,{error:'此操作不可用。'});
+        if(url.search)return send(400,{error:'发行查询请求无效。'});
+        try{return send(200,await fetchConnectorCatalog());}
+        catch{return send(503,{error:'无法读取正式版本。'});}
+      }
+      let body={};
+      if(req.method==='POST'){let size=0,chunks=[];for await(const c of req){size+=c.length;if(size>24*1024*1024)throw Error('消息内容过大，请减少附件或选中的图层再发送。');chunks.push(c);}body=JSON.parse(Buffer.concat(chunks).toString('utf8'));}
+      if(url.pathname==='/team-plugin/check' || url.pathname==='/team-plugin/update'){
+        if(!isManaged(skillPackage))return send(404,{error:'此团队尚未配置知识服务。'});
+        await checkAccount();
+        if(url.pathname==='/team-plugin/check'){
+          if(req.method!=='POST' || !body || Object.keys(body).some(k=>k!=='login') || body.login!==undefined&&typeof body.login!=='boolean')return send(400,{error:'知识包检查请求无效。'});
+          return send(200,await knowledge.check(body.login===true));
+        }
+        if(req.method==='GET')return send(200,knowledge.status());
+        if(req.method!=='POST' || !body || typeof body.version!=='string' || Object.keys(body).some(k=>!['version','login'].includes(k)) || body.login!==undefined&&typeof body.login!=='boolean')return send(400,{error:'知识包更新请求无效。'});
+        return send(202,knowledge.start(body.version,{login:body.login===true}));
+      }
+      if(url.pathname==='/connector-update/open'){
+        if(req.method!=='POST')return send(405,{error:'此操作不可用。'});
+        if(!body || Object.keys(body).length!==1 || !['doubaoWork','storage'].includes(body.destination))return send(400,{error:'未知的更新操作。'});
+        try {await openUpdateDesktop(body.destination);return send(200,{opened:true});}
+        catch {return send(503,{error:body.destination==='storage'?'请从系统设置打开存储空间。':'请从电脑上打开豆包工作。'});}
+      }
+      if(url.pathname==='/connector-update'){
+        try {
+          if(req.method==='GET')return send(200,{...updater.status(), updateProtocol:2});
+          if(req.method!=='POST')return send(405,{error:'此操作不可用。'});
+          if(!body || typeof body.version!=='string' || Object.keys(body).some(k=>k!=='version'&&k!=='recovery') ||
+             (Object.hasOwn(body,'recovery')&&!validRecovery(body.recovery))) return send(400,{error:'更新请求无效。'});
+          return send(202,{...updater.start(body.version,[...store.chats.values()].some(c=>activeStates.has(c.state)),body.recovery), updateProtocol:2});
+        } catch(error) {
+          const {issue,userMessage,missingBytes}=publicUpdateFailure(error);
+          return send(409,{phase:'failed',issue,error:userMessage,...(missingBytes?{missingBytes}:{}),updateProtocol:2});
+        }
+      }
+      if(req.method==='GET'&&url.pathname==='/capabilities')return send(200,await capabilities(skillPackage));
+      if(req.method==='POST'&&url.pathname==='/maintenance'){
+        if(body.active===false){if(body.owner!==maintenanceOwner||body.instanceId!==instanceId)return send(409,{error:'维护许可不属于本实例或本次操作。'});maintenanceUntil=0;maintenanceOwner=null;return send(200,{maintenance:false});}
+        if(knowledge?.switching())return send(409,{error:'知识包正在切换，请稍后重试。'});
+        if(!validId(body.owner))return send(400,{error:'维护操作标识无效。'});
+        if(maintenanceUntil>Date.now()&&maintenanceOwner!==body.owner)return send(409,{error:'另一个维护操作正在进行，请稍后重试。'});
+        if([...store.chats.values()].some(c=>activeStates.has(c.state)))return send(409,{code:'active_tasks',error:'仍有豆包任务运行，请完成任务，或在设计同桌插件中将其终止，再重试。'});
+        maintenanceOwner=body.owner;maintenanceUntil=Date.now()+60000;void invalidatePrewarm();return send(200,{maintenance:true,expiresAt:maintenanceUntil,instanceId});
+      }
+      if(req.method==='POST'&&url.pathname==='/refresh')return send(200,await capabilities(skillPackage,true));
+      if(req.method==='GET'&&url.pathname==='/chats')return send(200,store.list());
+      if(req.method==='POST'&&url.pathname==='/chats'){
+        const permissions = nativePermissionOption();
+        const options = permissions?.options || [];
+        const defaultMode = ['always_allow', 'ask_always'].find(mode => options.some(option => option.value === mode)) ?? permissions?.currentValue;
+        const chat=store.create(defaultMode);
+        focusChat(chat.id);
+        return send(201,chat);
+      }
+      const assetMatch=url.pathname.match(/^\/chats\/([a-f0-9-]{36})\/assets\/([a-f0-9]{64})$/i);
+      if(req.method==='GET'&&assetMatch){const {asset,bytes}=await assetBytes(store.get(assetMatch[1]),assetMatch[2]);res.writeHead(200,{'Content-Type':asset.mimeType,'Content-Length':bytes.length,'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff',...(asset.exported?{'Content-Disposition':'attachment'}:{})});res.end(bytes);return;}
+      const fileMatch=url.pathname.match(/^\/chats\/([a-f0-9-]{36})\/files(?:\/([a-f0-9-]{36})\/([a-f0-9]{64}))?$/i);
+      if(req.method==='GET'&&fileMatch){
+        const chat=store.get(fileMatch[1]);
+        if(!fileMatch[2])return send(200,await listReplyFiles(store.root,chat));
+        const bytes=await readReplyFile(store.root,chat,fileMatch[2],fileMatch[3]);
+        if(!bytes)return send(404,{error:'本轮交付文件已变化或无法读取。'});
+        res.writeHead(200,{'Content-Type':'application/octet-stream','Content-Length':bytes.length,'Content-Disposition':'attachment','Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'});
+        res.end(bytes);return;
+      }
+      const match=url.pathname.match(/^\/chats\/([a-f0-9-]{36})(?:\/(events|turn|cancel|permission|answer))?$/i);
+      if(!match)return send(404,{error:'入口不存在。'});
+      const chat=store.get(match[1]);
+      if(req.method==='GET'&&match[2]==='events')return send(200,{events:store.since(chat.id,Number(url.searchParams.get('after'))||0),state:chat.state,seq:chat.seq});
+      if(req.method==='GET'&&!match[2]){
+        const { replyFiles, ...visibleChat }=chat;
+        return send(200,visibleChat);
+      }
+      if(req.method==='POST'&&match[2]==='turn'){
+        if(closing||maintenanceUntil>Date.now()||updater.status().phase==='installing'||knowledge?.switching())return send(503,{error:'连接程序正在维护，请稍后重试。'});
+        const selection=validateTurn(body);
+        const fingerprint=createHash('sha256').update(JSON.stringify({
+          prompt:body.prompt,selection,previews:body.selection.nodes.map(n=>n.previewDataUrl||''),attachments:body.attachments||[],
+          model:body.model||'',effort:body.effort||'',permissionMode:body.permissionMode||'',skill:body.skill||'',
+          expectedTeamVersion:body.expectedTeamVersion||'',...(body.expectedSkillHash?{expectedSkillHash:body.expectedSkillHash}:{}),
+          ...(body.skill&&skillPackage?{skillPackage}:{}),
+        })).digest('hex');
+        if(chat.requests[body.requestId])return chat.requests[body.requestId].fingerprint===fingerprint?send(200,{chatId:chat.id,requestId:body.requestId,state:chat.requests[body.requestId].state}):send(409,{error:'这条消息与之前发送的内容冲突，请先查看对话记录。'});
+        if(body.skill&&!skillPackage)return send(400,{error:'当前面板未配置团队技能。'});
+        if(activeStates.has(chat.state))return send(409,{error:'上一条任务还在进行，结束后即可发送。'});
+        if(!store.hasCapacity(chat,8))return send(409,{error:'这段对话已达保存上限，请在新对话中继续。'});
+        if([...store.chats.values()].filter(c=>activeStates.has(c.state)).length>=4)return send(429,{error:'已有 4 个任务在运行，等一个结束后再发送。'});
+        chat.requestId=body.requestId;chat.cancelRequested=false;chat.title=chat.events.length?chat.title:body.prompt.trim().slice(0,36);chat.state='connecting';chat.requests[body.requestId]={state:'connecting',fingerprint};
+        focusChat(chat.id);
+        const turn={chat,requestId:body.requestId,prewarmEpoch,skillPackage};
+        turns.set(chat.id,turn);
+        const {nodes,...target}=selection;
+        const headerSelection={...target,nodes:nodes.map(({id,name,type})=>({id,name,type}))};
+        publish(chat,'user',{text:body.prompt,selection:headerSelection,skill:body.skill||null});
+        send(202,{chatId:chat.id,requestId:body.requestId,state:chat.state});
+        turn.done=run(turn,body,selection);
+        return;
+      }
+      if(req.method==='POST'&&match[2]==='cancel'){
+        if(!activeStates.has(chat.state))return send(409,{error:'当前没有可终止的任务。'});
+        if(standby?.chat===chat)void retireStandby();
+        chat.cancelRequested=true;void revoke(chat,chat.requestId);cancelNative(chat);chat.state='cancelling';publish(chat,'state',{state:'cancelling'});return send(202,{state:'cancelling'});
+      }
+      if (req.method === 'POST' && match[2] === 'answer') {
+        const question = questions.get(body.id);
+        if (!question || question.chatId !== chat.id || !turnActive(chat, question.requestId)
+            || turns.get(chat.id)?.connection?.client !== question.client) {
+          return send(409, { error: '这个提问已失效。' });
+        }
+        const { action } = body;
+        if (!['accept', 'decline', 'cancel'].includes(action)) return send(400, { error: '无效的回答操作。' });
+        const answer = action === 'accept' ? validateElicitationAnswer(question.form, body.content) : null;
+        if (!store.hasCapacity(chat, 2)) { stopForQuota(chat); return send(409, { error: chat.limitError }); }
+        question.client.respond(question.rpcId, answer ? { action, content: answer.content } : { action });
+        questions.delete(body.id);
+        publish(chat, 'question_resolved', { id: body.id, action, answers: answer?.answers }, question.requestId);
+        resumeTurn(chat);
+        return send(200, { ok: true });
+      }
+      if(req.method==='POST'&&match[2]==='permission'){
+        const permission=permissions.get(body.id);
+        if(!permission||permission.chatId!==chat.id||!turnActive(chat,permission.requestId)||!permission.options.some(o=>o.optionId===body.optionId))return send(409,{error:'这次授权请求已失效。'});
+        if(!store.hasCapacity(chat,2)){stopForQuota(chat);return send(409,{error:chat.limitError});}
+        permission.client.respond(permission.rpcId,{outcome:{outcome:'selected',optionId:body.optionId}});permissions.delete(body.id);publish(chat,'permission_resolved',{id:body.id,outcome:'selected'});resumeTurn(chat);return send(200,{ok:true});
+      }
+      send(404,{error:'入口不存在。'});
+    }catch(error){send(400,{error:error.message,...(error.accountIssue==='account_changed'?{issue:error.accountIssue}:{})});}
+  });
+  const wss=new WebSocketServer({noServer:true,maxPayload:12*1024*1024});
+  server.on('upgrade',(req,socket,head)=>{
+    if(req.url!=='/events'||!['localhost:'+server.address().port,'127.0.0.1:'+server.address().port].includes(req.headers.host)||req.headers.origin&&!origins.has(req.headers.origin)){socket.destroy();return;}
+    wss.handleUpgrade(req,socket,head,peer=>wss.emit('connection',peer));
+  });
+  wss.on('connection',peer=>{
+    peer.on('error',()=>peer.terminate());
+    peer.connectionId=randomUUID();
+    peer.receiptHints=new Set();
+    const timeout=setTimeout(()=>peer.close(),5000);peers.add(peer);
+    peer.on('close',()=>{clearTimeout(timeout);clearReceiptLookup(peer);peers.delete(peer);if(peer.authenticated)void invalidatePrewarm();for(const[id,call]of canvasCalls)if(call.peer===peer)loseCanvasCall(id,'Figma 连接中断，画布结果不确定，请先回读。');for(const[id,r]of revocations)if(r.peer===peer){clearTimeout(r.timer);revocations.delete(id);r.resolve(false);}});
+    peer.on('message',async bytes=>{try{const msg=JSON.parse(bytes.toString());if(!peer.authenticated){if(msg.type!=='hello'||!equal(msg.token,token))return peer.close();peer.authenticated=true;clearTimeout(timeout);peer.send(JSON.stringify({type:'ready'}));}
+      else if(msg.type==='target')registerCanvasTarget(peer,msg);
+      else if(msg.type==='canvas_receipt_result')receiveCanvasReceipt(peer,msg);
+      else if(msg.type==='chat_view'&&validId(msg.chatId)&&store.chats.has(msg.chatId))focusChat(msg.chatId);
+      else if(msg.type==='request_revoked'){const r=revocations.get(msg.revokeId);if(r?.peer===peer){clearTimeout(r.timer);revocations.delete(msg.revokeId);r.resolve(true);}}
+      else if(msg.type==='canvas_export_chunk'){
+        const call=canvasCalls.get(msg.operationKey);
+        const ack={type:'canvas_export_ack',key:msg.key,digest:msg.digest};
+        try{
+          if(!call||call.peer!==peer||msg.requestId!==call.binding.requestId||msg.chatId!==call.chat.id||msg.callId!==call.callId||msg.digest!==call.digest||
+            msg.key!==msg.operationKey+'/'+msg.index+'/'+msg.offset)throw Error('导出请求绑定无效或已结束。');
+          const result=await call.exports.receive(msg);
+          if(result.asset){
+            const asset=result.asset;
+            store.save(call.chat);
+            if(['image/png','image/jpeg'].includes(asset.mimeType)&&asset.bytes<=4*1024*1024)showImage(call.chat,asset,call.binding.requestId,'canvas',call.callId);
+            else if(!publish(call.chat,'export',asset,call.binding.requestId))throw Error(call.chat.limitError);
+          }
+          if(peer.readyState===1)peer.send(JSON.stringify({...ack,...result}));
+        }catch(error){if(peer.readyState===1)peer.send(JSON.stringify({...ack,error:error.message}));}
+      }
+      else if(msg.type==='canvas_result'){
+        const call=canvasCalls.get(msg.operationKey);
+        if(!call)return hintCanvasReceipt(peer,msg);
+        if(call.peer!==peer||msg.requestId!==call.binding.requestId||msg.chatId!==call.chat.id||msg.digest!==call.digest)return;
+        clearTimeout(call.timer);canvasCalls.delete(msg.operationKey);const receipt=call.chat.toolReceipts[msg.operationKey];
+        await call.exports.close();
+        try{
+          if(!msg.error){
+            for(const [index,op] of call.exports.operations.entries())if(op.op==='export'){
+              const asset=call.exports.files.get(index);
+              if(!asset||!msg.result?.results?.[index])throw Error('未收到完整导出文件。');
+              msg.result.results[index]={nodeId:msg.result.results[index].nodeId,asset};
+            }
+            msg.result=await retainCanvasImages(call.chat,msg.result,call.binding.requestId,call.callId);
+          }
+        }catch(error){msg.error=error.message;}
+        receipt.state=msg.error?'failed':'done';if(!msg.error)receipt.result=msg.result;store.save(call.chat);publish(call.chat,'canvas_finished',{callId:call.callId,state:receipt.state,result:msg.result,error:msg.error},call.binding.requestId);msg.error?call.reject(Error(msg.error)):call.resolve(msg.result);
+      }else if(msg.type==='received'&&validId(msg.chatId)&&Number.isSafeInteger(msg.seq)){const chat=store.get(msg.chatId);if(msg.seq>0&&msg.seq<=chat.seq)fs.appendFileSync(path.join(store.root,'delivery.ndjson'),JSON.stringify({at:Date.now(),connectionId:peer.connectionId,chatId:chat.id,seq:msg.seq})+'\n',{mode:0o600});}}catch{peer.close();}});
+  });
+  try{
+    await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(port,'127.0.0.1',resolve);});
+  }catch(error){
+    wss.close();
+    await discoveryClient.close();
+    throw error;
+  }
+  return {server,store,get client(){return discoveryClient;},capabilities,close:async()=>{
+    knowledge?.stop();
+    closing=true;
+    const standbyClosed=invalidatePrewarm();
+    const activeTurns=[...turns.values()];
+    for(const turn of activeTurns){
+      if(turn.chat.state==='finishing')continue;
+      turn.chat.cancelRequested=true;
+      void revoke(turn.chat,turn.requestId);
+      if(turn.prompted)turn.disconnected=Error('本地连接已结束。');
+      cancelNative(turn.chat);
+    }
+    for(const p of peers)p.close();
+    wss.close();
+    await Promise.all([standbyClosed,discoveryClient.close(),...[...pendingDiscoveries].map(client=>client.close()),...activeTurns.map(turn=>closeConnection(turn.connection))]);
+    await Promise.all(activeTurns.map(turn=>turn.done));
+    await knowledge?.wait();
+    await new Promise(resolve=>server.close(resolve));
+  }};
+}
+
+if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1])).href){
+  const root=process.env.VIZZIE_DOUBAO_DATA||path.join(os.homedir(),'.vizzie-deskmate');
+  createDoubaoBridge({root,port:Number(process.env.VIZZIE_DOUBAO_PORT)||4322,binary:process.env.VIZZIE_DOUBAO_BIN||'doubao'})
+    .then(bridge=>{console.log('Vizzie Deskmate 本地连接已启动（127.0.0.1）。');for(const signal of ['SIGTERM','SIGINT'])process.on(signal,()=>void bridge.close().then(()=>process.exit()));})
+    .catch(error=>{console.error(error.message);process.exitCode=1;});
+}

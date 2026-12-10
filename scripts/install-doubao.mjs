@@ -1,0 +1,222 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createHash, randomUUID } from 'node:crypto';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { doubaoCommand } from '../bridge/doubao-command.js';
+import { activateInstallation, ownsService, recoverPendingActivation, validateTarget } from './doubao-activation.mjs';
+import { health } from './doubao-service.js';
+import { publicUpdateFailure, updateFailure } from '../bridge/doubao-update-issues.js';
+import { confirmConnectorRelease } from '../bridge/doubao-update-proof.js';
+import { stagePythonRuntime } from '../bridge/doubao-python.js';
+
+const source=path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const action=process.argv[2]||'install';
+if(!['setup','install','update','repair','status','uninstall','restart'].includes(action))throw Error('Unknown installation action.');
+const setup = action === 'setup';
+const base=process.env.VIZZIE_INSTALL_ROOT||(process.platform==='darwin'?path.join(os.homedir(),'Library','Application Support','Vizzie Deskmate'):path.join(process.env.LOCALAPPDATA||os.homedir(),'Vizzie Deskmate'));
+const marker=path.join(base,'installation.json');
+const waitForTasks = action === 'update' && process.env.VIZZIE_UPDATE_WAIT === '1';
+const onPhase = phase => console.log(JSON.stringify({updatePhase:phase}));
+let privateCandidate;
+
+function readRecord(file) {
+  return fs.readFile(file, 'utf8').then(JSON.parse).catch(error => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+}
+
+async function inspectInstallation(installation) {
+  const { data, release, port, label, version } = installation;
+  if (typeof data !== 'string' || !path.isAbsolute(data) ||
+      typeof release !== 'string' || !path.isAbsolute(release) ||
+      !Number.isInteger(port) || port < 1024 || port > 65535 ||
+      !/^com\.vizzie\.deskmate\.doubao(?:\.[a-z0-9-]+)?$/.test(label)) {
+    throw Error('无法确认原安装位置。请在设计同桌的「连接设置」中取得修复指令。');
+  }
+  const registration = await readRecord(path.join(data, 'service-installation.json'));
+  if (registration && !await ownsService(installation, registration)) {
+    throw Error('本机的服务注册与原安装位置不一致。请在「连接设置」中取得修复指令。');
+  }
+  const running = await health(port);
+  if (running && (!registration || running.product !== 'vizzie-deskmate' || running.version !== version)) {
+    throw Error('本机端口上的服务与原安装记录不一致。请在「连接设置」中取得修复指令。');
+  }
+  return { registered: Boolean(registration), connected: running?.connected === true };
+}
+
+function reportCompletion({ data, version }, result) {
+  const figmaDirectory=path.join(base,'figma');
+  console.log(JSON.stringify({
+    ...result,
+    version,
+    pluginManifest:path.join(figmaDirectory,'manifest.json'),
+    pairingFile:path.join(data,'pairing-token'),
+    next:'在 Figma 中打开设计同桌，在「连接设置」中粘贴并保存这台电脑的配对码。',
+  }));
+}
+
+async function removeUnpublishedCandidate() {
+  if (!privateCandidate) return;
+  // Keep the candidate if another process recorded it, or if recovery
+  // metadata cannot be read. Never remove a reused or handed-off release.
+  for (const file of ['installation.json','pending-installation.json','pending-activation.json']) {
+    let record;
+    try { record = JSON.parse(await fs.readFile(path.join(base,file),'utf8')); }
+    catch (error) { if (error.code === 'ENOENT') continue; return; }
+    if (file === 'pending-activation.json' || typeof record?.release !== 'string' ||
+        !path.relative(privateCandidate,record.release)) return;
+    try { if (!path.relative(privateCandidate,await fs.realpath(record.release))) return; }
+    catch (error) { if (error.code !== 'ENOENT') return; }
+  }
+  await fs.rm(privateCandidate,{recursive:true,force:true}).catch(() => {});
+}
+
+async function main() {
+  if (Number(process.versions.node.split('.')[0]) < 20) throw Error('请先安装 Node.js 20 或更新版本。');
+  if (!((process.platform === 'darwin' && process.arch === 'arm64') || (process.platform === 'win32' && process.arch === 'x64'))) {
+    throw Error('连接器支持搭载 Apple 芯片的 Mac 和 Windows x64。请安装与本机芯片匹配的 Node.js。');
+  }
+  if (['setup','install','update','repair'].includes(action)) {
+    const host = await import('./doubao-service.js');
+    await recoverPendingActivation(base,host,{automatic:waitForTasks,onWaiting:waitForTasks ? () => onPhase('waiting') : undefined});
+  }
+  const previous = await readRecord(marker);
+  if (setup && previous && (await inspectInstallation(previous)).connected) {
+    reportCompletion(previous, { existing: true });
+    return;
+  }
+  const setupRepair = setup && previous !== null;
+  const repair = action === 'repair' || setupRepair;
+  const pending=await fs.readFile(path.join(base,'pending-installation.json'),'utf8').then(JSON.parse).catch(()=>null);
+  const data = setupRepair ? previous.data : process.env.VIZZIE_DOUBAO_DATA || previous?.data || pending?.data || path.join(base, 'data');
+  const port = setupRepair ? previous.port : Number(process.env.VIZZIE_DOUBAO_PORT || previous?.port || pending?.port || 4322);
+  const label = setupRepair ? previous.label : process.env.VIZZIE_DOUBAO_SERVICE_LABEL || previous?.label || pending?.label || 'com.vizzie.deskmate.doubao';
+  const serviceOptions=binary=>({root:data,binary,port,label});
+  if(!path.isAbsolute(base)||!path.isAbsolute(data))throw Error('安装目录必须是绝对路径。');
+  if(action==='status'){
+    if(!previous){console.log(JSON.stringify({installed:false}));process.exit(1);}
+    const {service}=await import(pathToFileURL(path.join(previous.release,'scripts/doubao-service.js')));console.log(JSON.stringify(await service('status',serviceOptions(previous.binary))));process.exit();
+  }
+  if(action==='uninstall'||action==='restart'){
+    if(!previous)throw Error('未找到安装记录。');const {service}=await import(pathToFileURL(path.join(previous.release,'scripts/doubao-service.js')));console.log(JSON.stringify(await service(action,serviceOptions(previous.binary))));process.exit();
+  }
+  const release=JSON.parse(await fs.readFile(path.join(source,'release.json'),'utf8'));
+  if (previous && action === 'install' && previous.version !== release.version) {
+    throw Error('已安装连接器，请到设计同桌的「连接设置」中更新，以保留正在运行的任务。');
+  }
+  if(release.product!=='vizzie-deskmate-doubao'||!/^\d+\.\d+\.\d+$/.test(release.version))throw updateFailure('package_invalid');
+  if (setupRepair) validateTarget(previous.version, release.version);
+  for(const [relative,hash]of Object.entries(release.files)){
+    if(path.isAbsolute(relative)||relative.split(/[\\/]/).includes('..'))throw updateFailure('package_invalid');
+    if(createHash('sha256').update(await fs.readFile(path.join(source,relative))).digest('hex')!==hash)throw updateFailure('package_invalid');
+  }
+  await fs.mkdir(base,{recursive:true,mode:0o700});await fs.mkdir(data,{recursive:true,mode:0o700});
+  // Every unfinished candidate is private to this process, including its CLI.
+  // Only a completely prepared recorded release may be reused read-only.
+  const digest=createHash('sha256').update(JSON.stringify(release.files)).digest('hex').slice(0,12),prefix=release.version+'-'+digest;
+  let reusable;
+  const candidates = repair ? (setupRepair ? [pending] : []) : [previous, pending];
+  for (const candidate of candidates) {
+    if(!candidate?.release)continue;const name=path.basename(candidate.release);
+    if((name===prefix||name.startsWith(prefix+'-'))&&await fs.readFile(path.join(candidate.release,'.dependencies-ready'),'utf8').catch(()=>null)===digest){reusable=candidate;break;}
+  }
+  const destination=reusable?.release||path.join(base,'versions',prefix+'-'+randomUUID());
+  if (!reusable) {
+    await fs.mkdir(path.dirname(destination),{recursive:true,mode:0o700});
+    await fs.mkdir(destination,{mode:0o700});
+    privateCandidate = destination;
+  }
+  for(const relative of [...Object.keys(release.files),'release.json']){const target=path.join(destination,relative);if(reusable){const bytes=await fs.readFile(target).catch(()=>null);if(!bytes||!bytes.equals(await fs.readFile(path.join(source,relative))))throw Error('已安装文件缺失或损坏，请执行 repair；当前目录已保留。');}else{await fs.mkdir(path.dirname(target),{recursive:true,mode:0o700});await fs.copyFile(path.join(source,relative),target);}}
+  const npmLocations=process.platform==='win32'?[path.join(path.dirname(process.execPath),'node_modules/npm/bin/npm-cli.js')]:[path.resolve(path.dirname(process.execPath),'../lib/node_modules/npm/bin/npm-cli.js')];
+  let npmCli;for(const candidate of npmLocations)if(await fs.stat(candidate).then(s=>s.isFile()).catch(()=>false))npmCli=candidate;
+  if(!npmCli)throw Error('当前 Node 安装缺少 npm，请重新安装官方 Node 发行包。');
+  function npm(args,cwd) {
+    try {
+      execFileSync(process.execPath,[npmCli,...args,'--registry=https://registry.npmjs.org/','--no-audit','--no-fund'],
+        {cwd,stdio:'pipe',env:{...process.env,PATH:path.dirname(process.execPath)+path.delimiter+(process.env.PATH||'')}});
+    } catch (error) {
+      if (!waitForTasks) throw error;
+      const code=String(error.stderr || '').match(/^npm (?:error|ERR!) code ([A-Z_0-9]+)\s*$/mi)?.[1];
+      throw publicUpdateFailure(code ? {code} : error);
+    }
+  }
+  const ready=path.join(destination,'.dependencies-ready');
+  if(!reusable){npm(['ci','--omit=dev','--ignore-scripts'],destination);await fs.writeFile(ready,digest,{mode:0o600});}
+  let binary=process.env.VIZZIE_DOUBAO_BIN||previous?.binary||reusable?.binary;
+  if(binary&&!await fs.stat(binary).then(()=>true).catch(()=>false))binary=undefined;
+  if(!binary){const found=spawnSync(process.platform==='win32'?'where.exe':'/usr/bin/which',['doubao'],{encoding:'utf8'});if(found.status===0)binary=found.stdout.trim().split(/\r?\n/)[0];}
+  if(!binary){
+    if(reusable)throw Error('已安装的豆包 CLI 缺失，请执行 repair；当前发行目录未改动。');
+    const cliRoot = path.join(destination, 'scripts', 'agent-runtime');
+    npm(['ci', '--omit=dev', '--ignore-scripts'], cliRoot);
+    // Run only the verified provider installer's own setup. It checks the platform archive digest.
+    execFileSync(process.execPath, [path.join(cliRoot, 'node_modules/@bytedance/doubao-cli/scripts/install.cjs')], {
+      cwd: cliRoot, stdio: 'pipe', windowsHide: true,
+    });
+    binary=process.platform==='win32'?path.join(cliRoot,'node_modules/.bin/doubao.cmd'):path.join(cliRoot,'node_modules/.bin/doubao');
+  }
+  if(!path.isAbsolute(binary))throw Error('豆包 CLI 路径无效。');
+  const helpCommand=doubaoCommand(binary,['--help']);
+  const cliHelp=spawnSync(helpCommand.file,helpCommand.args,{encoding:'utf8',windowsHide:true,timeout:30000});
+  if(cliHelp.status!==0||!['acp serve','model list','--export','--permission-mode'].every(flag=>cliHelp.stdout.includes(flag)))throw Error('现有豆包 CLI 缺少所需 ACP/模型能力。请先结束豆包任务，按官方流程升级 CLI，再重新安装；repair 不会静默替换正在使用的 CLI。');
+  const authCommand=doubaoCommand(binary,['auth','status','--verify']);
+  const authentication=spawnSync(authCommand.file,authCommand.args,{encoding:'utf8',windowsHide:true,timeout:30000});
+  if(authentication.status!==0){
+    const needsLogin=/未登录|请[^\n]*登录|not logged in|login required|please log in/i.test((authentication.stdout||'')+'\n'+(authentication.stderr||''));
+    const pendingPath=path.join(base,'pending-installation.json'),pendingTemp=pendingPath+'.'+randomUUID()+'.next';
+    try {
+      await fs.writeFile(pendingTemp,JSON.stringify({release:destination,binary,data,port,label,version:release.version,needsLogin},null,2),{mode:0o600});
+      await fs.rename(pendingTemp,pendingPath);
+      privateCandidate = undefined;
+    } finally { await fs.rm(pendingTemp,{force:true}).catch(() => {}); }
+    if (waitForTasks) throw updateFailure(needsLogin ? 'doubao_login' : 'local_problem');
+    console.log(JSON.stringify(needsLogin?{needsLogin:true,command:[binary,'login','--qr=png'],next:'扫码完成后，重新执行本安装命令。已有安装记录未改变。'}:{needsLogin:false,verificationFailed:true,next:'暂时无法验证豆包登录状态。请先重试安装；持续失败时用 doubao auth status --verify 检查，已有安装和登录未改变。'}));process.exit(needsLogin?4:5);
+  }
+  const {service,withServiceLock}=await import(pathToFileURL(path.join(destination,'scripts/doubao-service.js')));
+  const next = {release:destination,binary,data,port,label,version:release.version};
+  const completed = await withServiceLock(port, async maintenanceGuard => {
+    let keepUninstalled;
+    if (setup) {
+      const current = await readRecord(marker);
+      if (current) {
+        const status = await inspectInstallation(current);
+        if (status.connected) {
+          await removeUnpublishedCandidate();
+          return { installation: current, result: { existing: true } };
+        }
+        keepUninstalled = !status.registered;
+      }
+    }
+    const result = await activateInstallation({
+      base, previous, next, repair, waitForTasks, keepUninstalled, maintenanceGuard,
+      prepareRuntime: () => stagePythonRuntime(data,path.join(destination,'scripts','doubao-python-requirements.txt')),
+      confirmRelease: waitForTasks && process.env.VIZZIE_UPDATE_PROOF
+        ? () => confirmConnectorRelease(release.version,JSON.parse(process.env.VIZZIE_UPDATE_PROOF)) : undefined,
+      onPhase,
+    }, service);
+    privateCandidate = undefined;
+    return { installation: next, result };
+  });
+  if (waitForTasks) return;
+  reportCompletion(completed.installation, completed.result);
+}
+
+try {
+  await main();
+} catch (error) {
+  await removeUnpublishedCandidate();
+  if (!waitForTasks) {
+    if (process.env.VIZZIE_SETUP_DIALOG !== '1') throw error;
+    const safe = typeof error.code === 'string' || error.stderr || error.cmd
+      ? publicUpdateFailure(error).userMessage : error.message;
+    console.log(JSON.stringify({ setupError: safe || '安装未完成，请重试。' }));
+    process.exit(1);
+  }
+  const {issue,missingBytes} = publicUpdateFailure(error);
+  const updateError = error.updateError === 'release_unavailable' ? 'release_unavailable' : issue;
+  console.log(JSON.stringify({updateError,...(missingBytes ? {missingBytes} : {})}));
+  process.exitCode = issue === 'doubao_login' ? 4 : 1;
+}

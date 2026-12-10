@@ -1,0 +1,30 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import { configureTeamSource, installTeamKnowledge } from '../scripts/install-team-package.mjs';
+import { loadTeamProvider } from '../bridge/doubao-team-provider.js';
+
+test('an external provider survives connector releases and never enters panel configuration', async t => {
+  const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'vd-provider-')));
+  t.after(()=>fs.rm(base,{recursive:true,force:true}));
+  const source=path.join(base,'source'),root=path.join(base,'data');
+  await fs.mkdir(source);
+  assert.equal(await loadTeamProvider(root),null);
+  assert.equal((await installTeamKnowledge(root,1)).phase,'unconfigured');
+  const team={skillPackage:'example-team',installUrl:'https://example.test/install'};
+  await fs.writeFile(path.join(source,'team.json'),JSON.stringify(team));
+  await fs.writeFile(path.join(source,'provider.mjs'),"export const release = async()=>({version:'1.0.0'}); export const download = async()=>Buffer.from('zip');");
+  assert.equal(await configureTeamSource(root,source),true);
+  const provider=await loadTeamProvider(root);
+  assert.equal(provider.name,team.skillPackage);
+  assert.equal((await provider.release()).version,'1.0.0');
+  assert.equal(await configureTeamSource(root,source),false);
+  await fs.rm(source,{recursive:true});
+  assert.equal((await (await loadTeamProvider(root)).release()).version,'1.0.0');
+  const record=JSON.parse(await fs.readFile(path.join(root,'team-provider.json')));
+  record.provider='../outside.mjs';
+  await fs.writeFile(path.join(root,'team-provider.json'),JSON.stringify(record));
+  await assert.rejects(loadTeamProvider(root),/团队配置无效/);
+});

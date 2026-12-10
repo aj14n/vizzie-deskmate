@@ -1,0 +1,52 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomUUID, createHash } from 'node:crypto';
+import { latestTurnOutcome } from './doubao-reply.js';
+
+export const validId = value => typeof value === 'string' && /^[a-f0-9-]{36}$/i.test(value);
+
+export class DoubaoStore {
+  constructor(root, identity, {eventLimit=40000}={}) {
+    if(!Number.isSafeInteger(eventLimit)||eventLimit<16||eventLimit>40000)throw Error('会话事件限额无效。');
+    this.eventLimit=eventLimit;this.normalEventLimit=eventLimit-8;
+    this.root = path.join(root, createHash('sha256').update(identity).digest('hex').slice(0, 24));
+    fs.mkdirSync(this.root, { recursive: true, mode: 0o700 });
+    this.chats = new Map();
+    for (const name of fs.readdirSync(this.root)) {
+      if (!name.endsWith('.json') || !validId(name.slice(0, -5))) continue;
+      const chat = JSON.parse(fs.readFileSync(path.join(this.root, name), 'utf8'));
+      if (!validId(chat.id)) throw Error('会话存储损坏，请从本机备份恢复。');
+      // Never resubmit a task after an ambiguous disconnect/restart.
+      if (['running', 'cancelling', 'connecting', 'waiting_permission', 'waiting_input', 'finishing'].includes(chat.state)) {
+        chat.state = 'interrupted'; chat.error = '本地连接已重启。请核对豆包原会话后继续，不会自动重发任务。';
+      }
+      this.chats.set(chat.id, chat);
+    }
+  }
+  save(chat) {
+    const file = path.join(this.root, chat.id + '.json');
+    fs.writeFileSync(file + '.tmp', JSON.stringify(chat), { mode: 0o600 });
+    fs.renameSync(file + '.tmp', file);
+    this.chats.set(chat.id, chat);
+  }
+  create(permissionMode) {
+    if (this.chats.size >= 500) throw Error('本机已存有 500 个对话，暂时无法新建。可以继续使用已有对话。');
+    const chat = { id: randomUUID(), title: '新对话', state: 'idle', createdAt: Date.now(), updatedAt: Date.now(), events: [], seq: 0, requests: {} };
+    if (permissionMode) chat.permissionMode = permissionMode;
+    this.save(chat); return chat;
+  }
+  get(id) { if (!validId(id) || !this.chats.has(id)) throw Error('找不到这段对话。'); return this.chats.get(id); }
+  hasCapacity(chat,count=1){return !chat.eventLimitReached&&chat.events.length+count<=this.normalEventLimit;}
+  event(chat, kind, data, requestId = chat.requestId ?? null, essential=false) {
+    if (chat.events.length >= (essential?this.eventLimit:this.normalEventLimit)) return null;
+    const event = { seq: ++chat.seq, at: Date.now(), requestId, kind, data };
+    chat.events.push(event); chat.updatedAt = event.at; this.save(chat); return event;
+  }
+  summary({id,title,state,createdAt,updatedAt,nativeSessionId,model,effort,seq,events}) {
+    return {id,title,state,createdAt,updatedAt,nativeSessionId,model,effort,seq,latestOutcome:latestTurnOutcome(events,state)};
+  }
+  list() {
+    return [...this.chats.values()].sort((a,b) => b.updatedAt - a.updatedAt).map(chat => this.summary(chat));
+  }
+  since(id, cursor = 0) { return this.get(id).events.filter(e => e.seq > cursor); }
+}
