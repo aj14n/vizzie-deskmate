@@ -8,7 +8,6 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import JSZip from 'jszip';
-import { resolvePluginId } from '../src/doubao-plugin-config.js';
 import { migrationResources } from '../scripts/migration/resources.mjs';
 
 const run = promisify(execFile);
@@ -48,7 +47,7 @@ test('organization-panel migration kit runs standalone and validates a selected 
     "await fs.writeFile(record,JSON.stringify({...old,version:'1.2.3'}));",
   ].join('\n');
   zip.file('scripts/install-doubao.mjs',source,{createFolders:false});
-  zip.file('release.json',JSON.stringify({product:'vizzie-deskmate-doubao',pluginId:resolvePluginId(),version,files:{'scripts/install-doubao.mjs':hash(source)}}));
+  zip.file('release.json',JSON.stringify({product:'vizzie-deskmate-doubao',version,files:{'scripts/install-doubao.mjs':hash(source)}}));
   const bytes = await zip.generateAsync({type:'nodebuffer',compression:'DEFLATE'});
   const name = 'vizzie-deskmate-doubao-' + version + '.zip';
   const feed = {

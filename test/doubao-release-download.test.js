@@ -9,7 +9,6 @@ import { prepareConnectorRelease, prepareLocalConnectorRelease } from '../bridge
 
 import { releaseFeed } from '../src/doubao-updates.js';
 import { confirmConnectorRelease, fetchConnectorCatalog } from '../bridge/doubao-update-proof.js';
-import { resolvePluginId } from '../src/doubao-plugin-config.js';
 
 const version = '1.2.3', commit = 'a'.repeat(40);
 const name = 'vizzie-deskmate-doubao-' + version + '.zip';
@@ -28,7 +27,7 @@ async function packageBytes(extra = {}, changeRecord = () => {}) {
     files[name] = sha(contents);
     zip.file(name, contents, { createFolders: false });
   }
-  const record = { product: 'vizzie-deskmate-doubao', version, pluginId: resolvePluginId(), files };
+  const record = { product: 'vizzie-deskmate-doubao', version, files };
   changeRecord(record);
   zip.file('release.json', JSON.stringify(record), { createFolders: false });
   return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });

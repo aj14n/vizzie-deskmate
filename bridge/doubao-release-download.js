@@ -4,7 +4,6 @@ import path from 'node:path';
 import JSZip from 'jszip';
 import { checkUpdateSpace, isUpdateIssue, publicUpdateFailure, updateFailure } from './doubao-update-issues.js';
 import { currentConnectorRelease, fetchConnectorAsset } from './doubao-update-proof.js';
-import { resolvePluginId } from '../src/doubao-plugin-config.js';
 
 const maxFiles = 256;
 const maxFile = 12 * 1024 * 1024;
@@ -112,7 +111,7 @@ async function unpack(release, zip, destination) {
     const manifestBytes = await inflate(manifest, 128 * 1024);
     const record = JSON.parse(manifestBytes);
     if (record.product !== 'vizzie-deskmate-doubao' || record.version !== release.version ||
-      record.pluginId !== resolvePluginId() || !record.files || Array.isArray(record.files) ||
+      !record.files || Array.isArray(record.files) ||
       typeof record.files !== 'object' || Object.keys(record.files).length !== entries.length - 1 ||
       !Object.hasOwn(record.files, 'scripts/install-doubao.mjs')) throw corrupt();
     let total = manifestBytes.length;

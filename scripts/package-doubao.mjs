@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { VERSION } from '../bridge/doubao-version.js';
-import { assertGenericPanel, pluginId, readPanel } from './figma-prepare.mjs';
+import { assertGenericPanel, readPanel } from './figma-prepare.mjs';
 import { json, sha256, zipFiles } from './release-archive.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -21,7 +21,7 @@ const runtimeFiles = [
   'scripts/doubao-service.js', 'scripts/doubao-service-env.cjs', 'scripts/install-doubao.mjs', 'scripts/run-connector-update.mjs',
   'scripts/install-team-package.mjs', 'scripts/setup/first-install.mjs', 'scripts/migration/dialogs.mjs', 'scripts/doubao-python-requirements.txt',
   'scripts/agent-runtime/package.json', 'scripts/agent-runtime/package-lock.json',
-  'src/doubao-plugin-config.js', 'src/doubao-team-config.js', 'src/doubao-updates.js', 'src/doubao-update-help.js', 'src/doubao-update-links.js',
+  'src/doubao-team-config.js', 'src/doubao-updates.js', 'src/doubao-update-help.js', 'src/doubao-update-links.js',
   'docs/guide.md', 'LICENSE', 'NOTICE.md', 'THIRD_PARTY_NOTICES.md',
 ];
 
@@ -44,7 +44,7 @@ export async function connectorArchive(panel) {
   contents['package.json'] = json(pkg);
   contents['package-lock.json'] = json(lock);
   const files = Object.fromEntries(Object.entries(contents).map(([name, bytes]) => [name, sha256(bytes)]));
-  contents['release.json'] = json({ product: 'vizzie-deskmate-doubao', version: VERSION, pluginId, files });
+  contents['release.json'] = json({ product: 'vizzie-deskmate-doubao', version: VERSION, files });
   return zipFiles(contents);
 }
 
