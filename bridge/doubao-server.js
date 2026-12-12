@@ -872,6 +872,8 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     if(canPrewarm)primeConnection(turn);
     if(!identity&&chat.cwd)void nativeSessionForWorkspace(binary,chat.cwd).then(nativeId=>{if(nativeId){chat.nativeSessionId=nativeId;publish(chat,'session',{nativeSessionId:nativeId},requestId);}}).catch(()=>{});
   }
+  // The installer approves only a digest. The verifier stays in the initiating plugin.
+  let setupApproval;
   const server=http.createServer(async(req,res)=>{
     const send=(status,value)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(JSON.stringify(value));};
     const host=req.headers.host;const origin=req.headers.origin;
@@ -879,6 +881,16 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     if(origin)res.setHeader('Access-Control-Allow-Origin',origin);res.setHeader('Vary','Origin');
     if(req.method==='OPTIONS'){res.setHeader('Access-Control-Allow-Headers',`Authorization, Content-Type, ${skillPackageHeader}`);res.setHeader('Access-Control-Allow-Methods','GET, POST, OPTIONS');res.setHeader('Access-Control-Allow-Private-Network','true');return send(200,{});}
     if(req.url==='/health'&&req.method==='GET')return send(200,{product:'vizzie-deskmate',version:VERSION,connected:healthy,maintenance:maintenanceUntil>Date.now()});
+    if (req.url === '/setup/claim' && req.method === 'POST') {
+      const verifier = /^Setup ([0-9a-f]{64})$/.exec(req.headers.authorization || '')?.[1];
+      if (!verifier) return send(401, { error: '无效的连接请求。' });
+      if (!setupApproval || Date.now() >= setupApproval.expiresAt ||
+          !equal(setupApproval.challenge, createHash('sha256').update(verifier).digest('hex'))) {
+        return send(202, { pending: true });
+      }
+      setupApproval = undefined;
+      return send(200, { token });
+    }
     if(req.url==='/mcp'){
       const supplied=String(req.headers.authorization||'').replace(/^Bearer /,'');
       const hash=createHash('sha256').update(supplied).digest('hex');
@@ -922,7 +934,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       }catch(error){if(!res.headersSent)send(400,{error:error.message});else res.end();}
       return;
     }
-    if(!equal(req.headers.authorization,'Bearer '+token))return send(401,{error:'配对码无效，请在连接设置中重新输入。'});
+    if(!equal(req.headers.authorization,'Bearer '+token))return send(401,{error:'连接授权失效，请重新准备。'});
     const skillPackage = req.headers[skillPackageHeader.toLowerCase()];
     if (skillPackage !== undefined && (typeof skillPackage !== 'string' || !skillPackagePattern.test(skillPackage))) {
       return send(400, { error: '团队技能包标识无效。' });
@@ -937,6 +949,14 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       }
       let body={};
       if(req.method==='POST'){let size=0,chunks=[];for await(const c of req){size+=c.length;if(size>24*1024*1024)throw Error('消息内容过大，请减少附件或选中的图层再发送。');chunks.push(c);}body=JSON.parse(Buffer.concat(chunks).toString('utf8'));}
+      if (req.url === '/setup/approve' && req.method === 'POST') {
+        if (origin) return send(403, { error: '仅支持本机安装助手。' });
+        if (typeof body?.challenge !== 'string' || !/^[0-9a-f]{64}$/.test(body.challenge)) {
+          return send(400, { error: '无效的连接请求。' });
+        }
+        setupApproval = { challenge: body.challenge, expiresAt: Date.now() + 10 * 60_000 };
+        return send(200, { approved: true });
+      }
       if(url.pathname==='/team-plugin/check' || url.pathname==='/team-plugin/update'){
         if(!isManaged(skillPackage))return send(404,{error:'此团队尚未配置知识服务。'});
         await checkAccount();

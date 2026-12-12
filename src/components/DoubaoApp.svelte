@@ -16,14 +16,15 @@
   import DoubaoUpdateInteractions from './DoubaoUpdateInteractions.svelte';
   import { doubaoReplies, latestTurnOutcome } from '../../bridge/doubao-reply.js';
   import { copyRepairInstruction, hasUpdateDestination, openUpdateDestination } from '../doubao-update-help.js';
-  import { updateLinks } from '../doubao-update-links.js';
+  import DoubaoSetup from './DoubaoSetup.svelte';
+  import { claimSetup, validSetup } from '../doubao-onboarding.js';
   import { updateFeedback, updateIssue } from './connector-update-feedback.js';
   import { downloadMigrationHelper } from '../doubao-migration.js';
   import { fetchCatalog, hasNewerRelease, parseConnectorCatalog, releaseFeed } from '../doubao-updates.js';
   import { readTeamConfig } from '../doubao-team-config.js';
   import { PLUGIN_ID } from '../doubao-plugin-config.js';
 
-  type View = 'chat' | 'skills' | 'settings';
+  type View = 'setup' | 'chat' | 'skills' | 'settings';
   type Popover = 'selection' | 'run' | 'skills';
   type Connection = 'initial' | 'unpaired' | 'connecting' | 'online' | 'offline' | 'reconnecting' | 'incompatible';
   type Synchronization = 'syncing' | 'retrying' | 'synced';
@@ -71,7 +72,13 @@
     LINE: '直线', STAR: '星形', POLYGON: '多边形', BOOLEAN_OPERATION: '布尔图形', TEXT_PATH: '路径文字', SLICE: '切片',
   };
 
-  let token = $state(''), tokenDraft = $state(''), chatId = $state('');
+  let token = $state(''), chatId = $state('');
+  type Setup = { verifier: string; expiresAt: number };
+  let setup = $state.raw<Setup | undefined>();
+  let setupHint = $state('');
+  let setupExpired = $state(false);
+  let syncDelayed = $state(false);
+  let setupCanvas = $state<HTMLCanvasElement>();
   let view = $state<View>('chat'), popover = $state<Popover | null>(null);
   let connection = $state<Connection>('initial'), error = $state('');
   let synchronization = $state<Synchronization>('syncing');
@@ -176,7 +183,7 @@
   const connecting = $derived(connection === 'connecting' || connection === 'initial');
   const connectionLabel = $derived(connection === 'incompatible' ? '版本不兼容' : connected
     ? synchronization === 'synced' ? '已连接' : '正在同步'
-    : connection === 'reconnecting' ? '正在重连' : connecting ? '正在连接' : connection === 'unpaired' ? '未配对' : '未连接');
+    : connection === 'reconnecting' ? '正在重连' : connecting ? '正在连接' : setup ? '等待连接' : '未连接');
   const selectedModel = $derived(capabilities?.models?.find((m: any) => m.id === model));
   const team = $derived(connected && teamConfig && capabilities?.teamSkillProtocol === 1 ? capabilities.team : undefined);
   const teamStatusMessage = $derived(teamGuidance(team));
@@ -299,7 +306,7 @@
     } catch {
       throw Object.assign(Error(connectionError), { network: true });
     }
-    if (response.status === 401) throw Object.assign(Error('配对码无效。请在连接设置中填写安装助手提供的配对码。'), { status: 401 });
+    if (response.status === 401) throw Object.assign(Error('连接授权已失效，请重新发送准备指令。'), { status: 401 });
     let result;
     try {
       result = await response.json();
@@ -453,8 +460,8 @@
     view = next;
     drawer = false;
     preview = null;
-    if (next === 'settings' && previous !== next) {
-      if (!token) void detectConnector();
+    if ((next === 'settings' || next === 'setup') && previous !== next) {
+      if (next === 'settings' && !token) void detectConnector();
       void checkReleases();
       if (connected) void syncInstalled();
       void readConnectorUpdate();
@@ -464,7 +471,8 @@
     if (view !== next) return;
     if (next === 'chat' && previous !== 'chat' && !awayFromLatest) void scrollToLatest();
     if (!focus) return;
-    if (next === 'skills') searchInput?.focus();
+    if (next === 'setup') panel.querySelector<HTMLButtonElement>('.vd-setup button')?.focus();
+    else if (next === 'skills') searchInput?.focus();
     else if (next === 'settings') viewHeading?.focus();
     else if (previous !== 'chat') promptInput?.focus();
   }
@@ -519,7 +527,7 @@
 
   async function createChat() {
     const generation = socketGeneration, pairing = token;
-    const chat = await api('/chats', {});
+    const chat = await api('/chats', {}, AbortSignal.timeout(syncReadTimeout));
     if (disposed || generation !== socketGeneration || pairing !== token) return false;
     mergeHistory([chat]);
     return openChat(chat.id);
@@ -1121,7 +1129,7 @@
       else await createChat();
       if (!current()) return;
       connectEvents();
-      if (returnToChat) await showView('chat', false);
+      if (returnToChat && view !== 'setup') await showView('chat', false);
       if (view === 'chat') await scrollToLatest();
     } catch (e: any) {
       if (disposed || pairing !== token || generation !== socketGeneration && connection !== 'incompatible') return;
@@ -1140,15 +1148,88 @@
     else if (!connected) await connect();
   }
 
-  async function pair() {
-    const value = tokenDraft.trim();
-    if (!value || connecting) return;
-    if (value === token && (connected || connection === 'reconnecting')) {
-      if (!connected) await retryConnection();
-      await showView('chat');
+  function saveSetup(next: Setup) {
+    setup = next;
+    setupExpired = false;
+    error = '';
+    sendNative({ type: 'save-config', token: '', setup: next });
+  }
+
+  $effect(watchSetup);
+  function watchSetup() {
+    const pending = setup;
+    setupHint = '';
+    if (!pending || token) return;
+    const remind = setTimeout(() => {
+      setupHint = '若豆包工作已提示完成，请检查 Figma 的本地网络权限和本机连接器。';
+    }, 60000);
+    let timer: ReturnType<typeof setTimeout>;
+    let controller: AbortController;
+    async function poll() {
+      if (!validSetup(pending)) {
+        setup = undefined;
+        setupExpired = true;
+        save();
+        return;
+      }
+      controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), Math.min(syncReadTimeout, pending.expiresAt - Date.now()));
+      const authorized = await claimSetup(base, pending, controller.signal).catch(() => undefined);
+      clearTimeout(timeout);
+      if (disposed || pending !== setup || token) return;
+      if (authorized && validSetup(pending)) {
+        setup = undefined;
+        await pair(authorized);
+      } else {
+        timer = setTimeout(poll, Math.min(2000, Math.max(0, pending.expiresAt - Date.now())));
+      }
+    }
+    void poll();
+    return () => {
+      clearTimeout(remind);
+      clearTimeout(timer);
+      controller?.abort();
+    };
+  }
+
+  // A grant alone does not mean the conversation is usable.
+  const setupReady = $derived(view === 'setup' && !!token && synchronized && !!draft && !!selectedModel);
+  $effect(() => {
+    if (view !== 'setup' || !token || setupReady) {
+      syncDelayed = false;
       return;
     }
-    const previous = token;
+    if (syncDelayed) return;
+    const timer = setTimeout(() => syncDelayed = true, 25000);
+    return () => clearTimeout(timer);
+  });
+
+  function retrySetupSync() {
+    syncDelayed = false;
+    if (connected && socket && selectedModel) synchronizeEvents(socket);
+    else if (connecting && socket && draft) connectEvents();
+    else void connect();
+  }
+
+  $effect(finishSetup);
+  function finishSetup() {
+    if (!setupReady) return;
+    const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const openHome = () => {
+      if (!disposed && setupReady) return showView('chat', false);
+    };
+    const timer = setTimeout(() => {
+      if (disposed || !setupReady) return;
+      if (!reduced && !minimized && document.startViewTransition) {
+        document.startViewTransition(openHome);
+      } else {
+        void openHome();
+      }
+    }, reduced ? 450 : 1350);
+    return () => clearTimeout(timer);
+  }
+
+  async function pair(value: string) {
     if (value !== token) {
       ++updateRevision;
       updateRead = undefined;
@@ -1176,9 +1257,8 @@
       installed = { connector: '' };
     }
     token = value;
+    save();
     await connect(true);
-    if (connection === 'offline') token = previous;
-    else if (connection === 'incompatible') save();
     void checkReleases();
   }
 
@@ -1325,6 +1405,9 @@
       popover = null;
       trigger?.focus();
       e.preventDefault();
+    } else if (view === 'settings' && !token) {
+      void showView('setup');
+      e.preventDefault();
     } else if (view !== 'chat' && draft) {
       void showView('chat');
       e.preventDefault();
@@ -1342,13 +1425,17 @@
       executorProtocol = m.protocol || 0;
       executorReceiptLookup = m.receiptLookup === 1 ? 1 : 0;
       token = m.config.token || '';
-      tokenDraft = token;
       chatId = m.config.chatId || '';
       if (token) {
         void connect();
         void checkReleases();
       }
-      else { connection = 'unpaired'; void showView('settings', false); }
+      else {
+        connection = 'unpaired';
+        if (validSetup(m.config.setup)) setup = m.config.setup;
+        else if (m.config.setup) { setupExpired = true; save(); }
+        void showView('setup', false);
+      }
     } else if (!nativeSender || event.source !== nativeSender.source || event.origin !== nativeSender.origin) return;
     if (m.type === 'placement-result') { receivePlacement(m); return; }
     if (m.type === 'selection') {
@@ -1405,10 +1492,11 @@
   });
 
   $effect(() => {
-    if (!welcomeCanvas) return;
-    const motion = createMotion(panel, welcomeCanvas, miniCanvas);
+    const sky = setupCanvas || welcomeCanvas;
+    if (!sky) return;
+    const motion = createMotion(panel, sky, miniCanvas);
     $effect(() => {
-      const shown = welcome && view === 'chat';
+      const shown = view === 'setup' || (welcome && view === 'chat');
       motion.update({
         welcome: shown, home: shown && !drawer && !popover && !minimized,
         mini: minimized, status: miniState, skill: skills.find(item => item.name === preview) || selectedSkill || null,
@@ -1521,7 +1609,8 @@
     socket?.close();
     socket = null;
     detectedVersion = installed.connector;
-    token = tokenDraft = chatId = error = '';
+    token = chatId = error = '';
+    setupExpired = false;
     capabilities = null;
     chats = [];
     events = [];
@@ -1533,6 +1622,7 @@
     connection = 'unpaired';
     synchronization = 'syncing';
     save();
+    void showView('setup');
   }
 
   function closeDrawer() {
@@ -1669,17 +1759,9 @@
   {/if}
 {/snippet}
 
-{#snippet pairing()}
-  <form class="vd-auth-strip" onsubmit={e => { e.preventDefault(); void pair(); }}>
-    <p class="vd-auth-hint">在安装助手里点「复制配对码」，然后粘贴到这里。</p>
-    <div class="vd-pair-inline">
-      <input id="pairing" type="password" aria-label="配对码" autocomplete="off" spellcheck="false" bind:value={tokenDraft} placeholder="粘贴配对码" />
-      <button type="submit" class="vd-pair-submit" disabled={connecting || !tokenDraft.trim()}>{connecting ? '正在连接' : '连接'}</button>
-    </div>
-    {#if !token}
-      <a href={releases.connector?.url || updateLinks.guide} target="_blank" rel="noopener noreferrer">{releases.connector ? '下载本机连接器' : '查看安装指南'} ↗</a>
-    {/if}
-  </form>
+{#snippet setupAction()}
+  <button type="button" class="vd-action is-compact" disabled={connecting || busy || sending || updating}
+    onclick={() => token ? disconnect() : showView('setup')}>{token ? '重新准备' : '返回引导'}</button>
 {/snippet}
 
 {#snippet refresh(id: string, label: string)}
@@ -1734,12 +1816,12 @@
     <div class="vd-header-actions">
       <span class="vd-header-sep" aria-hidden="true"></span>
       <span id="conn-status" class="vd-conn">
-        <span class="vd-status-dot" class:is-online={!pending && connected} class:is-waiting={pending} aria-hidden="true"></span>
+        <span class="vd-status-dot" class:is-online={!pending && connected} class:is-waiting={pending} class:is-running={!!setup} aria-hidden="true"></span>
         <span id="conn-label">{updating ? '正在更新' : connectionLabel}</span>
       </span>
       <button id="settings-btn" type="button" class="vd-icon-btn" class:has-update={hasUpdate || knowledgeAttention} class:is-active={view==='settings'}
         aria-label="连接设置" title={hasUpdate || knowledgeAttention ? '连接设置，有更新状态' : '连接设置'}
-        aria-pressed={view === 'settings'} disabled={connection==='initial'} onclick={() => showView(view === 'settings' && draft ? 'chat' : 'settings')}>
+        aria-pressed={view === 'settings'} disabled={connection==='initial'} onclick={() => showView(view === 'settings' && (draft || !token) ? (token ? 'chat' : 'setup') : 'settings')}>
         {@html icon('settings')}
       </button>
       <button id="minimize-btn" type="button" class="vd-icon-btn" title="收起" aria-label="收起" bind:this={minimizeButton}
@@ -1852,7 +1934,10 @@
     </div>
   </div>
 
-  {#if view === 'skills'}
+  {#if view === 'setup'}
+    <DoubaoSetup bind:canvas={setupCanvas} team={teamConfig} connector={releases.connector} {setup} {saveSetup}
+      connecting={!!token} ready={setupReady} expired={setupExpired} {setupHint} {syncDelayed} {retrySetupSync} />
+  {:else if view === 'skills'}
     <div id="view-skills" class="vd-skills-page">
       <div class="vd-skills-head">
         <div class="vd-page-heading">
@@ -1893,7 +1978,7 @@
       <div class="vd-settings-body vd-scroll">
         <DoubaoTopology {connected} {pending} detected={!!(detectedVersion || installed.connector || connected)} label={topoLabel}
           version={installed.connector || detectedVersion} availableVersion={availableUpdate?.version}
-          updating={updating || verifyingUpdate} update={updateConnector} {disconnect} {pairing} {recovery}
+          updating={updating || verifyingUpdate} update={updateConnector} {disconnect} {setupAction} {recovery}
           latest={!!releases.connector && !hasUpdate && !releaseError} phase={connectorUpdate.phase}
           updateDisabled={!token || downloadingHelper || !!feedback || !!migrationTarget || connectorAhead || !!assistantFallback}
           disconnectDisabled={busy || sending || updating || !!openingChat || creatingChat} />

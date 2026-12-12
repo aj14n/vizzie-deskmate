@@ -11,7 +11,7 @@ import { doubaoReplies, latestTurnOutcome } from '../bridge/doubao-reply.js';
 const source = fs.readFileSync(new URL('../src/components/DoubaoApp.svelte', import.meta.url), 'utf8').match(/<script lang="ts">([\s\S]*?)<\/script>/)[1];
 const ast = ts.createSourceFile('DoubaoApp.ts', source, ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS);
 const tested = [
-  'cancel', 'submit', 'openChat', 'registerChatView', 'changePermissionMode', 'teamSkills', 'skillReady', 'checkReleases', 'pair',
+  'cancel', 'submit', 'openChat', 'registerChatView', 'changePermissionMode', 'teamSkills', 'skillReady', 'checkReleases', 'pair', 'watchSetup', 'saveSetup', 'finishSetup',
   'canvasStatusLabel', 'permissionOptionLabel', 'togglePanel', 'applyPanelState', 'native', 'permission', 'connectEvents', 'receive', 'rememberEvents',
   'boundRecovery', 'recoverUpdate', 'copyUpdateHelp',
   'setLocalIssue', 'clearVerifiedRecovery', 'decodeUpdate', 'noteUpdateDelay', 'readConnectorUpdate', 'updateConnector', 'useMigrationHelper', 'validateCapabilities', 'recordInstalled',
@@ -365,7 +365,7 @@ test('unmount aborts a pending paired release check without applying an error or
 test('a late connector release result cannot update a different pairing', async () => {
   let complete, fallbackSignal, attempt = 0;
   const { context } = view({
-    tokenDraft: 'replacement', connecting: false,
+    connecting: false,
     async connect() { assert.equal(fallbackSignal.aborted, true); },
     fetchCatalog: async () => { if (++attempt === 1) throw rateLimited(); return {}; },
     api: (route, body, signal) => {
@@ -375,7 +375,7 @@ test('a late connector release result cannot update a different pairing', async 
   });
   const pending = context.checkReleases();
   await settled();
-  await context.pair();
+  await context.pair('replacement');
   complete(releaseCatalog);
   await pending;
   assert.equal(context.releases.connector, undefined);
@@ -1501,4 +1501,88 @@ test('favorites survive a host restart independently of connection changes', asy
   await figma.ui.onmessage({ type: 'save-favorites', names: [] });
   await figma.ui.onmessage({ type: 'init', requestId: 'reload2' });
   assert.equal(sent.at(-1).favorites.length, 0);
+});
+
+test('native storage resumes pending setup and removes its verifier after automatic connection', async () => {
+  const { figma, sent } = nativeHost();
+  figma.currentPage.selection = [];
+  const setup = { verifier: 'a'.repeat(64), expiresAt: Date.now() + 60000 };
+  await figma.ui.onmessage({ type: 'save-config', token: '', setup });
+  await figma.ui.onmessage({ type: 'init', requestId: 'waiting' });
+  assert.equal(sent.at(-1).config.setup.verifier, setup.verifier);
+  assert.equal(sent.at(-1).config.setup.expiresAt, setup.expiresAt);
+  const token = 'b'.repeat(64);
+  await figma.ui.onmessage({ type: 'save-config', token });
+  await figma.ui.onmessage({ type: 'init', requestId: 'connected' });
+  assert.equal(sent.at(-1).config.token, token);
+  assert.equal(sent.at(-1).config.setup, undefined);
+});
+
+
+test('copying starts automatic setup without a second user action', async t => {
+  const pending = { verifier: 'a'.repeat(64), expiresAt: Date.now() + 60000 };
+  const grants = [], saved = [];
+  const { context } = view({
+    token: '', base: 'http://localhost:4322', validSetup: () => true,
+    claimSetup: async () => 'b'.repeat(64), sendNative: data => saved.push(data),
+  });
+  context.pair = async value => grants.push(value);
+  context.saveSetup(pending);
+  assert.deepEqual(saved.at(-1).setup, pending);
+  t.after(context.watchSetup());
+  await settled();
+  assert.deepEqual(grants, ['b'.repeat(64)]);
+  assert.equal(context.setup, undefined);
+});
+
+test('a delayed setup check cannot connect a replacement request', async t => {
+  let resolve;
+  const { context } = view({
+    setup: { verifier: 'a'.repeat(64), expiresAt: Date.now() + 60000 }, token: '', base: 'http://localhost:4322',
+    validSetup: () => true, claimSetup: () => new Promise(done => { resolve = done; }),
+  });
+  context.pair = () => assert.fail('stale authorization');
+  t.after(context.watchSetup());
+  context.setup = { verifier: 'b'.repeat(64) };
+  resolve('c'.repeat(64));
+  await settled();
+  assert.equal(context.setup.verifier, 'b'.repeat(64));
+});
+
+test('expired requests stop polling and a fresh copy clears the timeout', async t => {
+  const { context } = view({
+    setup: { expiresAt: 1 }, token: '', validSetup: () => false,
+    claimSetup: () => assert.fail('expired request'), sendNative() {},
+  });
+  t.after(context.watchSetup());
+  assert.equal(context.setup, undefined);
+  assert.equal(context.setupExpired, true);
+  context.saveSetup({ verifier: 'b'.repeat(64), expiresAt: Date.now() + 60000 });
+  assert.equal(context.setupExpired, false);
+});
+
+test('the ready scene only hands off to chat while still synchronized', () => {
+  const shown = [];
+  let finish, reduced = false;
+  const { context } = view({
+    setupReady: false, minimized: false, matchMedia: () => ({ matches: reduced }),
+    document: { startViewTransition: fn => { shown.push('transition'); fn(); } },
+    setTimeout: fn => { finish = fn; }, showView: target => shown.push(target),
+  });
+  context.finishSetup();
+  assert.equal(finish, undefined);
+  context.setupReady = true;
+  context.finishSetup();
+  context.setupReady = false;
+  finish();
+  assert.deepEqual(shown, []);
+  context.setupReady = true;
+  context.finishSetup();
+  finish();
+  assert.deepEqual(shown, ['transition', 'chat']);
+  reduced = true;
+  shown.length = 0;
+  context.finishSetup();
+  finish();
+  assert.deepEqual(shown, ['chat']);
 });

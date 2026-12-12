@@ -15,7 +15,7 @@ A Figma Desktop plugin and local connector that bridges your active Figma canvas
 - **Canvas Context Reading** — Capture the current file, page, and up to 12 selected layers (metadata, text styles, and visual previews) for your local agent.
 - **Structured Canvas Editing** — Create, clone, style, reparent, update text ranges, manage components, and swap image fills via 1–100 validated structured operations (no arbitrary `eval`). All writes require user approval.
 - **Native Design Export** — Export layers as `PNG`, `JPG`, `SVG`, or `PDF` with custom scale/dimension constraints and chunked downloads up to 64 MB.
-- **Local-First Security** — Loopback-only (`localhost:4322`) bridge with pairing-code authentication, Figma target-page validation, and per-account session isolation.
+- **Local-First Security** — Loopback-only (`localhost:4322`) bridge with automatic authorization during setup, Figma target-page validation, and per-account session isolation.
 - **Managed Lifecycle** — Built-in connector update checks, task-safe restarts, and optional external team-skill configuration (kept outside this public repository).
 
 ## Architecture
@@ -42,11 +42,11 @@ Local Doubao Work Agent (@bytedance/doubao-cli)
 
 ### Installation
 
-1. Download and extract the latest `vizzie-deskmate-doubao-*.zip` from [GitHub Releases](https://github.com/aj14n/vizzie-deskmate/releases/latest).
-2. Run the setup helper in the extracted folder:
-   - **macOS**: double-click `Install.command`
-   - **Windows**: double-click `Install.cmd`
-3. Click **Copy Pairing Code** once setup finishes, then open **Vizzie Deskmate** in Figma Desktop, paste the code under **Connection Settings**, and click **Connect**.
+1. Open **Vizzie Deskmate** in Figma Desktop and click **复制准备指令** (Copy setup instructions).
+2. Paste the instructions into a new Doubao Work conversation on the same computer and send them. Complete any sign-in or system permission prompts.
+3. Return to Figma. The plugin connects automatically once the installer approves the request.
+
+This flow requires a compatible connector (0.2.20 or later) from [GitHub Releases](https://github.com/aj14n/vizzie-deskmate/releases/latest) or a verified team distribution.
 
 For detailed usage, exports, connector updates, and troubleshooting, see [docs/guide.md](docs/guide.md) (Chinese).
 
@@ -54,7 +54,7 @@ For detailed usage, exports, connector updates, and troubleshooting, see [docs/g
 
 ```bash
 npm ci
-npm run build              # Build Figma plugin (public/code.js & public/index.html)
+npm run build              # Build Figma plugin (public-doubao/code.js & public-doubao/index.html)
 npm test                   # Run unit tests (node --test)
 npm run check              # Build + test
 npm run package:connector  # Package connector release archive
@@ -98,14 +98,14 @@ Licensed under the [MIT License](LICENSE). See [NOTICE.md](NOTICE.md) and [THIRD
 - **选区与画布读取** — 读取当前文件、页面及最多 12 个选中图层的属性、文本样式与视觉预览，直接交给本机 Agent 检查或分析。
 - **结构化画布编辑** — 通过 1–100 项结构化操作创建、复制、修改样式与排版、编辑文本区间、管理组件及替换图片填充（不执行任意 `eval`），所有写入均需用户确认。
 - **原生设计导出** — 支持导出 `PNG`、`JPG`、`SVG`、`PDF`，可指定位图倍率或尺寸，分块传输并下载最高 64 MB 的成品文件。
-- **本地安全隔离** — 仅监听本机回环地址（`localhost:4322`），支持配对码鉴权、目标文件/页面校验与多账号会话隔离。
+- **本地安全隔离** — 仅监听本机回环地址（`localhost:4322`），支持自动连接授权、目标文件/页面校验与多账号会话隔离。
 - **平滑更新与扩展** — 内置连接器更新检测与任务安全重启；支持通过外部配置接入团队技能包（不随公开仓库分发）。
 
 ## 工作原理
 
 ```text
 Figma 桌面版插件（Svelte UI + Figma 沙箱）
-        │  HTTP / WebSocket（localhost:4322，配对码鉴权）
+        │  HTTP / WebSocket（localhost:4322，本机授权）
         ▼
 本机连接器（Node.js 桥接服务 + MCP Server）
         │  ACP / MCP
@@ -123,15 +123,15 @@ Figma 桌面版插件（Svelte UI + Figma 沙箱）
 - **应用**：[Figma 桌面版](https://www.figma.com/downloads/) 与已登录的本机豆包工作账号
 - **运行环境**：[Node.js 20 或更新的 LTS 版本](https://nodejs.org/en/download)
 
-### 安装与配对
+### 安装与连接
 
-1. 前往 [Releases 页面](https://github.com/aj14n/vizzie-deskmate/releases/latest) 下载最新的 `vizzie-deskmate-doubao-*.zip` 并完整解压。
-2. 在解压目录中运行安装助手：
-   - **macOS**：双击 `Install.command`
-   - **Windows**：双击 `Install.cmd`
-3. 安装完成后点击 **复制配对码**，在 Figma 桌面版打开 **Vizzie Deskmate 设计同桌**，进入「连接设置」粘贴配对码并点击 **连接**。
+1. 在 Figma 桌面版打开「设计同桌」，点击 **复制准备指令**。
+2. 在同一台电脑的豆包工作新对话中粘贴并发送，按提示完成必要的登录或系统授权。
+3. 回到 Figma。准备完成后，插件会自动连接并进入首页。
 
-更多关于首次使用、设计导出、连接器更新与故障排查的说明，请查看 [安装、配对与使用指南](docs/guide.md)（[导出设计](docs/guide.md#导出设计) · [更新连接器](docs/guide.md#更新连接器)）。
+此流程需要 [GitHub Releases](https://github.com/aj14n/vizzie-deskmate/releases/latest) 或团队可信来源提供 0.2.20 及以上的连接器。
+
+更多关于首次使用、设计导出、连接器更新与故障排查的说明，请查看 [安装、连接与使用指南](docs/guide.md)（[导出设计](docs/guide.md#导出设计) · [更新连接器](docs/guide.md#更新连接器)）。
 
 ## 本地开发
 

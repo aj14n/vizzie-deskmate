@@ -20,7 +20,7 @@ const runtimeFiles = [
   'bridge/doubao-update-issues.js', 'bridge/doubao-update-login.js', 'bridge/doubao-update-proof.js',
   'bridge/doubao-version.js', 'scripts/connector-install-client.mjs', 'scripts/doubao-activation.mjs',
   'scripts/doubao-service.js', 'scripts/doubao-service-env.cjs', 'scripts/install-doubao.mjs', 'scripts/run-connector-update.mjs',
-  'scripts/install-team-package.mjs', 'scripts/setup/first-install.mjs', 'scripts/migration/dialogs.mjs', 'scripts/doubao-python-requirements.txt',
+  'scripts/install-team-package.mjs', 'scripts/setup/first-install.mjs', 'scripts/setup/prepared-runtime.mjs', 'scripts/migration/dialogs.mjs', 'scripts/doubao-python-requirements.txt',
   'scripts/agent-runtime/package.json', 'scripts/agent-runtime/package-lock.json',
   'src/doubao-team-config.js', 'src/doubao-updates.js', 'src/doubao-update-help.js', 'src/doubao-update-links.js',
   'docs/guide.md', 'LICENSE', 'NOTICE.md', 'THIRD_PARTY_NOTICES.md',

@@ -4,6 +4,7 @@ import { doubaoCommand } from '../bridge/doubao-command.js';
 import { installedPython, preparePythonRuntime, stagePythonRuntime } from '../bridge/doubao-python.js';
 import { macPlist,windowsTask,withServiceLock } from '../scripts/doubao-service.js';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,7 +13,7 @@ test('installer retains stable manifest and pairing paths and explains the next 
   const installer = await fs.readFile(new URL('../scripts/install-doubao.mjs', import.meta.url), 'utf8');
   assert.ok(installer.includes("pluginManifest:path.join(figmaDirectory,'manifest.json')"));
   assert.ok(installer.includes("pairingFile:path.join(data,'pairing-token')"));
-  assert.ok(installer.includes('在「连接设置」中粘贴并保存'));
+  assert.ok(installer.includes('将准备指令发送给豆包工作后自动连接'));
 });
 
 test('Windows global and local official npm shims use Node without a shell',()=>{
@@ -108,10 +109,18 @@ test('opening the packaged installer reinstalls an unregistered service and reta
           if (action === 'uninstall') await fs.rm(registration, { force: true });
           return {};
         }
+        if (action === 'restart' && (process.env.TEST_TEAM_RESTART_FAILURE === 'rollback' ||
+            process.env.TEST_TEAM_RESTART_FAILURE && await fs.stat(path.join(options.root, 'team-provider.json')).then(() => true, () => false))) {
+          await fs.rm(live, { force: true });
+          throw Error('simulated team service start failure');
+        }
         const state = { product: 'vizzie-deskmate', connected: true, version: options.expectedVersion };
         await fs.writeFile(registration, JSON.stringify({ root: options.root, port: options.port,
           label: options.label, entry: path.join(options.releaseDirectory, 'bridge', 'doubao-server.js') }));
         await fs.writeFile(live, JSON.stringify(state));
+        if (process.env.TEST_UPDATE_FAILURE_VERSION && options.expectedVersion === process.env.TEST_UPDATE_FAILURE_VERSION) {
+          throw Error('simulated connector upgrade failure');
+        }
         if (process.env.TEST_REINSTALL_FAILURE) throw Error('simulated service start failure');
         return { installed: true, health: state };
       }
@@ -157,8 +166,42 @@ test('opening the packaged installer reinstalls an unregistered service and reta
     };
     syncBuiltinESMExports();
   `);
+  let nativeReady = true, managed = false, knowledgeIssue = 'permission', managedReady = false;
+  const { CANVAS_PROTOCOL } = await import('../bridge/doubao-operation-contract.js');
+  const skillPackage = 'fixture-team';
+  const challenge = 'c'.repeat(64);
+  const connector = http.createServer(async (req, res) => {
+    assert.equal(req.headers.authorization, 'Bearer ' + token);
+    const scoped = req.headers['x-vizzie-skill-package'] === skillPackage;
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/setup/approve') {
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      assert.deepEqual(JSON.parse(raw), { challenge });
+      return res.end(JSON.stringify({ approved: true }));
+    }
+    if (req.url === '/team-plugin/check') {
+      assert.equal(scoped, true);
+      return res.end(JSON.stringify(knowledgeIssue ? { checkIssue: knowledgeIssue } : { latestVersion: '0.3.3' }));
+    }
+    if (req.url === '/team-plugin/update') {
+      assert.equal(scoped, true);
+      managedReady = true;
+      return res.end(JSON.stringify({ phase: 'done', installedVersion: '0.3.3' }));
+    }
+    assert.equal(req.url, '/capabilities');
+    const pkg = { name: skillPackage, version: managedReady ? '0.3.3' : '0.3.2',
+      ...(managedReady ? { source: 'managed' } : {}), skills: [{ available: true, verified: true }] };
+    const team = nativeReady || managedReady ? { status: 'ready', packages: [pkg] } : { status: 'missing', packages: [] };
+    const health = JSON.parse(await fs.readFile(activity + '.health', 'utf8'));
+    return res.end(JSON.stringify({ connected: health.connected, version: health.version, canvas: { protocol: CANVAS_PROTOCOL }, models: [{ id: 'fixture' }],
+      teamSkillProtocol: 1, ...(scoped ? { team, ...(managed ? { teamUpdateProtocol: 1 } : {}) } : {}) }));
+  });
+  await new Promise(resolve => connector.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => connector.close(resolve)));
   const env = { ...process.env, NODE_OPTIONS: '--import=' + pathToFileURL(native).href,
     VIZZIE_INSTALL_ROOT: base, VIZZIE_DOUBAO_DATA: data, VIZZIE_DOUBAO_BIN: process.execPath,
+    VIZZIE_DOUBAO_PORT: String(connector.address().port),
     TEST_ACTIVITY: activity, TEST_CLIPBOARD: clipboard };
   const setup = extra => run(process.execPath, [path.join(source, 'scripts/setup/first-install.mjs')],
     { env: { ...env, ...extra }, timeout: 10000 });
@@ -178,7 +221,6 @@ test('opening the packaged installer reinstalls an unregistered service and reta
   await uninstall();
   await assert.rejects(fs.stat(registration), { code: 'ENOENT' });
   assert.equal(await fs.readFile(installRecord, 'utf8'), before);
-  await fs.unlink(clipboard);
   await assert.rejects(setup({ TEST_REINSTALL_FAILURE: 'yes' }), { stderr: /simulated service start failure/ });
   await assert.rejects(fs.stat(clipboard), { code: 'ENOENT' });
   await assert.rejects(fs.stat(registration), { code: 'ENOENT' });
@@ -186,11 +228,112 @@ test('opening the packaged installer reinstalls an unregistered service and reta
 
   const again = await setup({ VIZZIE_DOUBAO_DATA: path.join(temp, 'different default') });
   assert.match(again.stdout, /安装完成/);
-  assert.equal(await fs.readFile(clipboard, 'utf8'), token);
+  await assert.rejects(fs.stat(clipboard), { code: 'ENOENT' });
   const repaired = JSON.parse(await fs.readFile(installRecord, 'utf8'));
   assert.equal(repaired.data, data);
   assert.equal(JSON.parse(await fs.readFile(registration, 'utf8')).root, data);
   assert.equal(await fs.readFile(path.join(data, 'task-fixture'), 'utf8'), 'retained');
+
+  const setupAgent = async (extra, expectedExitCode = 0, args = []) => {
+    const result = await run(process.execPath, [path.join(source, 'scripts/setup/first-install.mjs'),
+      '--agent', '--setup-challenge', challenge, '--skill-package', skillPackage, ...args], { env: { ...env, ...extra }, timeout: 10000 }).catch(error => error);
+    assert.equal(result.code || 0, expectedExitCode);
+    const { stdout, stderr } = result;
+    assert.equal(stdout.trim().split('\n').length, 1);
+    assert.doesNotMatch(stdout + stderr, new RegExp(token));
+    return JSON.parse(stdout);
+  };
+  const requireUpdatedSkills = ['--skill-version', '0.3.3'];
+  const outdated = await setupAgent(undefined, 0, requireUpdatedSkills);
+  assert.deepEqual(outdated.knowledge, { phase: 'failed', issue: 'outdated', source: 'native', version: '0.3.2', minimumVersion: '0.3.3' });
+  assert.equal(outdated.approved, true);
+  const teamSource = path.join(source, 'team-source');
+  const providerConfig = path.join(data, 'team-provider.json');
+  await fs.mkdir(teamSource);
+  await fs.writeFile(path.join(teamSource, 'team.json'), JSON.stringify({ skillPackage, installUrl: 'https://example.test/install' }));
+  await fs.writeFile(path.join(teamSource, 'provider.mjs'), 'export const release = () => {}; export const download = () => {};');
+  const activityBefore = await fs.readFile(activity, 'utf8');
+  const reused = await setupAgent();
+  assert.deepEqual(reused, { connector: { phase: 'ready', version: manifest.version, existing: true }, agent: { phase: 'ready' },
+    knowledge: { phase: 'ready', source: 'native', version: '0.3.2' }, approved: true });
+  assert.equal(await fs.readFile(activity, 'utf8'), activityBefore);
+  await assert.rejects(fs.stat(providerConfig), { code: 'ENOENT' });
+  await assert.rejects(fs.stat(clipboard), { code: 'ENOENT' });
+
+  await t.test('Agent setup upgrades protocol-compatible older connectors and preserves a newer installed version', async () => {
+    const setInstalledVersion = async (version, release = repaired.release) => {
+      await fs.writeFile(installRecord, JSON.stringify({ ...repaired, version, release }));
+      await fs.writeFile(registration, JSON.stringify({ root: data, port: repaired.port, label: repaired.label,
+        entry: path.join(release, 'bridge', 'doubao-server.js') }));
+      await fs.writeFile(activity + '.health', JSON.stringify({ product: 'vizzie-deskmate', connected: true, version }));
+    };
+    const laterVersion = '9.9.9';
+    await setInstalledVersion(laterVersion);
+    const newer = await setupAgent();
+    assert.deepEqual(newer.connector, { phase: 'ready', version: laterVersion, existing: true });
+    await assert.rejects(run(process.execPath, [path.join(source, 'scripts/install-doubao.mjs'), 'update'],
+      { env, timeout: 10000 }), { stderr: /本机已是更新版本/ });
+    assert.equal(await fs.readFile(activity, 'utf8'), activityBefore);
+
+    const earlierVersion = '0.1.0';
+    const earlierRelease = path.join(path.dirname(repaired.release), earlierVersion + '-fixture');
+    await fs.cp(repaired.release, earlierRelease, { recursive: true });
+    const current = path.join(base, 'current');
+    await fs.unlink(current);
+    await fs.symlink(earlierRelease, current, process.platform === 'win32' ? 'junction' : 'dir');
+    await setInstalledVersion(earlierVersion, earlierRelease);
+    const failedUpdate = await setupAgent({ TEST_UPDATE_FAILURE_VERSION: manifest.version }, 1);
+    assert.deepEqual(failedUpdate.connector, { phase: 'failed', issue: 'update', version: earlierVersion, requiredVersion: manifest.version });
+    assert.deepEqual(failedUpdate.agent, { phase: 'ready' });
+    assert.equal(failedUpdate.approved, undefined);
+    const restored = JSON.parse(await fs.readFile(installRecord, 'utf8'));
+    assert.equal(restored.version, earlierVersion);
+    assert.equal(restored.release, earlierRelease);
+
+    const updated = await setupAgent();
+    assert.deepEqual(updated.connector, { phase: 'ready', version: manifest.version, existing: false });
+    assert.equal(updated.approved, true);
+    assert.deepEqual(updated.knowledge, reused.knowledge);
+    const afterUpdate = await fs.readFile(activity, 'utf8');
+    assert.deepEqual(await setupAgent(), reused);
+    assert.equal(await fs.readFile(activity, 'utf8'), afterUpdate);
+    assert.equal(await fs.readFile(path.join(data, 'task-fixture'), 'utf8'), 'retained');
+  });
+
+  nativeReady = false;
+  const rollback = await setupAgent({ TEST_TEAM_RESTART_FAILURE: 'yes' });
+  assert.equal(rollback.approved, true);
+  assert.equal(rollback.connector.phase, 'ready');
+  assert.deepEqual(rollback.knowledge, { phase: 'failed', issue: 'restart' });
+  await assert.rejects(fs.stat(providerConfig), { code: 'ENOENT' });
+
+  const unrecovered = await setupAgent({ TEST_TEAM_RESTART_FAILURE: 'rollback' }, 1);
+  assert.equal(unrecovered.approved, undefined);
+  assert.deepEqual(unrecovered.connector, { phase: 'failed', issue: 'restart_recovery' });
+  assert.deepEqual(unrecovered.knowledge, { phase: 'failed', issue: 'restart_recovery' });
+  await assert.rejects(fs.stat(providerConfig), { code: 'ENOENT' });
+  await fs.writeFile(activity + '.health', JSON.stringify({ product: 'vizzie-deskmate', connected: true, version: manifest.version }));
+
+  managed = true;
+  const restricted = await setupAgent();
+  assert.equal(restricted.approved, true);
+  assert.equal(restricted.connector.phase, 'ready');
+  assert.deepEqual(restricted.knowledge, { phase: 'failed', issue: 'permission' });
+  knowledgeIssue = 'login';
+  const login = await setupAgent();
+  assert.equal(login.approved, true);
+  assert.deepEqual(login.knowledge, { phase: 'failed', issue: 'login' });
+  knowledgeIssue = null;
+  nativeReady = true;
+  const unavailableVersion = await setupAgent(undefined, 0, ['--skill-version', '0.3.4']);
+  assert.deepEqual(unavailableVersion.knowledge, { phase: 'failed', issue: 'outdated', source: 'native', version: '0.3.2',
+    latestVersion: '0.3.3', minimumVersion: '0.3.4' });
+  const installed = await setupAgent(undefined, 0, requireUpdatedSkills);
+  assert.deepEqual(installed.knowledge, { phase: 'ready', source: 'managed', version: '0.3.3' });
+  const activityAfter = await fs.readFile(activity, 'utf8');
+  assert.deepEqual(await setupAgent(), installed);
+  assert.equal(await fs.readFile(activity, 'utf8'), activityAfter);
+  await assert.rejects(fs.stat(clipboard), { code: 'ENOENT' });
 });
 
 test('only one service mutation can hold the OS lock and failure releases it',async()=>{
@@ -517,7 +660,7 @@ test('the installer frees an unpublished candidate on disk or npm failure and pr
   const fixture=await fs.mkdtemp(path.join(os.tmpdir(),'vd-clean-candidate-'));
   t.after(()=>fs.rm(fixture,{recursive:true,force:true}));
   const source=path.join(fixture,'package'),base=path.join(fixture,'installed'),versions=path.join(base,'versions');
-  for(const relative of ['scripts/install-doubao.mjs','scripts/doubao-activation.mjs','scripts/doubao-service.js','bridge/doubao-command.js',
+  for(const relative of ['scripts/install-doubao.mjs','scripts/setup/prepared-runtime.mjs','scripts/doubao-activation.mjs','scripts/doubao-service.js','bridge/doubao-command.js',
     'bridge/doubao-python.js','bridge/doubao-update-issues.js','bridge/doubao-update-proof.js','src/doubao-updates.js']){
     const target=path.join(source,relative);await fs.mkdir(path.dirname(target),{recursive:true});
     await fs.copyFile(new URL('../'+relative,import.meta.url),target);

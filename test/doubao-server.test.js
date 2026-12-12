@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash, randomBytes } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -2125,4 +2125,26 @@ test('renaming a chat persists its title without changing its event cursor', asy
   assert.equal(row.title, '新的方案');
   assert.equal(row.renamed, true);
   assert.equal(row.seq, chat.seq);
+});
+
+test('Agent setup requires installer approval and the original plugin verifier, expires and is single-use', async t => {
+  const { request, root } = await fixture(t);
+  const verifier = randomBytes(32).toString('hex');
+  const challenge = createHash('sha256').update(verifier).digest('hex');
+  const approve = () => request('/setup/approve', { challenge });
+  const claim = secret => request('/setup/claim', {}, { Authorization: 'Setup ' + secret });
+  assert.equal((await request('/setup/approve', { challenge }, { Authorization: '' })).status, 401);
+  assert.equal((await request('/setup/approve', { challenge }, { Origin: 'null' })).status, 403);
+  assert.equal((await request('/setup/approve', { challenge: 'bad' })).status, 400);
+  assert.equal((await claim(verifier)).status, 202);
+  assert.deepEqual(await (await approve()).json(), { approved: true });
+  assert.equal((await claim(challenge)).status, 202);
+  const replies = await Promise.all([claim(verifier), claim(verifier)]);
+  assert.deepEqual(replies.map(r => r.status).sort(), [200, 202]);
+  const token = await fs.readFile(path.join(root, 'pairing-token'), 'utf8');
+  assert.deepEqual(await replies.find(r => r.status === 200).json(), { token });
+  await approve();
+  const later = Date.now() + 601000;
+  t.mock.method(Date, 'now', () => later);
+  assert.equal((await claim(verifier)).status, 202);
 });

@@ -3,7 +3,7 @@
 
   let {
     connected, pending, detected, label, version, availableVersion, updating,
-    update, disconnect, pairing, recovery, updateDisabled, disconnectDisabled,
+    update, disconnect, setupAction, recovery, updateDisabled, disconnectDisabled,
     latest = false, phase = 'idle',
   } = $props();
 
@@ -127,9 +127,9 @@
       {#if detected}
         {@render moduleLead('mod-shield', true, '本机连接器', version && formatVersion(version), true)}
       {:else}
-        {@render moduleLead('mod-spark', true, '安装本机连接器', '安装后，在安装助手里复制配对码。')}
+        {@render moduleLead('mod-spark', true, '准备设计环境', '使用豆包工作自动连接')}
       {/if}
+      {@render setupAction?.()}
     </div>
-    {@render pairing?.()}
   </div>
 {/if}
