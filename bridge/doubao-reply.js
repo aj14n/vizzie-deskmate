@@ -215,9 +215,12 @@ function collectTurns(history, currentState) {
       if (latest && latest !== turn) latest.done = true;
       latest = turn;
       turn.hasUser = true;
+      turn.sentAt = event.at;
       turn.headers.push({ id: 'user:' + seq, role: 'user', text: data.text, selection: data.selection, skill: data.skill });
     } else if (kind === 'started') {
       turn.started = true;
+      const user = turn.headers.find(header => header.role === 'user');
+      if (user && data.attachments?.length) user.attachments = data.attachments;
       turn.headers.push({ id: 'started:' + seq, role: 'status', model: data.modelName, effort: data.effort });
     } else if (kind === 'native') {
       turn.promptActivity = true;
@@ -243,7 +246,15 @@ function collectTurns(history, currentState) {
       turn.lastStart = turn.lastWork = seq;
     } else if (kind === 'permission_resolved') {
       const step = turn.permissions.get(data.id);
-      if (step) step.resolution = data.outcome === 'cancelled' ? '确认已失效' : '已处理';
+      if (step) {
+        const selected = step.options?.find(option => option.optionId === data.optionId);
+        const kind = selected?.kind || selected?.optionId;
+        const decisions = new Map([
+          ['allow_once', '已允许本次操作'], ['allow_always', '已设为始终允许'],
+          ['reject_once', '已拒绝'], ['reject_always', '已设为始终拒绝'],
+        ]);
+        step.resolution = data.outcome === 'cancelled' ? '确认已失效' : decisions.get(kind) || '已处理';
+      }
       turn.lastWork = seq;
     } else if (kind === 'question') {
       turn.promptActivity = true;
@@ -257,7 +268,7 @@ function collectTurns(history, currentState) {
       if (kind === 'finished' || terminalStates.has(data.state) && !turn.finished) {
         turn.done = true;
         turn.terminalState = data.state;
-        if (kind === 'finished') turn.finished = true;
+        if (kind === 'finished') { turn.finished = true; turn.finishedAt = event.at; }
       }
       // The revocation warning also fires for reads and cannot override a recovered receipt.
       const warning = data.canvasOutcome === 'unknown' ? '' : noticeLabel(data.warning);
@@ -393,6 +404,7 @@ function presentTurn(turn, files) {
   }
   return {
     requestId, done, outcome, headers, notices, body, steps: history, current, permissions,
+    sentAt: turn.sentAt, finishedAt: turn.finishedAt,
     questions: [...turn.questions.values()],
     canvas: outcome.canvas ? {
       primary: [...primary.values()], more: [...deliverables.values()], needsReadback: outcome.canvas !== 'verified',

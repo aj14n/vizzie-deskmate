@@ -1,10 +1,11 @@
 <script lang="ts">
-  import Icon from './Icon.svelte';
+  import { icon } from '../v7-icons.js';
 
   let { file, chatId, requestId, token, exported = false }: {
     file: { id: string; name: string }; chatId: string; requestId: string; token: string; exported?: boolean;
   } = $props();
 
+  const extension = $derived(file.name.includes('.') ? file.name.split('.').at(-1)?.toUpperCase().slice(0, 4) : 'FILE');
   let saving = $state(false), error = $state('');
 
   async function save() {
@@ -37,19 +38,14 @@
   }
 </script>
 
-<button type="button" disabled={saving} onclick={save} title={file.name}>
-  <Icon name="paperclip" size={14} />
-  <span>{file.name}</span>
-  <Icon name={saving ? 'spinner' : 'download'} size={14} />
-  {saving ? '正在下载…' : '下载'}
-</button>
-{#if error}<small role="alert">{error}</small>{/if}
-
-<style>
-  button { min-height:32px; max-width:100%; display:flex; align-items:center; gap:6px; padding:4px 8px; border:1px solid var(--line); border-radius:5px; background:var(--surface); color:var(--ink); cursor:pointer; font-size:12px; }
-  button:enabled:hover { background:var(--hover); border-color:var(--line-strong); }
-  button:disabled { color:var(--muted); cursor:default; }
-  button :global(svg) { flex:none; }
-  span { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-align:left; }
-  small { color:var(--danger); }
-</style>
+<div class="vd-msg-att-cell">
+  <span class="vd-msg-att-badge" data-kind={extension}>{extension}</span>
+  <span class="vd-msg-att-meta">
+    <span class="vd-msg-att-name" title={file.name}>{file.name}</span>
+  </span>
+  <button class="vd-icon-btn is-small" type="button" disabled={saving} onclick={save}
+    title={saving ? '正在下载…' : '下载文件'} aria-label={'下载 ' + file.name}>
+    {@html icon('download')}
+  </button>
+</div>
+{#if error}<div class="vd-copy-error" role="alert">{error}</div>{/if}

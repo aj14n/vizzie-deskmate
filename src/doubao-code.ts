@@ -1,6 +1,7 @@
 import { executeOperations } from './doubao-operations';
 import { CANVAS_PROTOCOL, MAX_TEXT_LENGTH, EXPORT_CHUNK_BYTES } from '../bridge/doubao-operation-contract.js';
 const DOUBAO_STORAGE = 'vizzie_doubao_connection_v1';
+const FAVORITES = 'vizzie_doubao_favorites_v1';
 const PANEL_SIZE = { width: 400, height: 680 };
 const STATUS_SIZE = { width: 200, height: 38 };
 let minimized = false;
@@ -39,7 +40,7 @@ async function selection(includePreview = false) {
     throw Error('消息未发送：最多可附带 12 个图层。请缩小选区后重试。');
   }
   const nodes = selected.slice(0, 12);
-  return { fileKey: figma.fileKey || '', pageId: page.id, pageName: page.name,
+  return { fileName: figma.root?.name || '', fileKey: figma.fileKey || '', pageId: page.id, pageName: page.name,
     total: selected.length,
     nodes: await Promise.all(nodes.map(async (node, index) => {
       let previewDataUrl: string | undefined;
@@ -68,6 +69,74 @@ let canvasQueue: Promise<void> = Promise.resolve();
 const revoked = new Set<string>();
 const canvasReceiptPrefix = 'vizzie-doubao-tool-v2/';
 const isCallId = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9-]{36}$/i.test(value);
+
+async function locateNode(node: BaseNode) {
+  if (node.removed || node.type === 'DOCUMENT') throw Error('找不到这个图层或页面，可能已删除或无法访问。');
+  let page: BaseNode | null = node;
+  while (page && page.type !== 'PAGE') page = page.parent;
+  if (!page || page.type !== 'PAGE') throw Error('找不到结果所在的页面。');
+  await figma.setCurrentPageAsync(page).catch(() => { throw Error('无法打开结果所在的页面，请重试。'); });
+  if (node.type !== 'PAGE') {
+    if (node.removed) throw Error('这个图层已删除。');
+    page.selection = [node as SceneNode];
+    figma.viewport.scrollAndZoomIntoView([node as SceneNode]);
+  }
+}
+
+// The paired bridge returns content hashes, so renamed assets still locate the same node.
+// Keep a session index even if the host does not expose file keys or storage is full.
+const placedImages = new Map<string, string>();
+async function placeImage(message: any) {
+  const { requestId, fileKey, chatId, assetId, action, bytes, name } = message;
+  const reply = { type: 'placement-result', requestId };
+  try {
+    if (!isCallId(requestId) || !isCallId(chatId) || !/^[a-f0-9]{64}$/i.test(assetId)
+        || fileKey !== (figma.fileKey || '')) throw Error('无法确认图片来源或目标文件，请重新打开插件。');
+    const key = 'vizzie-image/' + fileKey + '/' + chatId + '/' + assetId;
+    const previous = placedImages.get(key) || (fileKey ? await figma.clientStorage.getAsync(key) : null);
+    const node = previous && await figma.getNodeByIdAsync(previous);
+    const existing = !!node && !node.removed;
+    if (action === 'lookup') {
+      figma.ui.postMessage({ ...reply, existing });
+      return;
+    }
+    if (action !== 'locate' && action !== 'place') throw Error('未知的图片操作。');
+    if (existing) {
+      await locateNode(node);
+    } else if (action === 'locate') {
+      figma.ui.postMessage({ ...reply, missing: true });
+      return;
+    } else {
+      if (!(bytes instanceof Uint8Array) || !bytes.length || bytes.length > 8 * 1024 * 1024) {
+        throw Error('无法读取图片，请重新下载后重试。');
+      }
+      const page = figma.currentPage;
+      const image = figma.createImage(bytes);
+      const size = await image.getSizeAsync();
+      if (page !== figma.currentPage) throw Error('当前页面已切换，请重试。');
+      const center = figma.viewport.center;
+      const rectangle = figma.createRectangle();
+      try {
+        rectangle.name = String(name || '图片').slice(0, 160);
+        rectangle.resize(size.width, size.height);
+        rectangle.x = Math.round(center.x - size.width / 2);
+        rectangle.y = Math.round(center.y - size.height / 2);
+        rectangle.fills = [{ type: 'IMAGE', scaleMode: 'FIT', imageHash: image.hash }];
+      } catch (error) {
+        rectangle.remove();
+        throw error;
+      }
+      // Index before navigation. A retry after a lost acknowledgement must not create another layer.
+      placedImages.set(key, rectangle.id);
+      if (fileKey) await figma.clientStorage.setAsync(key, rectangle.id).catch(() => {});
+      await locateNode(rectangle);
+    }
+    figma.ui.postMessage({ ...reply, existing });
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : '';
+    figma.ui.postMessage({ ...reply, error: '无法放置或定位图片，请检查画布权限后重试。' + detail });
+  }
+}
 
 async function lookupCanvasReceipt(message: any) {
   const {lookupId,operationKey,tenantId,chatId,requestId,callId,digest,fileKey,pageId}=message;
@@ -165,7 +234,10 @@ figma.ui.onmessage = async (message: any) => {
       await lookupCanvasReceipt(message);
     } else if (message.type === 'init') {
       const config = await figma.clientStorage.getAsync(DOUBAO_STORAGE);
-      figma.ui.postMessage({ type: 'init', requestId: message.requestId, protocol:CANVAS_PROTOCOL,receiptLookup:1,config: config || {}, selection: await selection() });
+      figma.ui.postMessage({ type: 'init', requestId: message.requestId, protocol:CANVAS_PROTOCOL,receiptLookup:1,config: config || {}, favorites: await figma.clientStorage.getAsync(FAVORITES).catch(() => []) || [], selection: await selection() });
+    } else if (message.type === 'save-favorites') {
+      if (!Array.isArray(message.names) || !message.names.every((name: unknown) => typeof name === 'string')) return;
+      await figma.clientStorage.setAsync(FAVORITES, message.names);
     } else if (message.type === 'save-config') {
       const token = String(message.token || '').trim();
       if (token && !/^[a-f0-9]{64}$/.test(token)) throw Error('配对码格式不正确。');
@@ -187,14 +259,12 @@ figma.ui.onmessage = async (message: any) => {
       if (message.fileKey !== figma.fileKey) throw Error('结果在另一个 Figma 文件中。请在该文件中打开设计同桌插件后重试。');
       const node = await figma.getNodeByIdAsync(String(message.nodeId || '')).catch(() => null);
       if (!node || node.removed || node.type === 'DOCUMENT') throw Error('找不到这个图层或页面，可能已删除或无法访问。');
-      let page: BaseNode | null = node;
-      while (page && page.type !== 'PAGE') page = page.parent;
-      if (!page || page.type !== 'PAGE') throw Error('找不到结果所在的页面。');
-      await figma.setCurrentPageAsync(page).catch(() => { throw Error('无法打开结果所在的页面，请重试。'); });
-      if (node.type !== 'PAGE') {
-        if (node.removed) throw Error('这个图层已删除。');
-        page.selection = [node as SceneNode];
-        figma.viewport.scrollAndZoomIntoView([node as SceneNode]);
+      await locateNode(node);
+    } else if (message.type === 'place-image') {
+      if (message.action === 'lookup') await placeImage(message);
+      else {
+        canvasQueue = canvasQueue.then(() => placeImage(message));
+        await canvasQueue;
       }
     } else if (message.type === 'canvas_call') {
       canvasQueue = canvasQueue.then(async () => {

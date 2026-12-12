@@ -372,3 +372,26 @@ test('legacy image references are removed only for the current turn and preserve
   assert.deepEqual(a.images, [asset]);
   assert.deepEqual(texts(b.body), [id + '.png']);
 });
+
+test('message history retains attachment metadata and only reports explicit permission decisions', () => {
+  const requestId = 'turn';
+  const attachment = { id: 'a'.repeat(64), name: 'brief.txt', bytes: 36, mimeType: 'text/plain' };
+  const options = [
+    { kind: 'allow_once', optionId: 'yes' },
+    { kind: 'reject_once', optionId: 'no' },
+  ];
+  const history = [
+    { kind: 'user', at: 1000, requestId, data: { text: 'Review' } },
+    { kind: 'started', requestId, data: { attachments: [attachment] } },
+    { kind: 'permission', requestId, data: { id: 'a', options } },
+    { kind: 'permission', requestId, data: { id: 'b', options } },
+    { kind: 'permission_resolved', requestId, data: { id: 'b', outcome: 'selected', optionId: 'no' } },
+    { kind: 'permission_resolved', requestId, data: { id: 'a', outcome: 'selected', optionId: 'yes' } },
+    { kind: 'finished', requestId, at: 11000, data: { state: 'done' } },
+  ];
+  const [reply] = doubaoReplies(history, 'done');
+  assert.deepEqual(reply.headers[0].attachments, [attachment]);
+  assert.deepEqual(reply.steps.map(step => step.resolution), ['已允许本次操作', '已拒绝']);
+  assert.equal(reply.outcome.canvas, null);
+  assert.equal(reply.finishedAt - reply.sentAt, 10000);
+});

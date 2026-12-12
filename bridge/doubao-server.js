@@ -77,7 +77,8 @@ function acpRegistrationFailure(error) {
 }
 export function validateTurn(body) {
   if (!validId(body.requestId)) throw Error('这条消息格式有误，请重新打开插件。');
-  if (typeof body.prompt !== 'string' || !body.prompt.trim()) throw Error('请先输入消息。');
+  if (body.skill && (typeof body.skill !== 'string' || !body.skill.trim())) throw Error('所选技能无效。');
+  if (typeof body.prompt !== 'string' || (!body.prompt.trim() && !body.skill && !body.attachments?.length)) throw Error('请先输入消息。');
   if (body.prompt.length > 32000) throw Error('消息太长，请缩短到 32,000 字符以内。');
   if (!body.selection || !body.selection.fileKey || !body.selection.pageId || !Array.isArray(body.selection.nodes)) throw Error('未能读取当前 Figma 页面，请在设计文件中重新打开插件。');
   if(body.selection.nodes.length>12||body.selection.total>12)throw Error('最多可选 12 个图层。请减少选中的图层再发送。');
@@ -89,7 +90,7 @@ export function validateTurn(body) {
   return selection;
 }
 export function makeTurnPrompt(body, skill) {
-  return skill ? `/${skill}\n${body.prompt}` : body.prompt;
+  return skill ? (body.prompt.trim() ? `/${skill}\n${body.prompt}` : `/${skill}`) : body.prompt;
 }
 
 function bashFallback(root, workspace, chatId, requestId, python) {
@@ -742,11 +743,13 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
   }
   async function configureTurn(turn,info,modelId,effort,mode,checkCancelled){
     const {client}=turn.connection;
-    await client.configure(turn.sessionId,'model',modelId);
+    let config=await client.configure(turn.sessionId,'model',modelId);
     checkCancelled();
-    const config=await client.configure(turn.sessionId,'effort',effort);
-    checkCancelled();
-    if(config.configOptions.find(o=>o.id==='model')?.currentValue!==modelId||config.configOptions.find(o=>o.id==='effort')?.currentValue!==effort)throw Error('未能应用所选模型或思考深度，消息未发送。');
+    if(effort){
+      config=await client.configure(turn.sessionId,'effort',effort);
+      checkCancelled();
+    }
+    if(config.configOptions.find(o=>o.id==='model')?.currentValue!==modelId||(effort && config.configOptions.find(o=>o.id==='effort')?.currentValue!==effort))throw Error('未能应用所选模型或思考深度，消息未发送。');
     const permissionOption=info.configOptions?.find(o=>o.id==='_permissions');
     if(permissionOption){
       if(!permissionOption.options.some(o=>o.value===mode))throw Error('豆包不支持所选权限，请在运行设置中重新选择。');
@@ -790,8 +793,11 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       checkCancelled();
       const modelId=body.model||chat.model||preferred.model;const model=catalog.find(m=>m.id===modelId);
       if(!model)throw Error('所选模型已不可用，请重新选择。');
-      const effort=body.effort||chat.effort||(model.efforts.includes('medium')?'medium':model.default_effort);
-      if(!model.efforts.includes(effort))throw Error('这个模型不支持所选思考深度，请在运行设置中重新选择。');
+      const efforts=Array.isArray(model.efforts)?model.efforts:[];
+      const effort=efforts.length
+        ? body.effort||(chat.model===modelId && chat.effort)||(efforts.includes('medium')?'medium':model.default_effort||efforts[0])
+        : undefined;
+      if(efforts.length && !efforts.includes(effort))throw Error('这个模型不支持所选思考深度，请在运行设置中重新选择。');
       const mode=body.permissionMode||chat.permissionMode||'ask_always';
       let skill;
       if(body.skill){
@@ -837,7 +843,8 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       }),{mode:0o600,flag:'wx'});
       if(turn.fallback)blocks.push(turn.fallback.resource);
       chat.state='running';
-      publish(chat,'started',{sessionId:turn.sessionId,model:modelId,modelName:model.name,effort,permissionMode:chat.permissionMode,binding,mcpRegistration:{...prepared.mcp,prewarmHit,prewarmState:prepared.prewarmState||'cold',waitMs}});
+      const attachments=inputs.attachments.map(({id,name,mimeType,bytes})=>({id,name,mimeType,bytes}));
+      publish(chat,'started',{attachments,sessionId:turn.sessionId,model:modelId,modelName:model.name,effort,permissionMode:chat.permissionMode,binding,mcpRegistration:{...prepared.mcp,prewarmHit,prewarmState:prepared.prewarmState||'cold',waitMs}});
       checkCancelled();
       turn.prompted=true;
       result=await turn.connection.client.prompt(turn.sessionId,makeTurnPrompt(body,skill),blocks);
@@ -989,13 +996,22 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         res.writeHead(200,{'Content-Type':'application/octet-stream','Content-Length':bytes.length,'Content-Disposition':'attachment','Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'});
         res.end(bytes);return;
       }
-      const match=url.pathname.match(/^\/chats\/([a-f0-9-]{36})(?:\/(events|turn|cancel|permission|answer))?$/i);
+      const match=url.pathname.match(/^\/chats\/([a-f0-9-]{36})(?:\/(events|turn|cancel|permission|answer|rename))?$/i);
       if(!match)return send(404,{error:'入口不存在。'});
       const chat=store.get(match[1]);
       if(req.method==='GET'&&match[2]==='events')return send(200,{events:store.since(chat.id,Number(url.searchParams.get('after'))||0),state:chat.state,seq:chat.seq});
       if(req.method==='GET'&&!match[2]){
         const { replyFiles, ...visibleChat }=chat;
         return send(200,visibleChat);
+      }
+      if(req.method==='POST'&&match[2]==='rename'){
+        const title=typeof body.title==='string'?body.title.trim():'';
+        if(!title||title.length>40||/[\x00-\x1f]/.test(title))return send(400,{error:'请输入 1 至 40 个字符的对话名称。'});
+        const prior={title:chat.title,renamed:chat.renamed};
+        Object.assign(chat,{title,renamed:true});
+        try { store.save(chat); }
+        catch(error) { Object.assign(chat,prior); throw error; }
+        return send(200,{title});
       }
       if(req.method==='POST'&&match[2]==='turn'){
         if(closing||maintenanceUntil>Date.now()||updater.status().phase==='installing'||knowledge?.switching())return send(503,{error:'连接程序正在维护，请稍后重试。'});
@@ -1011,7 +1027,11 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         if(activeStates.has(chat.state))return send(409,{error:'上一条任务还在进行，结束后即可发送。'});
         if(!store.hasCapacity(chat,8))return send(409,{error:'这段对话已达保存上限，请在新对话中继续。'});
         if([...store.chats.values()].filter(c=>activeStates.has(c.state)).length>=4)return send(429,{error:'已有 4 个任务在运行，等一个结束后再发送。'});
-        chat.requestId=body.requestId;chat.cancelRequested=false;chat.title=chat.events.length?chat.title:body.prompt.trim().slice(0,36);chat.state='connecting';chat.requests[body.requestId]={state:'connecting',fingerprint};
+        if(!chat.events.length&&!chat.renamed){
+          const title=body.prompt.trim()||(body.skill && '/'+body.skill)||short(body.attachments?.[0]?.name,36).trim()||'附件';
+          chat.title=title.slice(0,36);
+        }
+        chat.requestId=body.requestId;chat.cancelRequested=false;chat.state='connecting';chat.requests[body.requestId]={state:'connecting',fingerprint};
         focusChat(chat.id);
         const turn={chat,requestId:body.requestId,prewarmEpoch,skillPackage};
         turns.set(chat.id,turn);
@@ -1047,7 +1067,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         const permission=permissions.get(body.id);
         if(!permission||permission.chatId!==chat.id||!turnActive(chat,permission.requestId)||!permission.options.some(o=>o.optionId===body.optionId))return send(409,{error:'这次授权请求已失效。'});
         if(!store.hasCapacity(chat,2)){stopForQuota(chat);return send(409,{error:chat.limitError});}
-        permission.client.respond(permission.rpcId,{outcome:{outcome:'selected',optionId:body.optionId}});permissions.delete(body.id);publish(chat,'permission_resolved',{id:body.id,outcome:'selected'});resumeTurn(chat);return send(200,{ok:true});
+        permission.client.respond(permission.rpcId,{outcome:{outcome:'selected',optionId:body.optionId}});permissions.delete(body.id);publish(chat,'permission_resolved',{id:body.id,outcome:'selected',optionId:body.optionId},permission.requestId);resumeTurn(chat);return send(200,{ok:true});
       }
       send(404,{error:'入口不存在。'});
     }catch(error){send(400,{error:error.message,...(error.accountIssue==='account_changed'?{issue:error.accountIssue}:{})});}

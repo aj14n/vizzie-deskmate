@@ -2081,3 +2081,48 @@ test('first knowledge install restarts process-cached discovery without creating
   const caps=await b.capabilities('example-team');assert.equal(caps.team.status,'ready');assert.equal(caps.team.packages[0].skills.length,14);assert.equal(caps.team.packages[0].version,'0.3.0');
   assert.equal(b.store.list().length,0);assert.equal(fake.prompts.length,0);
 });
+
+test('skill-only and attachment-only turns work without effort options and still enforce team verification', async t => {
+  const header = teamHeader('demo');
+  const { b, fake, request } = await fixture(t, {
+    models: [{ id: 'sol', name: 'Model', efforts: [] }],
+    discoverTeam: async () => ({ status: 'partial', packages: [{ version: '0.3.2', skills: [
+      { name: 'check', available: true, verified: true },
+      { name: 'pending', available: true, verified: false },
+    ] }] }),
+  });
+  assert.throws(() => validateTurn({ ...body(), prompt: ' ', attachments: [] }), /请先输入/);
+  for (const [input, title, state] of [
+    [{ skill: 'check' }, '/check', 'done'],
+    [{ attachments: [{ name: 'brief.txt', data: 'YQ==', mimeType: 'text/plain' }] }, 'brief.txt', 'done'],
+    [{ skill: 'pending' }, '/pending', 'failed'],
+  ]) {
+    const { id } = await (await request('/chats', {})).json();
+    const route = '/chats/' + id + '/turn';
+    const turn = { ...body(), prompt: '', effort: '', ...input };
+    assert.equal((await request(route, turn, header)).status, 202);
+    const chat = b.store.get(id);
+    assert.equal(chat.title, title);
+    if (state === 'done') {
+      await until(() => fake.pending.has(chat.sessionId));
+      assert.deepEqual(fake.config.get(chat.sessionId), { model: 'sol' });
+      fake.pending.get(chat.sessionId)({ stopReason: 'end_turn' });
+    }
+    await until(() => chat.state === state);
+  }
+  assert.deepEqual(fake.prompts.map(p => p.text), ['/check', '']);
+  assert.equal(fake.prompts[1].blocks[0].name, 'brief.txt');
+});
+
+test('renaming a chat persists its title without changing its event cursor', async t => {
+  const { request } = await fixture(t);
+  const chat = await (await request('/chats', {})).json();
+  const route = '/chats/' + chat.id + '/rename';
+  assert.equal((await request(route, { title: '  ' })).status, 400);
+  assert.equal((await request(route, { title: 'a'.repeat(41) })).status, 400);
+  assert.equal((await request(route, { title: '  新的方案  ' })).status, 200);
+  const row = (await (await request('/chats')).json()).find(item => item.id === chat.id);
+  assert.equal(row.title, '新的方案');
+  assert.equal(row.renamed, true);
+  assert.equal(row.seq, chat.seq);
+});

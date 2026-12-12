@@ -42,8 +42,8 @@ export class DoubaoStore {
     const event = { seq: ++chat.seq, at: Date.now(), requestId, kind, data };
     chat.events.push(event); chat.updatedAt = event.at; this.save(chat); return event;
   }
-  summary({id,title,state,createdAt,updatedAt,nativeSessionId,model,effort,seq,events}) {
-    return {id,title,state,createdAt,updatedAt,nativeSessionId,model,effort,seq,latestOutcome:latestTurnOutcome(events,state)};
+  summary({id,title,renamed,state,createdAt,updatedAt,nativeSessionId,model,effort,seq,events}) {
+    return {id,title,...(renamed?{renamed}:{}),state,createdAt,updatedAt,nativeSessionId,model,effort,seq,latestOutcome:latestTurnOutcome(events,state)};
   }
   list() {
     return [...this.chats.values()].sort((a,b) => b.updatedAt - a.updatedAt).map(chat => this.summary(chat));

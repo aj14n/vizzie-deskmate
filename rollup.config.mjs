@@ -59,7 +59,7 @@ export default [
       }),
       commonjs(),
       typescript({ tsconfig: './tsconfig.json', declaration: false }),
-      postcss({ extensions: ['.css'], plugins: [autoprefixer(), cssnano()] }),
+      postcss({ extensions: ['.css'], plugins: [autoprefixer(), cssnano({ preset: ['default', { colormin: false, svgo: false }] })] }),
       htmlBundle({ template: 'src/template.html', target: outputDir + '/index.html', inline: true }),
       terser(),
     ],

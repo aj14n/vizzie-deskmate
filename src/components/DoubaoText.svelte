@@ -8,10 +8,11 @@
     | { type: 'text' | 'block' | 'code'; text: string }
     | { type: 'bold'; children: Part[] }
     | { type: 'image'; href: string }
+    | { type: 'status'; warning: boolean; text: string }
     | { type: 'link'; text: string; href: string; target: { fileKey: string; nodeId: string } | null };
 
-  let { text, openNode, previewGeneratedImages = false }: {
-    text: string; openNode: (fileKey: string, nodeId: string) => void; previewGeneratedImages?: boolean;
+  let { text, openNode, previewGeneratedImages = false, rich = false }: {
+    text: string; openNode: (fileKey: string, nodeId: string) => void; previewGeneratedImages?: boolean; rich?: boolean;
   } = $props();
   const failedPreviews = new SvelteSet<string>();
 
@@ -46,12 +47,46 @@
     return parts;
   }
 
-  const parts = $derived.by(() => {
-    const value = text || '';
-    if (!previewGeneratedImages) return tokenize(value.trim());
-    const leadingWhitespace = value.length - value.trimStart().length;
-    const imageLinks = new Set([...doubaoGeneratedImageLinks(value)].map(index => index - leadingWhitespace));
-    return tokenize(value.trim(), imageLinks);
+  type Block = { type: 'paragraph'; parts: Part[] } | { type: 'list'; rows: Part[][] }
+    | { type: 'table'; headers: Part[][]; rows: Part[][][] };
+
+  // Preserve fenced content and signed image URLs. Parse only the structured text the panel renders.
+  const blocks = $derived.by(() => {
+    const value = (text || '').trim();
+    const images = previewGeneratedImages ? doubaoGeneratedImageLinks(value) : undefined;
+    const result: Block[] = [];
+    if (!rich || value.includes('```') || images?.size) {
+      return [{ type: 'paragraph' as const, parts: tokenize(value, images) }];
+    }
+    const lines = value.split(/\r?\n/);
+    const bullet = /^\s*[-*+]\s+/;
+    const cells = (line: string) => line.trim().slice(1, -1).split('|').map((cell): Part[] => {
+      // Only explicit status markers get a colored dot. Never infer a result from the label.
+      const marker = cell.trim().match(/^(✅|⚠️?)\s+(.+)$/u);
+      return marker ? [{ type: 'status', warning: marker[1] !== '✅', text: marker[2] }] : tokenize(cell.trim());
+    });
+    const row = (line: string) => /^\s*\|.+\|\s*$/.test(line);
+    const table = (i: number) => row(lines[i]) && /^\s*\|(?:\s*:?-{3,}:?\s*\|)+\s*$/.test(lines[i + 1]);
+    let i = 0;
+    while (i < lines.length) {
+      if (!lines[i].trim()) { i++; continue; }
+      if (bullet.test(lines[i])) {
+        const rows = [];
+        while (i < lines.length && bullet.test(lines[i])) rows.push(tokenize(lines[i++].replace(bullet, '')));
+        result.push({ type: 'list', rows });
+      } else if (table(i)) {
+        const headers = cells(lines[i]);
+        i += 2;
+        const rows = [];
+        while (i < lines.length && row(lines[i])) rows.push(cells(lines[i++]));
+        result.push({ type: 'table', headers, rows });
+      } else {
+        const start = i++;
+        while (i < lines.length && lines[i].trim() && !bullet.test(lines[i]) && !table(i)) i++;
+        result.push({ type: 'paragraph', parts: tokenize(lines.slice(start, i).join('\n')) });
+      }
+    }
+    return result;
   });
 </script>
 
@@ -67,9 +102,11 @@
         {/if}
         <a href={part.href} target="_blank" rel="noreferrer">打开原图</a>
       </span>
+    {:else if part.type === 'status'}
+      <span class="vd-tag" class:is-ok={!part.warning} class:is-warn={part.warning}>{part.text}</span>
     {:else if part.type === 'link'}
       {#if part.target}
-        <DoubaoNodeLink name={part.text} fileKey={part.target.fileKey} nodeId={part.target.nodeId} {openNode} />
+        <DoubaoNodeLink name={part.text} fileKey={part.target.fileKey} nodeId={part.target.nodeId} {openNode} inline />
       {:else}
         <a href={part.href} target="_blank" rel="noreferrer">{part.text}</a>
       {/if}
@@ -85,14 +122,35 @@
   {/each}
 {/snippet}
 
-<div class="text">{@render content(parts)}</div>
+<div class="text" class:vd-rich-text={rich}>
+  {#each blocks as block}
+    {#if block.type === 'list'}
+      <ul>{#each block.rows as row}<li>{@render content(row)}</li>{/each}</ul>
+    {:else if block.type === 'table'}
+      <table class="vd-rich-table">
+        <thead><tr>{#each block.headers as cell}<th>{@render content(cell)}</th>{/each}</tr></thead>
+        <tbody>
+          {#each block.rows as row}
+            <tr>{#each row as cell}<td>{@render content(cell)}</td>{/each}</tr>
+          {/each}
+        </tbody>
+      </table>
+    {:else if rich && !block.parts.some(part => part.type === 'block')}
+      <p>{@render content(block.parts)}</p>
+    {:else}
+      {@render content(block.parts)}
+    {/if}
+  {/each}
+</div>
 
 <style>
-  .text { white-space:pre-wrap; overflow-wrap:anywhere; }
-  a { font:inherit; color:var(--accent); text-decoration:underline; }
+  .text { white-space:pre-wrap; overflow-wrap:anywhere; min-width: 0; }
+  table { white-space: normal; }
+  .vd-tag { white-space: normal; }
+  a { font:inherit; color:var(--vd-accent); text-decoration:underline; }
   .generated-image { display:grid; gap:5px; justify-items:start; }
   .generated-image img { display:block; max-width:100%; max-height:350px; object-fit:contain; border-radius:8px; }
-  .image-error { color:var(--muted); }
-  pre { overflow:auto; background:var(--raised); padding:8px; border-radius:5px; white-space:pre-wrap; }
-  code { font:11px/1.5 SFMono-Regular,Menlo,monospace; }
+  .image-error { color:var(--vd-muted); }
+  pre { overflow:auto; background:var(--vd-raised); padding:8px; border-radius:5px; white-space:pre-wrap; }
+  .text:not(.vd-rich-text) code, pre code { font:11px/1.5 SFMono-Regular,Menlo,monospace; }
 </style>
