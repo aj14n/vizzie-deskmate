@@ -4,6 +4,7 @@ import os from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import JSZip from 'jszip';
 import { hasNewerRelease } from '../src/doubao-updates.js';
+import { skillVisuals } from './doubao-skill-visuals.js';
 
 const versionPattern = /^(0|[1-9]\d{0,8})(\.(0|[1-9]\d{0,8})){2}$/;
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -130,13 +131,13 @@ export async function discoverManagedTeam(paths, commands) {
   let installed;try{installed=await installedTeamPackage(paths);}catch(e){return {status:'version_mismatch',message:e.message,packages:[]};}
   if(!installed)return null;
   const skills=[];
+  const packageHash=hash(JSON.stringify(installed.files));
   for(const name of installed.skills){
     const file=`skills/${name}/SKILL.md`;
     const text=await fs.readFile(path.join(installed.directory,file),'utf8');
     const command=commands.find(c=>c.name===name),available=!!command;
-    const displayName=text.match(/^\s+display_name:\s*(.+)$/m)?.[1]?.replace(/^["']|["']$/g,'') || name;
-    const packageHash=hash(JSON.stringify(installed.files));
-    skills.push({name,displayName,description:command?.description||'',available,verified:available,packageHash,
+    const visuals=await skillVisuals(path.join(installed.directory,'skills',name),name,text,command);
+    skills.push({name,...visuals,available,verified:available,packageHash,
       ...(available?{}:{reason:'豆包尚未加载此技能，请刷新连接。'})});
   }
   const ready=skills.filter(s=>s.available).length;

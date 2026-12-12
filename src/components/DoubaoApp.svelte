@@ -1,18 +1,20 @@
 <script lang="ts">
   import { onMount, onDestroy, tick } from 'svelte';
   import { makeId } from '../utils';
-  import logoUrl from '../assets/vizzie-deskmate-icon.svg';
-  import DoubaoExecution from './DoubaoExecution.svelte';
-  import DoubaoReplyFile from './DoubaoReplyFile.svelte';
-  import DoubaoNodeLink from './DoubaoNodeLink.svelte';
-  import DoubaoImage from './DoubaoImage.svelte';
-  import DoubaoText from './DoubaoText.svelte';
+  import '../v7.css';
+  import { icon, mark } from '../v7-icons.js';
+  import { panelSkills } from '../v7-catalog.js';
+  import { createMotion, miniStatus } from '../v7-motion.js';
+  import { receivePlacement } from '../doubao-placement.js';
   import DoubaoWelcome from './DoubaoWelcome.svelte';
-  import DoubaoInteractionCard from './DoubaoInteractionCard.svelte';
-  import DoubaoQuestion from './DoubaoQuestion.svelte';
+  import DoubaoSkillList from './DoubaoSkillList.svelte';
+  import DoubaoRun from './DoubaoRun.svelte';
+  import DoubaoEditor from './DoubaoEditor.svelte';
+  import DoubaoTopology from './DoubaoTopology.svelte';
+  import DoubaoMessages from './DoubaoMessages.svelte';
+  import DoubaoPermission from './DoubaoPermission.svelte';
   import DoubaoUpdateInteractions from './DoubaoUpdateInteractions.svelte';
-  import Icon from './Icon.svelte';
-  import { doubaoReplies, doubaoToolLabel, latestTurnOutcome } from '../../bridge/doubao-reply.js';
+  import { doubaoReplies, latestTurnOutcome } from '../../bridge/doubao-reply.js';
   import { copyRepairInstruction, hasUpdateDestination, openUpdateDestination } from '../doubao-update-help.js';
   import { updateLinks } from '../doubao-update-links.js';
   import { updateFeedback, updateIssue } from './connector-update-feedback.js';
@@ -21,15 +23,15 @@
   import { readTeamConfig } from '../doubao-team-config.js';
   import { PLUGIN_ID } from '../doubao-plugin-config.js';
 
-  type View = 'chat' | 'history' | 'settings';
-  type Popover = 'selection' | 'run';
+  type View = 'chat' | 'skills' | 'settings';
+  type Popover = 'selection' | 'run' | 'skills';
   type Connection = 'initial' | 'unpaired' | 'connecting' | 'online' | 'offline' | 'reconnecting' | 'incompatible';
   type Synchronization = 'syncing' | 'retrying' | 'synced';
   type EventStream = { events: any[]; pending: Map<number, any>; state: string; stateSeq: number };
   type ReadSnapshot = { events: any[]; state: string; seq: number };
   type SyncRun = { request?: AbortController; timer?: ReturnType<typeof setTimeout> };
   type Attachment = { id: string; name: string; mimeType: string; bytes: number; data: string };
-  type Draft = { prompt: string; attachments: Attachment[]; permissionMode?: string };
+  type Draft = { prompt: string; skill?: string; skillOffset?: number; attachments: Attachment[]; permissionMode?: string };
   type TeamSkill = { name: string; displayName?: string; available: boolean; verified: boolean; packageHash?: string };
 
   const pluginName = 'Vizzie Deskmate Local 设计同桌';
@@ -53,7 +55,7 @@
     return replyLabels[outcome?.reply ?? ''];
   }
   const livePermissionLabels: Record<string, string> = {
-    allow_once: '本次允许', allow_always: '始终允许', reject_once: '本次拒绝', reject_always: '始终拒绝',
+    allow_once: '允许本次', allow_always: '始终允许', reject_once: '拒绝', reject_always: '始终拒绝',
   };
   function permissionOptionLabel(option: { kind?: string; name?: string; optionId?: string }) {
     const fallback = livePermissionLabels[option.kind ?? option.optionId ?? ''];
@@ -63,9 +65,6 @@
     return name;
   }
   const effortLabels: Record<string, string> = { minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高' };
-  const permissionLabels: Record<string, string> = {
-    ask_always: '每次询问', ask_risky: '由豆包按风险询问', always_allow: '自动允许，不询问',
-  };
   const layerLabels: Record<string, string> = {
     FRAME: '画框', COMPONENT: '组件', COMPONENT_SET: '组件集', INSTANCE: '实例', GROUP: '编组',
     TEXT: '文字', RECTANGLE: '矩形', ELLIPSE: '椭圆', VECTOR: '矢量', SECTION: '分区',
@@ -80,7 +79,7 @@
   type ReplyFile = { id: string; name: string; bytes: number; reference: number };
   let fileIndex = $state<{ chatId: string; token: string; files: Record<string, ReplyFile[]> }>();
   let executionOpen = $state<Record<string, boolean>>({});
-  let selection = $state<any>(null), state = $state('idle'), model = $state(''), effort = $state('medium'), skill = $state('');
+  let selection = $state<any>(null), state = $state('idle'), model = $state(''), effort = $state('medium');
   let savedPermissionMode = $state('ask_always');
   let drafts = $state<Record<string, Draft>>({});
   let refreshing = $state(false);
@@ -142,18 +141,25 @@
   let addingFiles = $state(false), sending = $state(false), openingChat = $state(''), creatingChat = $state(false);
   let sendingPermission = $state(''), stopping = $state(false), awayFromLatest = $state(false);
   let attachmentInput = $state<HTMLInputElement>();
-  let promptInput = $state<HTMLTextAreaElement>();
+  let promptInput = $state<ReturnType<typeof DoubaoEditor>>();
   let messagesElement = $state<HTMLElement>();
   let footer = $state<HTMLElement>();
   let historyButton = $state<HTMLButtonElement>();
-  let settingsButton = $state<HTMLButtonElement>();
   let minimizeButton = $state<HTMLButtonElement>();
   let restoreButton = $state<HTMLButtonElement>();
   let viewHeading = $state<HTMLElement>();
   let selectionButton = $state<HTMLButtonElement>();
   let runButton = $state<HTMLButtonElement>();
-  let firstRunSelect = $state<HTMLSelectElement>();
-  let composing = false;
+  let panel: HTMLElement, welcomeCanvas = $state<HTMLCanvasElement>(), miniCanvas: HTMLCanvasElement;
+  let searchInput = $state<HTMLInputElement>();
+  let picker = $state<ReturnType<typeof DoubaoSkillList>>();
+  let otherExpanded = $state(false);
+  let drawer = $state(false), query = $state(''), tier = $state('all');
+  let favorites = $state<string[]>([]), preview = $state<string | null>(null);
+  let renaming = $state(''), renameInput = $state<HTMLInputElement>();
+  let toastText = $state(''), toastSerial = $state(0);
+  let refreshBusy = $state(false), detectedVersion = $state('');
+
   let socket: WebSocket | null = null, reconnect: ReturnType<typeof setTimeout> | null = null, disposed = false;
   let viewGeneration = 0, socketGeneration = 0, executorProtocol = 0;
   let executorReceiptLookup = 0, receiptLookup: { id: string; socket: WebSocket } | undefined;
@@ -169,21 +175,24 @@
   const synchronized = $derived(connected && synchronization === 'synced');
   const connecting = $derived(connection === 'connecting' || connection === 'initial');
   const connectionLabel = $derived(connection === 'incompatible' ? '版本不兼容' : connected
-    ? synchronization === 'synced' ? '本地已连接' : '正在同步'
+    ? synchronization === 'synced' ? '已连接' : '正在同步'
     : connection === 'reconnecting' ? '正在重连' : connecting ? '正在连接' : connection === 'unpaired' ? '未配对' : '未连接');
   const selectedModel = $derived(capabilities?.models?.find((m: any) => m.id === model));
   const team = $derived(connected && teamConfig && capabilities?.teamSkillProtocol === 1 ? capabilities.team : undefined);
   const teamStatusMessage = $derived(teamGuidance(team));
-  const skills = $derived(teamSkills(team));
-  const selectedSkill = $derived(skills.find(s => s.name === skill && skillReady(s, team.status)));
+  const skills = $derived(panelSkills(teamSkills(team).map(s => ({scope:'plugin', ...s})))
+    .map(s => ({...s, ready: skillReady(s, team?.status)})));
+  const selectedSkill = $derived(skills.find(s => s.name === skill && s.ready));
   const teamVersion = $derived(team?.packages?.length === 1 ? team.packages[0].version : undefined);
   const selectionCount = $derived(selection?.total ?? selection?.nodes?.length ?? 0);
   const selectionTitle = $derived(selectionCount === 1 ? selection.nodes[0]?.name || '1 个图层' : selectionCount ? `${selectionCount} 个图层` : '未选中图层');
   const selectionOverflow = $derived(selectionCount > 12);
   const chatTitle = $derived(chats.find(c => c.id === chatId)?.title || '新对话');
   const draft = $derived(drafts[chatId]);
+  const skill = $derived(draft?.skill || '');
   const permissionMode = $derived(draft?.permissionMode ?? savedPermissionMode);
-  const canSend = $derived(synchronized && !busy && !sending && !addingFiles && !openingChat && !selectionOverflow && (!skill || !!selectedSkill) && !!draft?.prompt.trim());
+  const canSend = $derived(synchronized && !busy && !sending && !addingFiles && !openingChat && !selectionOverflow && (!skill || !!selectedSkill) && !!selectedModel &&
+    !!draft && !!(draft.prompt.trim() || skill || draft.attachments.length));
 
   function teamSkills(team: any): TeamSkill[] {
     return ['ready', 'partial', 'unavailable', 'version_mismatch'].includes(team?.status) && team.packages?.length === 1
@@ -213,18 +222,18 @@
 
   const messages = $derived(doubaoReplies(events, state,
     fileIndex?.chatId === chatId && fileIndex.token === token ? fileIndex.files : {}));
-  const latestOutcome = $derived(messages.findLast(turn => turn.headers.some(message => message.role === 'user'))?.outcome);
-  const collapsedOutcome = $derived(busy ? undefined : latestOutcome);
-  const collapsedStatus = $derived([
-    replyStatusLabel(collapsedOutcome) || (synchronized ? stateLabels[state] || connectionLabel : connectionLabel),
-    canvasStatusLabel(collapsedOutcome?.canvas),
-  ].filter(Boolean));
-  const collapsedDescription = $derived([
-    ...collapsedStatus,
-    collapsedOutcome?.reply && !synchronized ? connectionLabel : '',
-  ].filter(Boolean).join('，'));
+  const welcome = $derived(!messages.length && !busy);
+  const processing = $derived(busy && state !== 'waiting_permission' && state !== 'waiting_input');
+  const miniState = $derived(!connected ? 'interrupted' : ['connecting','finishing','cancelling'].includes(state) ? 'running' : state);
+  const mini = $derived(miniStatus(miniState));
+  const modelTitle = $derived((selectedModel?.name || selectedModel?.id || '暂无模型') +
+    (selectedModel?.efforts?.includes(effort) ? ' · ' + (effortLabels[effort] || effort) : ''));
+  const pending = $derived(connecting || connection === 'reconnecting' || updating || verifyingUpdate || (connected && !synchronized));
+  const topoLabel = $derived(verifyingUpdate || connection === 'reconnecting' ? '正在重新连接' : updating ? '正在更新连接器' :
+    pending ? '正在连接豆包工作' : connected ? '已连接豆包工作' : connection === 'incompatible' ? '版本不兼容' :
+    detectedVersion ? '等待授权' : '未检测到连接器');
+  const pageTitle = $derived([selection?.fileName, selection?.pageName].filter(Boolean).join(' / '));
   const interactionTurnActive = $derived(['running', 'waiting_permission', 'waiting_input'].includes(state));
-  const needsAttention = $derived(state === 'waiting_input' || state === 'waiting_permission');
   const filesThrough = $derived(messages.some((turn: any) => turn.fileReferences.length)
     ? messages.findLast((turn: any) => turn.done)?.requestId : undefined);
 
@@ -248,6 +257,7 @@
 
   function togglePanel() {
     if (resizingPanel) return;
+    preview = null;
     resizingPanel = true;
     sendNative({ type: 'set-panel-minimized', minimized: !minimized });
   }
@@ -334,7 +344,6 @@
     chatId = '';
     openingChat = '';
     state = 'idle';
-    skill = '';
     capabilities = null;
     connection = 'offline';
     synchronization = 'syncing';
@@ -351,7 +360,7 @@
     const first = stream.events[0];
     return {
       ...chat, seq, state: stream.state,
-      title: first?.kind === 'user' ? first.data.text.trim().slice(0, 36) : chat.title,
+      title: !chat.renamed && first?.kind === 'user' ? first.data.text.trim().slice(0, 36) || chat.title : chat.title,
       updatedAt: stream.events.at(-1)?.at ?? chat.updatedAt,
       latestOutcome: latestTurnOutcome(stream.events, stream.state),
     };
@@ -422,10 +431,9 @@
   }
 
   function showEvents(stream: EventStream) {
-    const newQuestion = state !== 'waiting_input' && stream.state === 'waiting_input';
     events = stream.events;
     state = stream.state;
-    if (!minimized && (!awayFromLatest || newQuestion)) void scrollToLatest();
+    if (!minimized && !awayFromLatest) void scrollToLatest();
   }
 
   function trackScroll() {
@@ -443,7 +451,10 @@
   async function showView(next: View, focus = true) {
     const previous = view;
     view = next;
+    drawer = false;
+    preview = null;
     if (next === 'settings' && previous !== next) {
+      if (!token) void detectConnector();
       void checkReleases();
       if (connected) void syncInstalled();
       void readConnectorUpdate();
@@ -451,11 +462,11 @@
     popover = null;
     await tick();
     if (view !== next) return;
-    if (next === 'chat' && previous !== 'chat') void scrollToLatest();
+    if (next === 'chat' && previous !== 'chat' && !awayFromLatest) void scrollToLatest();
     if (!focus) return;
-    if (next !== 'chat') viewHeading?.focus();
-    else if (previous === 'history') historyButton?.focus();
-    else if (previous === 'settings') settingsButton?.focus();
+    if (next === 'skills') searchInput?.focus();
+    else if (next === 'settings') viewHeading?.focus();
+    else if (previous !== 'chat') promptInput?.focus();
   }
 
   async function openChat(id: string) {
@@ -480,10 +491,10 @@
       const availableModel = capabilities.models.find((item: any) => item.id === chat.model);
       if (availableModel) {
         changeModel(availableModel.id);
-        if (availableModel.efforts.includes(chat.effort)) effort = chat.effort;
+        if (availableModel.efforts?.includes(chat.effort)) effort = chat.effort;
       } else {
-        model = capabilities.preferred.model;
-        effort = capabilities.preferred.effort;
+        model = capabilities.preferred?.model || '';
+        effort = capabilities.preferred?.effort || '';
       }
       savedPermissionMode = chat.permissionMode || 'ask_always';
       save();
@@ -502,7 +513,7 @@
   async function selectChat(id: string) {
     error = '';
     try {
-      if (await openChat(id)) await showView('chat');
+      if (await openChat(id)) { await showView('chat'); await scrollToLatest(); }
     } catch (e) { fail(e); }
   }
 
@@ -515,7 +526,7 @@
   }
 
   async function newChat() {
-    if (!synchronized || creatingChat) return;
+    if (!synchronized || creatingChat || openingChat) return;
     creatingChat = true;
     error = '';
     try {
@@ -1058,9 +1069,10 @@
       if (!current()) return;
       validateCapabilities(next);
       if (automatic) return;
-      if (!selectedModel) changeModel(capabilities.preferred.model);
-      else if (!selectedModel.efforts.includes(effort)) changeModel(model);
+      if (!selectedModel) changeModel(capabilities.preferred?.model);
+      else if (!selectedModel.efforts?.includes(effort)) changeModel(model);
       await refreshHistory();
+      return current();
     } catch (e) {
       if (!disposed && revision === inventoryRevision && pairing === token
           && (generation === socketGeneration || connection === 'incompatible')
@@ -1097,7 +1109,6 @@
         chatId = '';
         drafts = {};
         state = 'idle';
-        skill = '';
         teamInstallPending = false;
       }
       cachePairing = token;
@@ -1206,6 +1217,7 @@
       await api(`/chats/${targetId}/turn`, { requestId: makeId(), prompt: text, selection: captured, attachments: files, ...choice },
         undefined, !!choice.skill && capabilities?.teamSkillProtocol === 1);
       if (currentDraft.prompt === text) currentDraft.prompt = '';
+      if (currentDraft.skill === choice.skill) currentDraft.skill = '';
       currentDraft.attachments = currentDraft.attachments.filter(file => !files.includes(file));
       if (chatId === targetId) await scrollToLatest();
       try { await refreshHistory(); }
@@ -1216,20 +1228,6 @@
         if (socket && connected && !syncRun) synchronizeEvents(socket);
       }
     } finally { sending = false; }
-  }
-
-  function handleKeydown(e: KeyboardEvent) {
-    if (e.isComposing || composing || e.keyCode === 229) return;
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      void submit();
-    }
-  }
-
-  function useStarter(text: string) {
-    if (!draft) return;
-    if (!draft.prompt.trim()) draft.prompt = text;
-    promptInput?.focus();
   }
 
   async function addFiles(event: Event) {
@@ -1271,8 +1269,8 @@
     if (sendingPermission) return;
     const targetId = chatId;
     sendingPermission = id;
-    try { await api(`/chats/${targetId}/permission`, { id, optionId }); }
-    catch (e) { if (chatId === targetId) fail(e); }
+    try { await api(`/chats/${targetId}/permission`, { id, optionId }); return true; }
+    catch (e) { if (chatId === targetId) fail(e); return false; }
     finally { sendingPermission = ''; }
   }
 
@@ -1281,18 +1279,36 @@
   }
 
   function changeModel(value: string) {
-    const next = capabilities.models.find((m: any) => m.id === value);
-    if (!next) return;
-    model = value;
-    effort = next.efforts.includes('medium') ? 'medium' : next.default_effort;
+    const next = capabilities?.models?.find((m: any) => m.id === value) || capabilities?.models?.[0];
+    model = next?.id || '';
+    const efforts = next?.efforts || [];
+    if (!efforts.includes(effort)) effort = efforts.includes('medium') ? 'medium'
+      : efforts.includes(next?.default_effort) ? next.default_effort : efforts[0] || '';
   }
 
-  async function togglePopover(next: Popover) {
-    popover = popover === next ? null : next;
-    if (popover === 'run') {
-      await tick();
-      firstRunSelect?.focus();
+  $effect(() => {
+    if (connected && capabilities && (!selectedModel || !(selectedModel.efforts || []).includes(effort))) {
+      changeModel(selectedModel?.id || capabilities.preferred?.model);
     }
+  });
+
+  function togglePopover(next: Popover) {
+    preview = null;
+    popover = popover === next ? null : next;
+    if (popover === 'selection' && !selectionOverflow) void loadSelection();
+    if (popover === 'skills') {
+      promptInput?.resetSlash();
+      query = '';
+      tick().then(() => searchInput?.focus());
+    }
+  }
+
+  async function loadSelection() {
+    const previous = selection;
+    try {
+      const details = await snapshot();
+      if (selection === previous && popover === 'selection') selection = details;
+    } catch (e) { if (popover === 'selection') fail(e); }
   }
 
   function formatBytes(bytes: number) {
@@ -1303,8 +1319,9 @@
 
   function windowKeydown(e: KeyboardEvent) {
     if (minimized || e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
-    if (popover) {
-      const trigger = popover === 'run' ? runButton : selectionButton;
+    if (drawer) { closeDrawer(); e.preventDefault(); }
+    else if (popover) {
+      const trigger = popover === 'run' ? runButton : popover === 'skills' ? promptInput : selectionButton;
       popover = null;
       trigger?.focus();
       e.preventDefault();
@@ -1321,6 +1338,7 @@
       if (m.requestId !== nativeInitId || nativeSender) return;
       nativeSender = { source: event.source, origin: event.origin };
       selection = m.selection;
+      favorites = Array.isArray(m.favorites) ? m.favorites : [];
       executorProtocol = m.protocol || 0;
       executorReceiptLookup = m.receiptLookup === 1 ? 1 : 0;
       token = m.config.token || '';
@@ -1332,9 +1350,11 @@
       }
       else { connection = 'unpaired'; void showView('settings', false); }
     } else if (!nativeSender || event.source !== nativeSender.source || event.origin !== nativeSender.origin) return;
+    if (m.type === 'placement-result') { receivePlacement(m); return; }
     if (m.type === 'selection') {
       selection = m.selection;
       if (!selectionCount && popover === 'selection') popover = null;
+      else if (popover === 'selection') void loadSelection();
       registerTarget();
     }
     if (m.type === 'panel-state' && typeof m.minimized === 'boolean') {
@@ -1383,6 +1403,180 @@
     window.removeEventListener('message', native);
     for (const pending of snapshots.values()) clearTimeout(pending.timer);
   });
+
+  $effect(() => {
+    if (!welcomeCanvas) return;
+    const motion = createMotion(panel, welcomeCanvas, miniCanvas);
+    $effect(() => {
+      const shown = welcome && view === 'chat';
+      motion.update({
+        welcome: shown, home: shown && !drawer && !popover && !minimized,
+        mini: minimized, status: miniState, skill: skills.find(item => item.name === preview) || selectedSkill || null,
+      });
+    });
+    return () => motion.destroy();
+  });
+
+  function previewSkill() {
+    const button = panel.querySelector<HTMLElement>('[data-welcome-skill]:hover:not(:disabled)')
+      || panel.querySelector<HTMLElement>('[data-welcome-skill]:focus-visible');
+    preview = button?.dataset.welcomeSkill || null;
+  }
+
+  function slash(value: string | null) {
+    preview = null;
+    if (value !== null) { query = value; popover = 'skills'; }
+    else if (popover === 'skills') popover = null;
+  }
+
+  async function expand() {
+    if (popover !== 'skills') { query = ''; promptInput?.resetSlash(); }
+    tier = 'all';
+    await showView('skills');
+  }
+
+  async function choose(item: any) {
+    if (!item.ready || !draft) return;
+    await showView('chat', false);
+    promptInput?.insert(item);
+  }
+
+  function skillLayout(list: HTMLElement) {
+    const top = list.getBoundingClientRect().top;
+    const layout = new Map<string, {item:HTMLElement, y:number}>();
+    for (const item of list.querySelectorAll<HTMLElement>('.vd-skill-row, .vd-sec-head, .vd-collapse-btn, .vd-empty')) {
+      const name = item.querySelector<HTMLElement>('[data-like]')?.dataset.like;
+      const group = item.closest<HTMLElement>('[data-group]')?.dataset.group;
+      layout.set(name || group + ':' + item.className, {item, y:item.getBoundingClientRect().top - top});
+    }
+    return layout;
+  }
+
+  async function favorite(e: MouseEvent) {
+    const button = e.currentTarget as HTMLButtonElement;
+    const name = button.dataset.like!;
+    const list = button.closest<HTMLElement>('#popover-list, #page-list');
+    const before = list && !matchMedia('(prefers-reduced-motion: reduce)').matches ? skillLayout(list) : null;
+    const adding = !favorites.includes(name);
+    favorites = adding ? [...favorites,name] : favorites.filter(id => id !== name);
+    sendNative({type:'save-favorites', names:[...favorites]});
+    await tick();
+    const heart = list ? list.querySelector<HTMLButtonElement>('[data-like="' + CSS.escape(name) + '"]') : button;
+    heart?.classList.toggle('is-burst', adding);
+    if (e.detail === 0) (heart || list?.querySelector<HTMLElement>('[data-toggle-other]') || searchInput)?.focus();
+    if (!list || !before) return;
+    const timing = {delay:70, duration:420, fill:'backwards' as const, easing:getComputedStyle(list).getPropertyValue('--ease-soft').trim()};
+    for (const [key,{item,y}] of skillLayout(list)) {
+      const start = before.get(key)?.y;
+      if (start === undefined) item.animate([{opacity:0},{opacity:1}],timing);
+      else if (Math.abs(start-y) > .5) {
+        if (key === name) item.classList.add('is-relocating');
+        item.animate([{transform:'translateY(' + (start-y) + 'px)'},{transform:'none'}],timing);
+      }
+    }
+  }
+
+  function toast(text: string) { toastText = text; toastSerial++; }
+  function dismiss() { toastText = ''; }
+  $effect(() => {
+    if (!toastText) return;
+    toastSerial;
+    const timer = setTimeout(dismiss,2200);
+    return () => clearTimeout(timer);
+  });
+
+  async function detectConnector() {
+    try {
+      const response = await fetch(base + '/health', {signal:AbortSignal.timeout(syncReadTimeout)});
+      const service = await response.json();
+      if (response.ok && service.product === 'vizzie-deskmate') {
+        detectedVersion = service.version;
+        return true;
+      }
+    } catch { /* The installation action remains available when the service is down. */ }
+    detectedVersion = '';
+    return false;
+  }
+
+  async function refreshFrom(label: string) {
+    if (refreshBusy || refreshing || connecting) return;
+    refreshBusy = true;
+    try {
+      let ok;
+      if (!token) ok = await detectConnector();
+      else if (connected) ok = await refreshConnection();
+      else await retryConnection();
+      if (label === '连接状态') await checkReleases(true);
+      if (ok && (!token || connected) && !error && (label !== '连接状态' || !releaseError)) toast(label + '已刷新');
+    } finally { refreshBusy = false; }
+  }
+
+  function disconnect() {
+    if (busy || updating || sending || creatingChat || openingChat) return;
+    stopSynchronization();
+    ++socketGeneration;
+    ++viewGeneration;
+    if (reconnect !== null) clearTimeout(reconnect);
+    reconnect = null;
+    socket?.close();
+    socket = null;
+    detectedVersion = installed.connector;
+    token = tokenDraft = chatId = error = '';
+    capabilities = null;
+    chats = [];
+    events = [];
+    drafts = {};
+    fileIndex = undefined;
+    executionOpen = {};
+    eventCache.clear();
+    state = 'idle';
+    connection = 'unpaired';
+    synchronization = 'syncing';
+    save();
+  }
+
+  function closeDrawer() {
+    drawer = false;
+    historyButton?.focus();
+  }
+
+  const historyGroups = $derived.by(() => {
+    const today = new Date().setHours(0,0,0,0);
+    const sorted = chats.filter(c => c.seq || c.renamed || c.title !== '新对话').sort((a,b) => b.updatedAt - a.updatedAt);
+    return [
+      {label:'今天', items:sorted.filter(c => c.updatedAt >= today)},
+      {label:'更早', items:sorted.filter(c => c.updatedAt < today)}
+    ].filter(g => g.items.length);
+  });
+
+  function historyTime(time: number) {
+    const date = new Date(time);
+    const pad = (value: number) => String(value).padStart(2,'0');
+    const today = new Date().setHours(0,0,0,0);
+    if (time >= today) return pad(date.getHours()) + ':' + pad(date.getMinutes());
+    if (time >= today - 86400000) return '昨天';
+    return pad(date.getMonth() + 1) + '-' + pad(date.getDate());
+  }
+
+  async function editTitle(id: string) {
+    renaming = id;
+    await tick();
+    renameInput?.select();
+  }
+
+  async function rename(id: string, title: string) {
+    if (id !== renaming) return;
+    renaming = '';
+    title = title.trim();
+    const row = chats.find(c => c.id === id);
+    if (!row || !title || row.title === title) return;
+    const pairing = token;
+    try {
+      const result = await api('/chats/' + id + '/rename',{title});
+      const current = chats.find(c => c.id === id);
+      if (current && pairing === token) { current.title = result.title; current.renamed = true; }
+    } catch (e) { if (pairing === token) fail(e); }
+  }
 </script>
 
 {#snippet knowledgeControls()}
@@ -1406,138 +1600,14 @@
   {/if}
 {/snippet}
 
+
 {#snippet permissionCard(message: any, available: boolean, choose: (id: string, option: string) => void)}
-  {@const operation = doubaoToolLabel(message.tool, '豆包未提供操作说明')}
-  {@const input = message.tool?.rawInput}
-  {@const detail = typeof input?.command === 'string' ? input.command : operation.detail}
-  {@const operationId = 'permission-operation-' + message.id}
-  {@const detailId = 'permission-detail-' + message.id}
-  <DoubaoInteractionCard permission labelledBy={'permission-title-' + message.id}
-    describedBy={detail ? `${operationId} ${detailId}` : operationId}>
-    <div class="permission-content">
-      <h2 id={'permission-title-' + message.id}>是否允许此操作？</h2>
-      <p id={operationId}>{operation.text}</p>
-      {#if detail}<pre id={detailId}><code>{detail}</code></pre>{/if}
-      {#if input != null && (typeof input !== 'object' || Object.keys(input).length)}
-        <details><summary>操作详情</summary><pre>{typeof input === 'string' ? input : JSON.stringify(input, null, 2)}</pre></details>
-      {/if}
-    </div>
-    {#snippet actions()}
-      {#each message.options as option}
-        <button type="button" class:card-primary={option.kind === 'allow_once'}
-          disabled={!available}
-          onclick={() => choose(message.id, option.optionId)}>
-          {permissionOptionLabel(option)}
-        </button>
-      {/each}
-    {/snippet}
-  </DoubaoInteractionCard>
+  <DoubaoPermission {message} {available} {choose} {permissionOptionLabel} />
 {/snippet}
 
-<svelte:head><title>{pluginName}</title></svelte:head>
-<svelte:window onfocus={refreshTeamOnReturn} onkeydown={windowKeydown} onpointerdown={(e) => { if (popover && !footer?.contains(e.target as Node)) popover = null; }} />
-<svelte:document onvisibilitychange={refreshTeamOnReturn} />
-
-<main>
-  {#if minimized}
-    <button type="button" class="collapsed-bar" bind:this={restoreButton} onclick={togglePanel} disabled={resizingPanel}
-      aria-label={`展开对话：${collapsedDescription}`} aria-expanded="false" aria-controls="workspace"
-      title={`展开对话：${collapsedDescription}`}>
-      <img src={logoUrl} alt="" width="21" height="21" />
-      <span class="collapsed-status" class:attention={needsAttention || !synchronized} aria-live="polite">
-        {#if synchronized && busy && !needsAttention}<Icon name="spinner" size={12} />{/if}
-        {#if synchronized && state === 'done' && collapsedStatus.length === 1}<Icon name="tick" size={12} />{/if}
-        <span class="status-lines" class:compact={collapsedStatus.length > 1}>
-          {#each collapsedStatus as label}<span>{label}</span>{/each}
-        </span>
-      </span>
-      <span class="restore-chevron"><Icon name="chevron-down" size={11} /></span>
-    </button>
-  {/if}
-  <div class="workspace" id="workspace" hidden={minimized}>
-  <header class="masthead">
-    <div class="brand">
-      <img src={logoUrl} alt="" width="32" height="32" />
-      <strong>{pluginName}</strong>
-    </div>
-    <div class="header-actions">
-      {#if view !== 'chat' || connected || !draft}
-        <span class="connection" class:online={synchronized} class:pending={connecting || connection === 'reconnecting' || connected && !synchronized} aria-live="polite">
-          <span class="signal"></span>{connectionLabel}
-        </span>
-      {/if}
-      <button class="icon-button" class:active={view === 'settings'} bind:this={settingsButton} type="button"
-        class:update-available={hasUpdate || knowledgeAttention} aria-label={hasUpdate || knowledgeAttention ? '连接设置，有更新状态' : '连接设置'}
-        title={hasUpdate || knowledgeAttention ? '连接设置，有更新状态' : '连接设置'} aria-pressed={view === 'settings'} disabled={connection === 'initial'}
-        onclick={() => showView(view === 'settings' && draft ? 'chat' : 'settings')}>
-        <Icon name="settings" />
-      </button>
-      <button class="icon-button" type="button" bind:this={minimizeButton} aria-label="收起" title="收起"
-        aria-expanded="true" aria-controls="workspace" disabled={connection === 'initial' || resizingPanel} onclick={togglePanel}>
-        <Icon name="minus" />
-      </button>
-    </div>
-  </header>
-
-  {#if draft || view === 'history'}
-    <nav class="conversation-bar" aria-label="对话">
-      <button type="button" class="conversation" class:active={view === 'history'} bind:this={historyButton}
-        aria-label={`查看历史对话，当前：${chatTitle}`} aria-expanded={view === 'history'}
-        onclick={() => showView(view === 'history' ? 'chat' : 'history')}>
-        <Icon name="history" size={15} />
-        <span>{chatTitle === '新对话' ? '历史对话' : chatTitle}</span>
-        <Icon name="chevron-down" size={10} />
-      </button>
-      <button type="button" class="new-chat" disabled={!synchronized || creatingChat || !!openingChat} onclick={newChat}>
-        <Icon name={creatingChat ? 'spinner' : 'plus'} size={14} />新对话
-      </button>
-    </nav>
-  {/if}
-
-  {#if error}
-    <div class="notice" role="alert">
-      <span>{error}</span>
-      <button type="button" class="icon-button" aria-label="关闭提示" title="关闭提示" onclick={() => error = ''}><Icon name="close" size={12} /></button>
-    </div>
-  {/if}
-
-  {#if view === 'settings'}
-    <section class="page" aria-labelledby="settings-title">
-      <div class="page-heading">
-        <h1 id="settings-title" tabindex="-1" bind:this={viewHeading}>连接设置</h1>
-        {#if draft}<button type="button" class="icon-button" aria-label="返回对话" title="返回对话" onclick={() => showView('chat')}><Icon name="close" /></button>{/if}
-      </div>
-      <form class="pairing panel" onsubmit={(e) => { e.preventDefault(); void pair(); }}>
-        <label for="pairing">配对码</label>
-        <p id="pairing-help">在安装助手里点「复制配对码」，然后粘贴到这里。</p>
-        {#if !token}
-          {#if releases.connector}
-            <a href={releases.connector.url} target="_blank" rel="noopener noreferrer">下载本机连接器</a>
-          {:else}
-            <a href={updateLinks.guide} target="_blank" rel="noopener noreferrer">查看安装指南</a>
-          {/if}
-          <p>解压安装包后，Mac 双击 Install.command，Windows 双击 Install.cmd。</p>
-        {/if}
-        <input id="pairing" type="password" autocomplete="off" spellcheck="false" aria-describedby="pairing-help" bind:value={tokenDraft} placeholder="粘贴配对码" />
-        <button type="submit" class="primary" disabled={connecting || !tokenDraft.trim()}>
-          {#if connecting}<Icon name="spinner" size={14} />{/if}{connecting ? '正在连接' : '连接'}
-        </button>
-      </form>
-      {#if token || capabilities || installed.connector}
-        <div class="panel services">
-          <dl>
-            <div><dt>本机连接器</dt><dd>
-              {installed.connector || '版本未知'}
-              {#if updating || verifyingUpdate}
-                <span class="update-status" role="status">{awaitingUpdateReceipt ? '正在确认更新…' : connectorUpdate.phase === 'waiting' ? '等待任务结束后更新' : verifyingUpdate ? '正在重连…' : '正在更新…'}</span>
-              {:else if availableUpdate && !feedback && !migrationTarget && !connectorAhead && !assistantFallback}
-                <button type="button" class="secondary" disabled={!token || downloadingHelper}
-                  onclick={() => updateConnector(availableUpdate!.version)}>
-                  {updater === 'legacy' ? '下载更新助手' : `更新到 ${availableUpdate.version} 版本`}
-                </button>
-              {/if}
-            </dd></div>
-          </dl>
+{#snippet recovery()}
+  {#if token || installed.connector}
+    <div class="vd-service">
           {#if connectorAhead}
             <button type="button" class="secondary" onclick={() => sendNative({ type: 'close-plugin' })}>关闭插件</button>
           {:else if feedback}
@@ -1595,761 +1665,280 @@
             <button type="button" class="text-action" disabled={actionBusy}
               onclick={() => recoverUpdate(copyMessage === copiedUpdateHelp ? 'agent' : 'copy', 'repair')}>{copyMessage === copiedUpdateHelp ? '打开豆包工作' : '复制修复指令'}</button>
           {/if}
-          {#if !feedback || releaseError}
-            <button type="button" class="secondary" disabled={!token || connecting || refreshing || checkingReleases} onclick={() => { void checkReleases(true); void refreshConnection(); }}>
-              <Icon name={refreshing ? 'spinner' : 'refresh'} size={14} />{refreshing || checkingReleases ? '正在刷新' : connected ? '刷新' : '重新连接'}
-            </button>
-          {/if}
-        </div>
-      {/if}
-    </section>
-  {:else if view === 'history'}
-    <section class="page" aria-labelledby="history-title">
-      <div class="page-heading">
-        <h1 id="history-title" tabindex="-1" bind:this={viewHeading}>历史对话</h1>
-        <button type="button" class="icon-button" aria-label="返回对话" title="返回对话" onclick={() => showView('chat')}><Icon name="close" /></button>
-      </div>
-      {#if chats.length}
-        <ul class="history-list">
-          {#each [...chats].sort((a, b) => b.updatedAt - a.updatedAt) as chat (chat.id)}
-            {@const replyLabel = replyStatusLabel(chat.latestOutcome) || stateLabels[chat.state]}
-            {@const canvasLabel = canvasStatusLabel(chat.latestOutcome?.canvas)}
-            <li>
-              <button type="button" class="history-entry" aria-current={chat.id === chatId ? 'true' : undefined}
-                disabled={!connected || creatingChat || !!openingChat} onclick={() => selectChat(chat.id)}>
-                <span class="history-icon"><Icon name={openingChat === chat.id ? 'spinner' : 'chat'} size={16} /></span>
-                <span class="history-description">
-                  <strong>{chat.title}</strong>
-                  <small>{new Date(chat.updatedAt).toLocaleString('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</small>
-                </span>
-                {#if replyLabel || canvasLabel}
-                  <span class="history-state status-lines" class:working={activeStates.includes(chat.state)}>
-                    {#if replyLabel}<span>{replyLabel}</span>{/if}
-                    {#if canvasLabel}<span>{canvasLabel}</span>{/if}
-                  </span>
-                {/if}
-                {#if chat.id === chatId}<Icon name="tick" size={14} />{/if}
-              </button>
-            </li>
-          {/each}
-        </ul>
-      {:else}
-        <p class="muted">暂无对话</p>
-      {/if}
-    </section>
-  {:else}
-    {#if draft && !connected}
-      <div class="connection-banner">
-        <span role="status">{connectionLabel}</span>
-        <button class="secondary" type="button" disabled={connecting} onclick={retryConnection}>重连</button>
-      </div>
+    </div>
+  {/if}
+{/snippet}
+
+{#snippet pairing()}
+  <form class="vd-auth-strip" onsubmit={e => { e.preventDefault(); void pair(); }}>
+    <p class="vd-auth-hint">在安装助手里点「复制配对码」，然后粘贴到这里。</p>
+    <div class="vd-pair-inline">
+      <input id="pairing" type="password" aria-label="配对码" autocomplete="off" spellcheck="false" bind:value={tokenDraft} placeholder="粘贴配对码" />
+      <button type="submit" class="vd-pair-submit" disabled={connecting || !tokenDraft.trim()}>{connecting ? '正在连接' : '连接'}</button>
+    </div>
+    {#if !token}
+      <a href={releases.connector?.url || updateLinks.guide} target="_blank" rel="noopener noreferrer">{releases.connector ? '下载本机连接器' : '查看安装指南'} ↗</a>
     {/if}
-    <div class="chat-space">
-      <div class="messages" bind:this={messagesElement} onscroll={trackScroll}>
-        {#if !draft || !messages.length && busy}
-          <div class="loading" role="status"><Icon name="spinner" />{draft ? stateLabels[state] : '正在加载对话'}</div>
-        {:else if !messages.length}
-          <DoubaoWelcome
-            onReview={() => useStarter(`请检查${selectionCount ? '当前选区' : '当前 Figma 页面'}的视觉层级、对齐和间距，并按优先级给出修改建议。`)}
-            onExplore={() => useStarter('请为当前设计提出三个视觉方向，分别说明配色、版式和适用场景。')} />
+  </form>
+{/snippet}
+
+{#snippet refresh(id: string, label: string)}
+  <button type="button" id={id+'-refresh-btn'} class="vd-mini-btn" data-refresh={label} aria-label={'刷新'+label}
+    aria-busy={refreshBusy || refreshing || undefined} disabled={refreshBusy || refreshing || connecting || updating}
+    onclick={() => refreshFrom(label)}>{@html icon('refresh')}刷新</button>
+{/snippet}
+
+{#snippet titleInput(id: string, title: string, top = false)}
+  <input type="text" id={top ? 'conv-rename-input' : undefined} class={top ? 'vd-conv-rename-input' : 'vd-drawer-rename-input'}
+    bind:this={renameInput} value={title} maxlength="40" aria-label="重命名对话"
+    onblur={e => rename(id,e.currentTarget.value)}
+    onkeydown={e => {
+      if (e.isComposing) return;
+      if (e.key === 'Escape') { e.preventDefault(); renaming=''; }
+      if (e.key === 'Enter') { e.preventDefault(); void rename(id,e.currentTarget.value); }
+    }} />
+{/snippet}
+
+<svelte:head><title>{pluginName}</title></svelte:head>
+<svelte:window onfocus={refreshTeamOnReturn} onkeydown={windowKeydown} oninput={dismiss}
+  onpointerdown={(e) => { if (popover && !footer?.contains(e.target as Node)) popover = null; }} />
+<svelte:document onvisibilitychange={refreshTeamOnReturn} />
+
+<main id="vd-frame" class="vd-frame vd-theme-dark" class:is-minimized={minimized} class:is-busy={processing}
+  bind:this={panel} style:--mini-tone={mini.color} tabindex="-1">
+  <button id="restore-btn" type="button" bind:this={restoreButton} disabled={resizingPanel} onclick={togglePanel}
+    aria-label={'展开设计同桌，' + mini.label} data-mode={mini.mode}>
+    <span class="vd-status-dot" class:is-waiting={mini.mode.startsWith('waiting')} aria-hidden="true"></span>
+    <span id="mini-label" aria-live="polite">{mini.label}</span>
+    <canvas id="mini-art" width="228" height="114" bind:this={miniCanvas} aria-hidden="true"></canvas>
+    {@html icon('restore')}
+  </button>
+  <button id="history-drawer-btn" type="button" class="vd-conv-select" class:is-active={drawer} class:vd-hidden={view !== 'chat'}
+    title={drawer ? '收起历史对话' : '打开历史对话'} aria-label={drawer ? '收起历史对话' : '打开历史对话'} aria-expanded={drawer}
+    aria-controls="history-drawer" bind:this={historyButton} onclick={() => { drawer = !drawer; preview=null; popover=null; }}>
+    {@html icon('history')}
+  </button>
+  <div class="vd-masthead" inert={drawer}>
+    <div class="vd-brand"><span class="vd-logo">{@html mark()}</span><strong>Vizzie Deskmate</strong><span class="vd-brand-cn">设计同桌</span></div>
+    <div id="conv-bar" class="vd-conv-bar" class:vd-hidden={view !== 'chat'}>
+      <div class="vd-conv-left">
+        {#if renaming && renaming === chatId && !drawer}
+          {@render titleInput(chatId,chatTitle,true)}
         {:else}
-          <div class="transcript" role="log" aria-label="对话消息" aria-relevant="additions">
-            {#each messages as reply (reply.requestId)}
-              {@const executionKey = chatId + '/' + reply.requestId + '/' + (reply.done ? 'done' : 'active')}
-              {@const replyLabel = reply.outcome.reply !== 'done' && replyStatusLabel(reply.outcome)}
-              {@const canvasLabel = canvasStatusLabel(reply.outcome.canvas)}
-              {@const steps = reply.steps.filter(step => step.role !== 'permission')}
-              {#each reply.headers.filter(message => message.role === 'user') as message (message.id)}
-                <article class="user" aria-label="你的消息">
-                  {#if message.selection?.nodes?.length}
-                    <div class="source" title={message.selection.nodes.map((n: any) => n.name).join('、')}>
-                      <Icon name="frame" size={12} />
-                      <span>{message.selection.nodes.length === 1 ? message.selection.nodes[0].name : `${message.selection.nodes.length} 个图层`}</span>
-                    </div>
-                  {/if}
-                  <DoubaoText text={message.text} {openNode} />
-                </article>
-              {/each}
-              {#if steps.length}
-                <article class="execution">
-                  <DoubaoExecution {steps} current={reply.current} done={reply.done} expanded={!!executionOpen[executionKey]}
-                    toggle={() => executionOpen[executionKey] = !executionOpen[executionKey]}
-                    {chatId} {token} {openNode} />
-                </article>
-              {/if}
-              {#each (interactionTurnActive && !reply.done ? reply.permissions : []) as message (message.id)}
-                {@render permissionCard(message, synchronized && !sendingPermission, permission)}
-              {/each}
-              {#each reply.questions as question (question.id)}
-                <DoubaoQuestion {question} expired={reply.done || state === 'cancelling'}
-                  available={synchronized && interactionTurnActive && !stopping} onanswer={answerQuestion} />
-              {/each}
-              {#if reply.body.length}
-                {@const previewGeneratedImages = reply.done && !reply.images.some((asset: any) => asset.source === 'published')}
-                <article class="assistant">
-                  <div class="author"><img src={logoUrl} width="21" height="21" alt="" /><strong>豆包</strong></div>
-                  <div class="reply-body">
-                    {#each reply.body as message (message.id)}
-                      <DoubaoText text={message.text} {openNode} {previewGeneratedImages} />
-                    {/each}
-                  </div>
-                </article>
-              {/if}
-              {#if replyLabel}
-                <article class="reply-status" class:attention={reply.outcome.reply !== 'cancelled'} role="status">
-                  <strong>{replyLabel}</strong>
-                  {#each reply.notices as message (message.id)}
-                    <DoubaoText text={message.text} {openNode} />
-                  {/each}
-                </article>
-              {:else}
-                {#each reply.notices as message (message.id)}
-                  <article class={message.role}><DoubaoText text={message.text} {openNode} /></article>
-                {/each}
-              {/if}
-              {#if canvasLabel && reply.canvas}
-                <div class="canvas-results" aria-label="画布结果">
-                  <p class="canvas-result" role="status"><strong>{canvasLabel}</strong></p>
-                  {#each reply.canvas.primary as item (`${item.fileKey}/${item.nodeId}`)}
-                    <DoubaoNodeLink name={item.name} fileKey={item.fileKey} nodeId={item.nodeId} {openNode} />
-                  {/each}
-                  {#if reply.canvas.more.length}
-                    <details>
-                      <summary>更多图层（{reply.canvas.more.length}）</summary>
-                      <ul>
-                        {#each reply.canvas.more as item (`${item.fileKey}/${item.nodeId}`)}
-                          <li><DoubaoNodeLink name={item.name} fileKey={item.fileKey} nodeId={item.nodeId} {openNode} /></li>
-                        {/each}
-                      </ul>
-                    </details>
-                  {/if}
-                </div>
-              {/if}
-              {#if reply.images.length}
-                <div class="output-images" class:grid={reply.images.length > 1} aria-label="交付图片">
-                  {#each reply.images as asset (asset.id)}
-                    <DoubaoImage {asset} {chatId} {token} compact={reply.images.length > 1} />
-                  {/each}
-                </div>
-              {/if}
-              {#if reply.files.length || reply.exports.length}
-                <div class="output-files" aria-label="交付文件">
-                  {#each reply.exports as file (file.id)}
-                    <DoubaoReplyFile {file} {chatId} requestId={reply.requestId} {token} exported />
-                  {/each}
-                  {#each reply.files as file (file.id)}
-                    <DoubaoReplyFile {file} {chatId} requestId={reply.requestId} {token} />
-                  {/each}
-                </div>
-              {/if}
+          <button type="button" id="conv-title" class="vd-conv-title" title="双击重命名对话" ondblclick={() => !welcome && editTitle(chatId)}>{chatTitle}</button>
+        {/if}
+      </div>
+      <button id="btn-new-chat" type="button" class="vd-new-chat" title="新对话" aria-label="新对话"
+        disabled={!synchronized || creatingChat || !!openingChat} onclick={newChat}>{@html icon('new')}</button>
+    </div>
+    <div class="vd-header-actions">
+      <span class="vd-header-sep" aria-hidden="true"></span>
+      <span id="conn-status" class="vd-conn">
+        <span class="vd-status-dot" class:is-online={!pending && connected} class:is-waiting={pending} aria-hidden="true"></span>
+        <span id="conn-label">{updating ? '正在更新' : connectionLabel}</span>
+      </span>
+      <button id="settings-btn" type="button" class="vd-icon-btn" class:has-update={hasUpdate || knowledgeAttention} class:is-active={view==='settings'}
+        aria-label="连接设置" title={hasUpdate || knowledgeAttention ? '连接设置，有更新状态' : '连接设置'}
+        aria-pressed={view === 'settings'} disabled={connection==='initial'} onclick={() => showView(view === 'settings' && draft ? 'chat' : 'settings')}>
+        {@html icon('settings')}
+      </button>
+      <button id="minimize-btn" type="button" class="vd-icon-btn" title="收起" aria-label="收起" bind:this={minimizeButton}
+        disabled={connection==='initial' || resizingPanel} onclick={togglePanel}>{@html icon('minimize')}</button>
+    </div>
+  </div>
+  {#if error}
+    <div class="vd-notice" role="alert">
+      <span>{error}</span><button type="button" class="vd-icon-btn is-small" aria-label="关闭提示" onclick={() => error=''}>{@html icon('close')}</button>
+    </div>
+  {/if}
+  <div id="view-chat" class="vd-body" class:vd-hidden={view !== 'chat'} inert={drawer}>
+    <div id="messages-area" class="vd-messages vd-scroll" role="log" aria-label="对话" bind:this={messagesElement} onscroll={trackScroll}>
+      <DoubaoWelcome visible={welcome} bind:canvas={welcomeCanvas} {skills} {skill} {favorites} {favorite} {choose} preview={previewSkill} {expand} />
+      {#if !welcome}
+        <DoubaoMessages {messages} {chatId} {token} {state} {executionOpen} {interactionTurnActive} {stopping} {synchronized}
+          {sendingPermission} {permission} {answerQuestion} {openNode} {replyStatusLabel} {toast} {skills} {permissionOptionLabel}
+          {sendNative} fileKey={selection?.fileKey || ''} />
+      {/if}
+    </div>
+    {#if popover}<button type="button" id="popover-scrim" class="vd-scrim" aria-label="关闭浮层" tabindex="-1" onclick={() => popover=null}></button>{/if}
+    <div class="vd-footer" bind:this={footer}>
+      <div class="vd-context-row">
+        <button id="selection-btn" type="button" class="vd-layer-ref vd-frame-pill" class:is-active={popover==='selection'} title={selectionTitle}
+          disabled={!selectionCount} aria-expanded={popover==='selection'} bind:this={selectionButton} onclick={() => togglePopover('selection')}>
+          {@html icon('layer')}
+          <span class="vd-frame-pill-text">{selection?.nodes?.[0]?.name || selectionTitle}{#if selectionCount > 1}{' '}<em>等 {selectionCount} 个图层</em>{/if}</span>
+          {#if selectionCount}{@html icon('pill-chev')}{/if}
+        </button>
+        <span id="page-context" class="vd-page-label" title={pageTitle}>{@html icon('page')}<span class="vd-page-label-text">{pageTitle}</span></span>
+      </div>
+      {#if selectionOverflow || (skill && !selectedSkill)}
+        <div class="vd-notice" role="alert">{selectionOverflow ? '最多可附带 12 个图层，请缩小选区。' : '所选技能不可用，请删除标签或选择其他技能。'}</div>
+      {/if}
+      <div class="vd-composer">
+        <DoubaoEditor bind:this={promptInput} {draft} selected={selectedSkill} {submit} {slash} {picker} {dismiss} disabled={!draft || sending} />
+        {#if draft?.attachments.length}
+          <div id="draft-attachments" class="vd-draft-attachments" aria-label="待发送附件">
+            {#each draft.attachments as file (file.id)}
+              {@const kind = file.name.split('.').pop()?.slice(0,5).toUpperCase() || 'FILE'}
+              <button type="button" class="vd-draft-chip is-new" title={'移除 '+file.name} aria-label={'移除 '+file.name}
+                onclick={() => draft.attachments = draft.attachments.filter(f => f.id !== file.id)}>
+                <span class="vd-draft-chip-kind" data-kind={kind}>{kind}</span><span class="vd-draft-chip-name">{file.name}</span>
+                <span class="vd-draft-chip-size">{formatBytes(file.bytes)}</span><span class="vd-draft-chip-x">{@html icon('close')}</span>
+              </button>
             {/each}
           </div>
         {/if}
+        <div class="vd-composer-tools">
+          <input hidden type="file" multiple bind:this={attachmentInput} onchange={addFiles} />
+          <button id="attach-btn" type="button" title="添加附件" aria-label="添加附件" class="vd-tool-icon" disabled={!draft || addingFiles || sending}
+            onclick={() => { popover=null; attachmentInput?.click(); }}>{@html icon('attach')}</button>
+          <button id="composer-skill-btn" type="button" title="选择技能 (/)" class="vd-skill-trigger"
+            class:is-active={popover==='skills'} disabled={!draft} onclick={() => togglePopover('skills')}>
+            {@html icon('skill')}<span>技能</span><span class="vd-kbd-hint">/</span>
+          </button>
+          <button id="run-settings-btn" type="button" class="vd-model-btn" title={modelTitle} aria-label="运行设置"
+            class:is-active={popover==='run'} aria-expanded={popover==='run'} bind:this={runButton} onclick={() => togglePopover('run')}>
+            <span class="vd-model-orb" aria-hidden="true"></span><span id="run-model-label" class="vd-model-label">{modelTitle}</span>{@html icon('model-chev')}
+          </button>
+          {#if processing}
+            <button id="stop-btn" type="button" class="vd-stop-btn" title="停止生成" disabled={stopping || state==='cancelling' || !connected} onclick={stopTurn}>
+              <span class="vd-stop-ring" aria-hidden="true"></span>{@html icon('stop')}<span class="sr-only">停止</span>
+            </button>
+          {:else}
+            <button id="send-btn" type="button" class="vd-send-btn" title="按 Enter 发送" disabled={!canSend} onclick={submit}>
+              <span class="sr-only">发送</span>{@html icon('send')}
+            </button>
+          {/if}
+        </div>
       </div>
-      {#if awayFromLatest && messages.length}
-        <button type="button" class="jump secondary" onclick={scrollToLatest}><Icon name="chevron-down" size={11} />回到最新消息</button>
+      {#if popover === 'skills'}
+        <div id="skill-popover" class="vd-popover">
+          <div class="vd-popover-head">
+            <div class="vd-popover-title-row">
+              <strong>{@html icon('skill')}选择技能</strong>
+              <div class="vd-header-actions">
+                {@render refresh('popover','技能列表')}
+                <button id="popover-expand-btn" type="button" title="展开为全高技能列表" class="vd-mini-btn" onclick={expand}>{@html icon('expand')}展开</button>
+                <button id="popover-close-btn" type="button" class="vd-icon-btn is-small" aria-label="关闭技能列表" onclick={() => { popover=null; promptInput?.focus(); }}>{@html icon('close')}</button>
+              </div>
+            </div>
+            <input id="popover-search" type="text" class="vd-search-input" bind:this={searchInput} bind:value={query}
+              onkeydown={e => picker?.keydown(e)} placeholder="搜索技能名称、作者、简介或 /命令…" />
+          </div>
+          <DoubaoSkillList bind:this={picker} {skills} {skill} {favorites} {favorite} {choose} {query} compact bind:otherExpanded notice={teamStatusMessage} />
+        </div>
+      {:else if popover === 'run'}
+        <DoubaoRun models={capabilities?.models || []} {model} {changeModel} bind:effort {effortLabels}
+          permissions={capabilities?.permissionOptions} {permissionMode} {changePermissionMode} {refresh} close={() => { popover=null; promptInput?.focus(); }} />
+      {:else if popover === 'selection'}
+        <div id="selection-popover" class="vd-popover">
+          <div class="vd-popover-head">
+            <div class="vd-popover-title-row">
+              <strong>当前选区 <span style="font:500 10px/1 var(--font-mono);color:var(--vd-faint)">{selectionCount} 个图层</span></strong>
+              <button id="selection-close-btn" type="button" class="vd-icon-btn is-small" aria-label="关闭当前选区" onclick={() => popover=null}>{@html icon('close')}</button>
+            </div>
+          </div>
+          <div id="selection-list" class="vd-resource-list">
+            {#each selection?.nodes || [] as layer}
+              <div class="vd-resource-row vd-selection-item">
+                <span class="vd-thumb">{#if layer.previewDataUrl}<img src={layer.previewDataUrl} alt="" />{:else}{@html icon('layer')}{/if}</span>
+                <span class="vd-resource-name" title={layer.name}>{layer.name}</span>
+                <small>{layerLabels[layer.type] || layer.type}{#if layer.width != null && layer.height != null} · {Math.round(layer.width)} × {Math.round(layer.height)}{/if}</small>
+              </div>
+            {/each}
+          </div>
+        </div>
       {/if}
     </div>
-
-    {#if draft}
-      <footer bind:this={footer} class:answering={state === 'waiting_input'}>
-        {#if state === 'waiting_input'}
-          <div class="answer-actions">
-            <button type="button" class="stop-button secondary" onclick={stopTurn} disabled={!synchronized || stopping}>
-              <Icon name="stop" size={14} />停止任务
-            </button>
-          </div>
-        {:else if busy && messages.length}
-          <div class="turn-status" class:attention={needsAttention} role="status">
-            <Icon name={state === 'waiting_permission' ? 'settings' : 'spinner'} size={14} />
-            <span>{stateLabels[state]}</span>
-          </div>
-        {/if}
-
-        <div class="canvas-context" class:has-selection={selectionCount} class:over-limit={selectionOverflow}>
-          <Icon name="frame" size={14} />
-          <span class="canvas-name" title={selection?.pageName}>{selection?.pageName || 'Figma'}</span>
-          <button type="button" class="context-button" bind:this={selectionButton} aria-expanded={popover === 'selection'}
-            aria-controls="canvas-selection" disabled={!selectionCount} title={selectionTitle} onclick={() => togglePopover('selection')}>
-            <span>{selectionTitle}</span>
-            {#if selectionCount}<Icon name="chevron-down" size={9} />{/if}
-          </button>
-        </div>
-        {#if selectionOverflow}<p class="context-warning" role="status">一次最多发送 12 个图层，请减少选中的图层。</p>{/if}
-        {#if skill && !selectedSkill}<p class="context-warning" role="status">所选技能不可用。请在运行设置中换一个，或选择「不指定」。</p>{/if}
-
-        <form class="composer" onsubmit={(e) => { e.preventDefault(); void submit(); }}>
-          <textarea aria-label="给豆包发消息" bind:this={promptInput} bind:value={draft.prompt}
-            placeholder="想让豆包帮你做什么？" onkeydown={handleKeydown}
-            oncompositionstart={() => composing = true} oncompositionend={() => composing = false} rows="2"></textarea>
-          {#if draft.attachments.length}
-            <ul class="attachments" aria-label="附件">
-              {#each draft.attachments as file (file.id)}
-                <li><button type="button" title={`移除附件：${file.name}`} aria-label={`移除附件：${file.name}`}
-                  onclick={() => { draft.attachments = draft.attachments.filter(a => a.id !== file.id); }}>
-                  <Icon name={file.mimeType.startsWith('image/') ? 'image' : 'paperclip'} size={12} />
-                  <span>{file.name}</span><span class="file-size">{formatBytes(file.bytes)}</span><Icon name="close" size={10} />
-                </button></li>
-              {/each}
-            </ul>
-          {/if}
-          <input class="file-input" type="file" multiple bind:this={attachmentInput} onchange={addFiles} aria-label="添加附件" />
-          <div class="composer-tools">
-            <button type="button" class="icon-button attach-button" onclick={() => attachmentInput?.click()} disabled={addingFiles}
-              title="添加附件" aria-label={addingFiles ? '正在添加附件' : '添加附件'}>
-              <Icon name={addingFiles ? 'spinner' : 'paperclip'} size={15} />
-            </button>
-            <button type="button" class="run-button" class:active={popover === 'run'} bind:this={runButton}
-              aria-label="运行设置" aria-expanded={popover === 'run'} aria-controls="run-settings"
-              title="运行设置" disabled={!capabilities} onclick={() => togglePopover('run')}>
-              <Icon name="settings" size={13} />
-              <span>{selectedModel?.name || '运行设置'}{selectedModel && effort ? ` · ${effortLabels[effort] || effort}` : ''}</span>
-              {#if selectedSkill}<span class="skill-mark" title={selectedSkill.displayName || selectedSkill.name}><Icon name="spark" size={11} /></span>{/if}
-              <Icon name="chevron-down" size={9} />
-            </button>
-            {#if busy}
-              <button type="button" class="stop-button secondary" onclick={stopTurn} disabled={!synchronized || state === 'cancelling' || stopping}>
-                <Icon name="stop" size={14} />停止
-              </button>
-            {:else}
-              <button type="submit" class="primary send-button" title="按 Enter 发送" disabled={!canSend}>
-                <span>{sending ? '正在发送' : '发送'}</span><Icon name={sending ? 'spinner' : 'arrow-up'} size={14} />
-              </button>
-            {/if}
-          </div>
-        </form>
-
-        {#if popover === 'selection'}
-          <section class="floating-panel selection-panel" id="canvas-selection" aria-label="当前 Figma 选区">
-            <div class="floating-heading"><strong>当前选区</strong><small>{selectionCount} 个图层</small></div>
-            <ul>
-              {#each selection.nodes as node (node.id)}
-                <li>
-                  <Icon name={node.type === 'FRAME' ? 'frame' : 'layers'} size={14} />
-                  <span title={node.name}>{node.name}</span>
-                  <small>{layerLabels[node.type] || '图层'}{#if Number.isFinite(node.width) && Number.isFinite(node.height)} · {Math.round(node.width)} × {Math.round(node.height)}{/if}</small>
-                </li>
-              {/each}
-            </ul>
-          </section>
-        {:else if popover === 'run'}
-          <section class="floating-panel run-panel" id="run-settings" aria-labelledby="run-title">
-            <div class="floating-heading">
-              <strong id="run-title">运行设置</strong>
-              <button type="button" class="secondary" disabled={connecting || refreshing} onclick={() => refreshConnection()}>
-                <Icon name={refreshing ? 'spinner' : 'refresh'} size={12} />{refreshing ? '正在刷新' : connected ? '刷新' : '重新连接'}
-              </button>
-            </div>
-            <div class="config-fields">
-              <div>
-                <label for="run-model">模型</label>
-                <select id="run-model" bind:this={firstRunSelect} value={model} onchange={(e) => changeModel(e.currentTarget.value)}>
-                  {#each capabilities?.models || [] as m}<option value={m.id}>{m.name}</option>{/each}
-                </select>
-              </div>
-              <div>
-                <label for="run-effort">思考深度</label>
-                <select id="run-effort" bind:value={effort} disabled={!selectedModel?.efforts?.length}>
-                  {#each selectedModel?.efforts || [] as e}<option value={e}>{effortLabels[e] || e}</option>{/each}
-                </select>
-              </div>
-              {#if team?.status === 'missing' && teamConfig && !knowledge}
-                <a class="secondary team-install" href={teamConfig.installUrl} target="_blank" rel="noopener noreferrer"
-                  onclick={() => teamInstallPending = true}>安装团队技能</a>
-              {/if}
-              {#if (skills.length || skill) && team?.issue !== 'account_unavailable'}
-              <div>
-                <label for="run-skill">技能</label>
-                <select id="run-skill" bind:value={skill}>
-                  <option value="">不指定</option>
-                  {#if skill && !skills.some(s => s.name === skill)}<option value={skill} disabled>{skill} · 不可用</option>{/if}
-                  {#each skills as s (s.name)}
-                    <option value={s.name} disabled={!skillReady(s, team?.status)}>
-                      {s.displayName || s.name}{skillReady(s, team?.status) ? '' : ' · 不可用'}
-                    </option>
-                  {/each}
-                </select>
-              </div>
-              {/if}
-              {#if capabilities?.permissionOptions?.length}
-                <div>
-                  <label for="run-permission">工具权限</label>
-                  <select id="run-permission" value={permissionMode} aria-describedby="run-permission-scope" onchange={(e) => changePermissionMode(e.currentTarget.value)}>
-                    {#if !capabilities.permissionOptions.some((option: any) => option.value === permissionMode)}
-                      <option value={permissionMode} disabled>{permissionLabels[permissionMode] || '原设置'} · 不可用</option>
-                    {/if}
-                    {#each capabilities.permissionOptions as option}<option value={option.value}>{permissionLabels[option.value] || option.name}</option>{/each}
-                  </select>
-                </div>
-              {/if}
-            </div>
-            {@render knowledgeControls()}
-            {#if teamConfig && connected && capabilities?.teamSkillProtocol !== 1}
-              <p class="muted">更新本机连接器后可使用团队技能。</p>
-            {:else if teamStatusMessage}
-              <p class="muted team-status" role="status">{teamStatusMessage}</p>
-            {/if}
-            {#if capabilities?.permissionOptions?.length}
-              <p class="muted" id="run-permission-scope">下次发送时生效，适用于当前对话中的所有豆包工具。</p>
-            {/if}
-          </section>
-        {/if}
-      </footer>
-    {/if}
-  {/if}
   </div>
+
+  {#if view === 'skills'}
+    <div id="view-skills" class="vd-skills-page">
+      <div class="vd-skills-head">
+        <div class="vd-page-heading">
+          <div style="display:flex;align-items:baseline;gap:9px">
+            <h2>全部技能</h2><span id="skills-count-badge" class="vd-count-badge">{skills.filter(s => s.ready).length} 个可用</span>
+          </div>
+          <div class="vd-header-actions">
+            {@render refresh('page','技能列表')}
+            <button id="page-close-btn" type="button" class="vd-icon-btn" title="返回对话" aria-label="返回对话" onclick={() => showView('chat')}>{@html icon('close')}</button>
+          </div>
+        </div>
+        <input id="page-search" type="text" class="vd-search-input" placeholder="搜索技能名称、作者、简介或 /命令…" bind:this={searchInput} bind:value={query} />
+        <div class="vd-segments" role="group" aria-label="筛选技能">
+          {#each [['all','全部'],['curated','仅精选'],['community','设计师贡献']] as [key,label]}
+            <button type="button" data-tier={key} class:is-active={tier===key} aria-pressed={tier===key} onclick={() => tier=key}>{label}</button>
+          {/each}
+        </div>
+      </div>
+      <DoubaoSkillList {skills} {skill} {favorites} {favorite} {choose} {query} {tier} bind:otherExpanded notice={teamStatusMessage} />
+      <div class="vd-skills-foot">
+        <span>技能由豆包工作同步</span>
+        {#if team?.status === 'missing' && teamConfig && !knowledge}
+          <a href={teamConfig.installUrl} target="_blank" rel="noopener noreferrer" onclick={() => teamInstallPending = true}>安装团队技能</a>
+        {/if}
+      </div>
+    </div>
+  {:else if view === 'settings'}
+    <section id="view-settings" class="vd-settings-page" aria-labelledby="settings-title">
+      <div class="vd-page-heading vd-settings-head">
+        <h2 id="settings-title" tabindex="-1" bind:this={viewHeading}>连接设置</h2>
+        <div class="vd-header-actions">
+          {@render refresh('settings','连接状态')}
+          {#if draft}
+            <button id="settings-close-btn" type="button" class="vd-icon-btn" title="返回对话" aria-label="返回对话" onclick={() => showView('chat')}>{@html icon('close')}</button>
+          {/if}
+        </div>
+      </div>
+      <div class="vd-settings-body vd-scroll">
+        <DoubaoTopology {connected} {pending} detected={!!(detectedVersion || installed.connector || connected)} label={topoLabel}
+          version={installed.connector || detectedVersion} availableVersion={availableUpdate?.version}
+          updating={updating || verifyingUpdate} update={updateConnector} {disconnect} {pairing} {recovery}
+          latest={!!releases.connector && !hasUpdate && !releaseError} phase={connectorUpdate.phase}
+          updateDisabled={!token || downloadingHelper || !!feedback || !!migrationTarget || connectorAhead || !!assistantFallback}
+          disconnectDisabled={busy || sending || updating || !!openingChat || creatingChat} />
+      </div>
+    </section>
+  {/if}
+
+  {#key toastSerial}
+    <div id="vd-toast" class="vd-toast" class:vd-hidden={!toastText} role="status" aria-atomic="true"><span>{toastText}</span></div>
+  {/key}
+  {#if drawer}<button type="button" id="history-scrim" class="vd-drawer-scrim" aria-label="收起历史对话" tabindex="-1" onclick={closeDrawer}></button>{/if}
+  <aside id="history-drawer" class="vd-history-drawer" aria-label="历史对话" aria-hidden={!drawer} inert={!drawer}
+    class:is-open={drawer} class:is-entering={drawer}>
+    <div class="vd-drawer-head"><strong>历史对话</strong></div>
+    <div class="vd-drawer-new-wrap">
+      <button id="drawer-new-chat" type="button" class="vd-drawer-new-btn" disabled={!synchronized || creatingChat || !!openingChat} onclick={newChat}>
+        {@html icon('plus')}新对话
+      </button>
+    </div>
+    <div id="history-list" class="vd-drawer-list vd-scroll">
+      {#each historyGroups as group (group.label)}
+        <div class="vd-drawer-group-label">{group.label}</div>
+        {#each group.items as chat (chat.id)}
+          <div class="vd-drawer-item" class:is-active={chat.id===chatId && !welcome}>
+            {#if drawer && renaming===chat.id}
+              {@render titleInput(chat.id,chat.title)}
+            {:else}
+              <button type="button" class="vd-drawer-item-main" data-chat-id={chat.id} disabled={!connected || !!openingChat} onclick={() => selectChat(chat.id)}>
+                <span class="vd-drawer-item-title" title={chat.title}>{chat.title}</span>
+                <span class="vd-drawer-item-meta">
+                  {#if stateLabels[chat.state] && chat.state !== 'done'}
+                    <span class="vd-status-dot" class:is-running={['connecting','running','finishing','cancelling'].includes(chat.state)}
+                      class:is-waiting={chat.state.startsWith('waiting_')} class:is-error={['failed','interrupted'].includes(chat.state)}
+                      class:is-stopped={chat.state==='cancelled'} role="img" title={stateLabels[chat.state]} aria-label={stateLabels[chat.state]}></span>
+                  {/if}
+                  <span>{historyTime(chat.updatedAt)}</span>
+                </span>
+              </button>
+              <button type="button" class="vd-drawer-rename" aria-label="重命名对话" title="重命名对话" onclick={() => editTitle(chat.id)}>{@html icon('pencil')}</button>
+            {/if}
+          </div>
+        {/each}
+      {:else}
+        <div class="vd-empty">暂无历史对话</div>
+      {/each}
+    </div>
+  </aside>
 </main>
-
-
-
-<style>
-  :global(*) { box-sizing:border-box; }
-  :global(body) {
-    margin:0;
-    font:13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-  }
-  main {
-    --paper:#111212;
-    --surface:#191a1b;
-    --raised:#202122;
-    --hover:#242526;
-    --ink:#f3f2ee;
-    --muted:#aaaca9;
-    --line:#2c2e2e;
-    --line-strong:#4c4e4e;
-    --accent:#a5b0ff;
-    --accent-wash:#282c45;
-    --action:#f0efeb;
-    --action-hover:#fff;
-    --action-ink:#1a1a19;
-    --success:#8bddb4;
-    --warning:#f1c880;
-    --warning-wash:#272218;
-    --warning-line:#664f2a;
-    --danger:#ffb1a9;
-    --danger-wash:#2c1c1d;
-    --danger-line:#683d39;
-    --art:#161819;
-    --art-dot:#313436;
-    --art-guide:#363b4c;
-    --art-register:#686d77;
-    --art-echo:#525977;
-    --art-plane:#1d2026;
-    --floating-shadow:0 12px 32px #0006;
-    display:flex;
-    flex-direction:column;
-    height:100vh;
-    height:100dvh;
-    overflow:hidden;
-    color:var(--ink);
-    background:var(--paper);
-    color-scheme:dark;
-  }
-  :global(.figma-light) main {
-    --paper:#f7f6f3;
-    --surface:#fdfcfa;
-    --raised:#fff;
-    --hover:#ecebe7;
-    --ink:#202122;
-    --muted:#555956;
-    --line:#ddded9;
-    --line-strong:#b8bcb8;
-    --accent:#3f50a8;
-    --accent-wash:#e8eafa;
-    --action:#242627;
-    --action-hover:#393b3c;
-    --action-ink:#fff;
-    --success:#23714d;
-    --warning:#755016;
-    --warning-wash:#fbf1df;
-    --warning-line:#e0c899;
-    --danger:#a43228;
-    --danger-wash:#fbeeea;
-    --danger-line:#e6b8ae;
-    --art:#eaece8;
-    --art-dot:#bfc4bf;
-    --art-guide:#c3c9d5;
-    --art-register:#7d8487;
-    --art-echo:#a6aec1;
-    --art-plane:#f5f6f4;
-    --floating-shadow:0 12px 30px #292c2826;
-    color-scheme:light;
-  }
-  :global(main :focus-visible) { outline:2px solid var(--accent); outline-offset:2px; }
-  :global(main button), input, textarea, select { font:inherit; }
-  :global(main button) {
-    color:inherit;
-    border:1px solid transparent;
-    background:transparent;
-    border-radius:6px;
-    cursor:pointer;
-    transition:background-color 140ms ease, border-color 140ms ease, color 140ms ease;
-  }
-  :global(main button:disabled) { cursor:default; }
-  :global(main svg) { flex:none; }
-  :global(main svg.spinning) { animation:spin .9s linear infinite; }
-  @keyframes spin { to { transform:rotate(360deg); } }
-
-  .workspace { display:flex; flex:1; min-height:0; flex-direction:column; }
-  .workspace[hidden] { display:none; }
-  .collapsed-bar {
-    display:flex;
-    align-items:center;
-    gap:7px;
-    min-height:0;
-    margin:3px;
-    padding:4px 7px;
-    color:var(--ink);
-  }
-  .collapsed-bar:hover { background:var(--hover); }
-  .collapsed-bar img { border-radius:4px; flex:none; }
-  .collapsed-status { display:flex; align-items:center; gap:5px; min-width:0; font-size:12px; }
-  .collapsed-status.attention { color:var(--warning); }
-  .status-lines { display:grid; line-height:1.2; }
-  .collapsed-status .status-lines { text-align:left; }
-  .collapsed-status .compact { font-size:11px; }
-  .restore-chevron { display:flex; margin-left:auto; transform:rotate(180deg); }
-
-  .masthead, .conversation-bar, .header-actions, .brand { display:flex; align-items:center; }
-  .masthead {
-    justify-content:space-between;
-    gap:12px;
-    flex:none;
-    padding:12px 16px;
-    border-bottom:1px solid var(--line);
-  }
-  .brand { gap:10px; min-width:0; }
-  .brand img { flex:none; border-radius:6px; }
-  .brand strong { font-size:14px; letter-spacing:-.025em; font-weight:650; }
-  .header-actions { gap:9px; }
-  .connection { display:inline-flex; align-items:center; gap:5px; color:var(--muted); font-size:11px; white-space:nowrap; }
-  .signal { width:6px; height:6px; border:1px solid currentColor; border-radius:50%; }
-  .online .signal { background:var(--success); border-color:var(--success); }
-  .pending .signal { background:var(--warning); border-color:var(--warning); }
-
-  .icon-button {
-    width:30px;
-    height:30px;
-    flex:none;
-    display:inline-grid;
-    place-items:center;
-    padding:0;
-    color:var(--muted);
-  }
-  .icon-button:hover:not(:disabled), .active { color:var(--ink); background:var(--hover); }
-  .update-available { position:relative; }
-  .update-available::after {
-    content:''; position:absolute; top:2px; right:2px; width:7px; height:7px;
-    background:var(--accent); border:2px solid var(--paper); border-radius:50%;
-  }
-  .icon-button:disabled { opacity:.5; }
-  .conversation-bar {
-    flex:none;
-    gap:8px;
-    padding:8px 16px;
-    border-bottom:1px solid var(--line);
-  }
-  .conversation, .new-chat, .run-button, .primary, .secondary {
-    display:inline-flex;
-    align-items:center;
-    justify-content:center;
-    gap:6px;
-    min-height:30px;
-    padding:4px 9px;
-    font-size:12px;
-    line-height:1.4;
-  }
-  .conversation { min-width:0; max-width:100%; justify-content:start; margin-right:auto; padding-inline:7px; }
-  .conversation span, .run-button > span:first-of-type { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .conversation > :global(svg), .new-chat > :global(svg) { color:var(--muted); }
-  .conversation:hover, .new-chat:hover:not(:disabled), .run-button:hover:not(:disabled) { background:var(--hover); }
-  .new-chat { flex:none; border-color:var(--line); }
-  .new-chat:disabled, .secondary:disabled { opacity:.55; }
-
-  .primary { background:var(--action); border-color:var(--action); color:var(--action-ink); font-weight:600; }
-  .primary:hover:not(:disabled) { background:var(--action-hover); border-color:var(--action-hover); }
-  .primary:disabled { background:var(--hover); border-color:var(--line); color:var(--muted); }
-  .secondary { background:var(--surface); border-color:var(--line); }
-  .secondary:hover:not(:disabled) { background:var(--hover); border-color:var(--line-strong); }
-
-  .page { flex:1; min-height:0; overflow:auto; padding:18px 16px 24px; }
-  .page-heading { display:flex; justify-content:space-between; align-items:center; margin-bottom:14px; gap:8px; }
-  .page-heading h1 { margin:0; font-size:21px; font-weight:650; letter-spacing:-.04em; }
-  .page-heading h1:focus { outline:none; }
-  .panel { border:1px solid var(--line); border-radius:8px; background:var(--surface); padding:14px; }
-  .panel + .panel { margin-top:10px; }
-  .pairing { display:grid; gap:8px; }
-  .pairing label { font-weight:600; }
-  .pairing p, .services p { margin:0; color:var(--muted); font-size:12px; }
-  .pairing input, .config-fields select {
-    width:100%;
-    min-width:0;
-    min-height:32px;
-    padding:5px 8px;
-    color:var(--ink);
-    background:var(--paper);
-    border:1px solid var(--line-strong);
-    border-radius:5px;
-  }
-  .pairing button { justify-self:start; margin-top:3px; }
-  .pairing input::placeholder, textarea::placeholder { color:var(--muted); opacity:1; }
-  .services dl { display:grid; gap:9px; margin:0 0 12px; }
-  .services dl > div { display:flex; justify-content:space-between; gap:8px; }
-  .services dd { margin:0; color:var(--muted); overflow-wrap:anywhere; text-align:right; }
-  .services dd :is(button, .update-status) { margin-inline-start:6px; }
-  .services p { margin-bottom:12px; }
-  .update-feedback, .helper-help { margin-bottom:12px; }
-  .update-feedback p { margin-bottom:6px; }
-  .helper-help summary { cursor:pointer; color:var(--muted); font-size:12px; }
-  .helper-help[open] summary { margin-bottom:6px; }
-  .text-action { color:var(--accent); background:none; border:0; font:inherit; font-size:12px; cursor:pointer; }
-
-  .muted { color:var(--muted); font-size:12px; }
-
-  .history-list { display:grid; gap:6px; list-style:none; margin:0; padding:0; }
-  .history-entry {
-    display:flex;
-    text-align:left;
-    align-items:center;
-    gap:9px;
-    width:100%;
-    min-height:56px;
-    padding:7px 9px;
-    border:1px solid var(--line);
-    background:var(--surface);
-  }
-  .history-entry:hover:not(:disabled), .history-entry[aria-current='true'] { border-color:var(--line-strong); background:var(--hover); }
-  .history-icon { display:grid; place-items:center; flex:none; width:28px; height:28px; border-radius:4px; color:var(--muted); }
-  .history-entry[aria-current='true'] .history-icon, .history-entry > :global(svg) { color:var(--accent); }
-  .history-description { display:grid; flex:1; min-width:0; }
-  .history-description strong { font-size:12px; font-weight:600; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
-  .history-description small, .history-state { color:var(--muted); font-size:11px; }
-  .history-state { text-align:right; max-width:44%; }
-  .history-state.working { color:var(--accent); }
-  .sr-only { position:absolute; width:1px; height:1px; padding:0; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
-
-  .notice, .connection-banner {
-    display:flex;
-    align-items:center;
-    justify-content:space-between;
-    gap:8px;
-    margin:8px 16px 0;
-    padding:5px 6px 5px 9px;
-    border:1px solid var(--danger-line);
-    border-radius:6px;
-    color:var(--danger);
-    background:var(--danger-wash);
-    font-size:12px;
-    overflow-wrap:anywhere;
-  }
-  .notice span { max-height:74px; overflow:auto; }
-  .notice .icon-button { width:25px; height:25px; color:inherit; }
-  .connection-banner { color:var(--warning); background:var(--warning-wash); border-color:var(--warning-line); }
-
-  .chat-space { display:flex; flex:1; min-height:0; position:relative; }
-  .messages {
-    display:flex;
-    flex:1;
-    flex-direction:column;
-    min-width:0;
-    overflow:auto;
-    padding:14px 16px;
-    scrollbar-width:thin;
-    scrollbar-color:var(--line-strong) transparent;
-  }
-  .loading { display:flex; justify-content:center; align-items:center; gap:7px; margin:auto; color:var(--muted); }
-  .transcript { width:100%; max-width:560px; margin-inline:auto; display:grid; gap:10px; }
-  article { min-width:0; overflow-wrap:anywhere; }
-  .user {
-    justify-self:end;
-    min-width:0;
-    max-width:88%;
-    padding:9px 11px;
-    border:1px solid var(--line);
-    border-radius:8px 8px 2px 8px;
-    background:var(--raised);
-  }
-  .author, .source { display:flex; align-items:center; gap:6px; }
-  .author { margin-bottom:6px; font-size:12px; }
-  .author img { border-radius:4px; }
-  .source {
-    color:var(--accent);
-    font-size:11px;
-    margin-bottom:5px;
-  }
-  .source span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .reply-body, .output-images, .output-files { display:grid; gap:7px; }
-  .output-images.grid { grid-template-columns:repeat(2, minmax(0, 1fr)); }
-  .output-files { justify-items:start; }
-  .reply-status { display:grid; gap:3px; color:var(--muted); font-size:12px; }
-  .reply-status.attention > strong { color:var(--warning); }
-  .canvas-results { display:grid; justify-items:start; gap:5px; font-size:12px; min-width:0; }
-  .canvas-result { margin:0; color:var(--muted); }
-  .canvas-results details { max-width:100%; padding:3px 0; color:var(--muted); }
-  .canvas-results summary { width:fit-content; min-height:26px; padding:4px 0; }
-  .canvas-results ul { display:flex; flex-wrap:wrap; gap:5px; margin:3px 0 0; padding:0; list-style:none; }
-  .canvas-results li { min-width:0; max-width:100%; }
-  summary { cursor:pointer; }
-  .permission-content { display:grid; gap:7px; min-width:0; overflow-wrap:anywhere; }
-  .permission-content h2 { margin:0; font-size:16px; font-weight:680; line-height:1.43; }
-  .permission-content p { margin:0; }
-  .permission-content details { font-size:11px; }
-  .permission-content pre {
-    margin:0;
-    max-height:130px;
-    overflow:auto;
-    padding:7px;
-    color:var(--ink);
-    background:var(--surface);
-    border-radius:4px;
-    white-space:pre-wrap;
-    font-size:11px;
-  }
-  .error { padding:8px 10px; color:var(--danger); border:1px solid var(--danger-line); background:var(--danger-wash); border-radius:6px; font-size:12px; }
-  .jump { position:absolute; z-index:1; right:22px; bottom:8px; box-shadow:var(--floating-shadow); }
-
-  footer {
-    position:relative;
-    flex:none;
-    padding:7px 16px 13px;
-    border-top:1px solid var(--line);
-    background:var(--paper);
-  }
-  .turn-status, .canvas-context { display:flex; align-items:center; gap:6px; min-width:0; }
-  .answering > :is(.canvas-context, .context-warning, .composer, .floating-panel) { display:none; }
-  .answer-actions { display:flex; align-items:center; }
-  .turn-status { color:var(--accent); font-size:12px; min-height:25px; padding-left:2px; }
-  .turn-status.attention, .context-warning { color:var(--warning); }
-  .canvas-context { padding:0 1px 5px; color:var(--muted); }
-  .canvas-context.has-selection > :global(svg) { color:var(--accent); }
-  .canvas-context.over-limit > :global(svg) { color:var(--warning); }
-  .canvas-name { max-width:52%; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-size:11px; }
-  .context-button {
-    display:flex;
-    align-items:center;
-    gap:5px;
-    min-width:0;
-    min-height:26px;
-    margin-left:auto;
-    padding:2px 6px;
-    color:var(--accent);
-    background:var(--accent-wash);
-    font-size:11px;
-  }
-  .context-button span { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
-  .context-button:hover:not(:disabled), .context-button[aria-expanded='true'] { border-color:var(--accent); }
-  .context-button:disabled { color:var(--muted); background:transparent; padding-right:0; }
-  .context-warning { margin:0 0 6px; font-size:11px; }
-  .composer {
-    display:grid;
-    grid-template-columns:minmax(0, 1fr);
-    border:1px solid var(--line-strong);
-    border-radius:8px;
-    background:var(--surface);
-  }
-  .composer:focus-within { border-color:var(--accent); }
-  textarea {
-    display:block;
-    width:100%;
-    height:59px;
-    resize:none;
-    padding:9px 10px 4px;
-    border:0;
-    border-radius:8px 8px 0 0;
-    color:var(--ink);
-    background:transparent;
-    line-height:1.55;
-  }
-  textarea:focus-visible { outline:none; }
-  .file-input { display:none; }
-  .attachments {
-    display:flex;
-    flex-wrap:wrap;
-    max-height:66px;
-    overflow:auto;
-    gap:4px;
-    margin:0;
-    padding:4px 7px;
-    list-style:none;
-  }
-  .attachments li { min-width:0; max-width:100%; }
-  .attachments button {
-    display:flex;
-    align-items:center;
-    gap:5px;
-    min-width:0;
-    max-width:100%;
-    min-height:24px;
-    padding:2px 5px;
-    background:var(--raised);
-    border-color:var(--line);
-    font-size:11px;
-  }
-  .attachments button:hover { border-color:var(--line-strong); }
-  .attachments span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .file-size { flex:none; color:var(--muted); }
-  .attachments :global(svg) { color:var(--muted); }
-  .composer-tools { display:flex; align-items:center; gap:5px; min-width:0; padding:6px; }
-  .attach-button { border-color:var(--line); }
-  .knowledge-controls { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-top:8px; }
-  .run-button { min-width:0; justify-content:start; color:var(--muted); padding-inline:6px; }
-  .skill-mark { display:flex; color:var(--accent); }
-  .run-button:disabled { opacity:.55; }
-  .send-button, .stop-button { flex:none; margin-left:auto; min-width:62px; }
-  .send-button { gap:5px; }
-  .stop-button:not(:disabled) { color:var(--warning); border-color:var(--warning-line); }
-
-  .floating-panel {
-    position:absolute;
-    z-index:2;
-    inset:auto 16px calc(100% + 5px);
-    max-height:min(250px, max(116px, calc(100dvh - 255px)));
-    overflow:auto;
-    padding:10px;
-    border:1px solid var(--line-strong);
-    border-radius:8px;
-    background:var(--raised);
-    box-shadow:var(--floating-shadow);
-  }
-  .floating-heading { display:flex; justify-content:space-between; align-items:baseline; gap:8px; margin:0 0 8px; }
-  .floating-heading small, .selection-panel small { color:var(--muted); font-size:11px; }
-  .selection-panel ul { display:grid; gap:4px; margin:0; padding:0; list-style:none; }
-  .selection-panel li {
-    display:flex;
-    align-items:center;
-    gap:6px;
-    min-height:28px;
-    padding:3px 5px;
-    border-bottom:1px solid var(--line);
-    font-size:12px;
-  }
-  .selection-panel li > span { flex:1; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
-  .selection-panel li > :global(svg) { color:var(--accent); }
-  .selection-panel li small { max-width:52%; text-align:right; }
-  .config-fields { display:grid; gap:6px; }
-  .config-fields > div { display:grid; grid-template-columns:64px minmax(0,1fr); align-items:center; gap:8px; font-size:12px; }
-  .config-fields select { height:30px; min-height:30px; }
-  .team-install { justify-self:start; border:1px solid var(--line); border-radius:6px; color:inherit; text-decoration:none; }
-  .run-panel .floating-heading { align-items:center; }
-  .run-panel p { margin:8px 0 0; }
-
-  @media (max-width:340px) {
-    .masthead, .conversation-bar { padding-inline:12px; }
-    .page, .messages, footer { padding-inline:12px; }
-    .notice, .connection-banner { margin-inline:12px; }
-    .floating-panel { inset-inline:12px; }
-    .header-actions { gap:3px; }
-    .brand { gap:6px; }
-  }
-  @media (max-height:460px) {
-    .masthead { padding-block:7px; }
-    .conversation-bar { padding-block:5px; }
-    .messages { padding-block:8px; }
-    footer { padding-bottom:7px; }
-    textarea { height:49px; }
-  }
-  @media (prefers-reduced-motion:reduce) {
-    :global(main button) { transition:none; }
-    :global(main svg.spinning) { animation:none; }
-  }
-</style>

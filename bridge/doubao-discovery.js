@@ -5,6 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { doubaoCommand } from './doubao-command.js';
+import { skillVisuals } from './doubao-skill-visuals.js';
 
 const exec = promisify(execFile);
 export function doubaoDataRoot() {
@@ -66,8 +67,6 @@ export async function discoverTeamPackage(userId, commands, root = doubaoDataRoo
         if (stat.isFile() && stat.size <= 2 * 1024 * 1024) return fs.readFile(file, 'utf8');
       }).catch(() => undefined);
       const command = commands.find(c => c.name === dir.name);
-      const frontmatter = text?.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1] || '';
-      const displayName = frontmatter.match(/^\s+display_name:\s*(.+)$/m)?.[1]?.replace(/^["']|["']$/g, '');
       const [cached, loaded] = await Promise.allSettled([
         skillDigest(path.dirname(file)), skillDigest(path.join(directory, '..', '.user_skills', dir.name)),
       ]);
@@ -76,7 +75,8 @@ export async function discoverTeamPackage(userId, commands, root = doubaoDataRoo
       const reason = !text ? '技能文件无法读取，请在豆包工作中更新团队插件。'
         : !available ? '豆包尚未加载此技能。请启用团队插件，在豆包中新建对话，再回到设计同桌插件刷新。'
         : !verified ? '技能暂不可用。请在豆包工作中更新团队插件并新建对话，再回到设计同桌插件刷新。' : '';
-      skills.push({ name: dir.name, displayName: displayName || dir.name, description: command?.description || '',
+      const visuals = await skillVisuals(path.dirname(file), dir.name, text, command);
+      skills.push({ name: dir.name, ...visuals,
         available, verified, packageHash, runtimeHash, ...(reason ? { reason } : {}),
         hash: text ? createHash('sha256').update(text).digest('hex') : undefined });
     }

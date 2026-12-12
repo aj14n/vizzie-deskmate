@@ -1177,7 +1177,7 @@ test('unusable team states have actionable guidance without exposing connector d
 test('a confirmed account switch discards visible and cached state and ignores older reads', async () => {
   let closed = false, failure;
   const { context: panel } = view({
-    teamConfig: exampleTeamConfig, capabilities: teamCapabilities('ready', [exampleSkill]), skill: exampleSkill.name,
+    teamConfig: exampleTeamConfig, capabilities: teamCapabilities('ready', [exampleSkill]), drafts: { A: { skill: exampleSkill.name, prompt: '', attachments: [] } },
     chats: [row('A', 1, 'running')], events: [user], selection: { pageId: 'previous' },
     fileIndex: { chatId: 'A' }, eventCache: new Map([['A', {}]]),
     socket: { close: () => { closed = true; } },
@@ -1186,7 +1186,7 @@ test('a confirmed account switch discards visible and cached state and ignores o
   });
   await panel.syncInstalled();
   assert.equal(failure, '账号已切换');
-  assert.equal(panel.skill, '');
+  assert.equal(panel.drafts.A?.skill, undefined);
   assert.equal(panel.capabilities, null);
   assert.equal(panel.connected, false);
   assert.equal(closed, true);
@@ -1351,7 +1351,7 @@ function nativeHost(executeOperations) {
   const source = fs.readFileSync(new URL('../src/doubao-code.ts', import.meta.url), 'utf8');
   const code = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
   vm.runInNewContext(code, {
-    figma, __html__: '', exports: {}, setTimeout, clearTimeout,
+    figma, __html__: '', exports: {}, setTimeout, clearTimeout, Uint8Array,
     require: name => name === './doubao-operations' ? { executeOperations } : { CANVAS_PROTOCOL: 1 },
   });
   return { figma, calls, sent, node };
@@ -1382,6 +1382,55 @@ test('node navigation distinguishes a different file and a deleted target', asyn
   await figma.ui.onmessage({ type: 'open-node', fileKey: figma.fileKey, nodeId: node.id });
   assert.equal(figma.currentPage.selection[0], node);
   assert.deepEqual(calls.slice(1).map(call => call[0]), ['page', 'zoom']);
+});
+
+test('placing an image is idempotent per file, chat and digest, including after navigation or a lost receipt', async () => {
+  const { figma, sent, calls } = nativeHost();
+  const page = figma.currentPage;
+  const nodes = new Map();
+  figma.viewport.center = { x: 800, y: 400 };
+  figma.getNodeByIdAsync = async id => nodes.get(id);
+  figma.setCurrentPageAsync = async target => { figma.currentPage = target; };
+  figma.createImage = () => ({ hash: 'hash', getSizeAsync: async () => ({ width: 200, height: 100 }) });
+  figma.createRectangle = () => {
+    const id = '1:' + (nodes.size + 1);
+    const node = { id, type: 'RECTANGLE', parent: figma.currentPage, resize(width, height) { Object.assign(this, { width, height }); } };
+    nodes.set(id, node);
+    return node;
+  };
+  const request = {
+    type: 'place-image', action: 'place', fileKey: figma.fileKey, requestId: 'a'.repeat(36),
+    chatId: 'b'.repeat(36), assetId: 'c'.repeat(64), name: 'preview.png', bytes: new Uint8Array([1, 2, 3]),
+  };
+  const send = async fields => {
+    await figma.ui.onmessage({ ...request, ...fields });
+    return sent.at(-1);
+  };
+  assert.equal((await send({ action: 'lookup' })).existing, false);
+  assert.equal(nodes.size, 0);
+  await Promise.all([send({}), send({})]);
+  assert.deepEqual(sent.slice(-2).map(response => response.existing), [false, true]);
+  const original = nodes.get('1:1');
+  assert.equal(nodes.size, 1);
+  assert.equal(original.fills[0].imageHash, 'hash');
+  assert.deepEqual([original.x, original.y, original.width, original.height], [700, 350, 200, 100]);
+  figma.currentPage = { id: '2:1', type: 'PAGE' };
+  assert.equal((await send({ action: 'locate', bytes: undefined })).existing, true);
+  assert.equal(figma.currentPage, page);
+  assert.equal(page.selection[0], original);
+  assert.equal(calls.at(-1)[1], original);
+  original.removed = true;
+  assert.equal((await send({ action: 'locate', bytes: undefined })).missing, true);
+  assert.equal(nodes.size, 1);
+  assert.equal((await send({})).existing, false);
+  assert.equal((await send({ assetId: 'd'.repeat(64) })).existing, false);
+  assert.equal((await send({ chatId: 'a'.repeat(36) })).existing, false);
+  assert.equal(nodes.size, 4);
+  assert.match((await send({ fileKey: 'other' })).error, /目标文件/);
+  figma.createRectangle = () => { throw Error('read only'); };
+  assert.match((await send({ assetId: 'e'.repeat(64) })).error, /画布权限/);
+  assert.equal((await send({ assetId: 'e'.repeat(64), action: 'lookup' })).existing, false);
+  assert.equal(nodes.size, 4);
 });
 
 test('a compact native receipt preserves its named deliverables for retries', async () => {
@@ -1439,4 +1488,17 @@ test('first verified connection checks knowledge immediately without waiting for
   panel.ws.message({type:'ready'});
   await settled();
   assert.equal(calls.length,1);assert.equal(calls[0].scoped,true);assert.deepEqual(Object.keys(calls[0].body),[]);
+});
+
+test('favorites survive a host restart independently of connection changes', async () => {
+  const { figma, sent } = nativeHost();
+  figma.currentPage.selection = [];
+  await figma.ui.onmessage({ type: 'save-favorites', names: ['poster', 'avatar'] });
+  await figma.ui.onmessage({ type: 'save-config', token: '', chatId: '' });
+  await figma.ui.onmessage({ type: 'init', requestId: 'reload' });
+  assert.equal(sent.at(-1).type, 'init');
+  assert.deepEqual([...sent.at(-1).favorites], ['poster', 'avatar']);
+  await figma.ui.onmessage({ type: 'save-favorites', names: [] });
+  await figma.ui.onmessage({ type: 'init', requestId: 'reload2' });
+  assert.equal(sent.at(-1).favorites.length, 0);
 });

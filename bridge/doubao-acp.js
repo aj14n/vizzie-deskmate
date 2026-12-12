@@ -106,7 +106,7 @@ export class DoubaoACP extends EventEmitter {
   load(sessionId, cwd, mcpServers = []) { return this.request('session/load', { sessionId, cwd, mcpServers }, this.sessionSetupTimeoutMs); }
   configure(sessionId, configId, value) { return this.request('session/set_config_option', { sessionId, configId, value }); }
   prompt(sessionId, text, attachments = []) {
-    return this.request('session/prompt', { sessionId, prompt: [{ type: 'text', text }, ...attachments] }, 0);
+    return this.request('session/prompt', { sessionId, prompt: text.trim() ? [{ type: 'text', text }, ...attachments] : attachments }, 0);
   }
   cancel(sessionId) { this.send({ method: 'session/cancel', params: { sessionId } }); }
   fail(error) {

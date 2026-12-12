@@ -22,7 +22,8 @@ export function readElicitation(message, schema) {
     const minLength = Number.isSafeInteger(property.minLength) ? property.minLength : 0;
     if (minLength < 0 || maxLength < minLength) return null;
     fields.set(key, { key, title: label(property.title, key), description: label(property.description),
-      required: required.includes(key), options, minLength, maxLength });
+      required: required.includes(key), options, minLength, maxLength,
+      ...(options?.some(choice => choice.value === property.default) ? { default: property.default } : {}) });
   }
   if (!fields.size || fields.size > 16 || required.some(key => !fields.has(key))) return null;
   for (const field of fields.values()) {

@@ -85,12 +85,14 @@ test('ACP sends exact user text with only the provided attachment blocks',async(
   const attachment={type:'resource_link',uri:'file:///workspace/brief.txt',name:'brief.txt',mimeType:'text/plain'};
   const first=client.prompt('native-session',text);
   const second=client.prompt('native-session',text,[attachment]);
+  const third=client.prompt('native-session','',[attachment]);
   assert.deepEqual(sent.map(({params})=>params.prompt),[
     [{type:'text',text}],
     [{type:'text',text},attachment],
+    [attachment],
   ]);
   client.consume(Buffer.from(sent.map(({id})=>JSON.stringify({id,result:{stopReason:'end_turn'}})).join('\n')+'\n'));
-  await Promise.all([first,second]);
+  await Promise.all([first,second,third]);
 });
 
 test('closing ACP terminates an owned process that ignores EOF and graceful exit',{timeout:6500},async()=>{
