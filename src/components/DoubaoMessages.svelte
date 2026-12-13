@@ -120,8 +120,7 @@
             available={synchronized && interactionTurnActive && !stopping} onanswer={answerQuestion} />
         {/each}
         {#if live && !reply.body.length && !steps.length && !permissions.length && !reply.questions.length}
-          <div class="vd-thinking"><div class="vd-thinking-ticker"><em>正在处理…</em></div></div>
-          <div class="vd-thinking-skel" aria-hidden="true"><i></i><i></i><i></i></div>
+          <div class="vd-thinking">正在处理…</div>
         {/if}
         {#each reply.body as message (message.id)}
           <DoubaoText text={message.text} {openNode} rich
@@ -177,5 +176,4 @@
   .vd-msg-user-wrap, .vd-msg-assistant { flex: none; min-width: 0; }
   .user-text { white-space: pre-wrap; }
   .attention { color: var(--vd-danger); }
-  .vd-thinking-ticker { animation: none; }
 </style>
