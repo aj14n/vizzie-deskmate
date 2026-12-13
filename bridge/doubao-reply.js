@@ -268,7 +268,11 @@ function collectTurns(history, currentState) {
       if (kind === 'finished' || terminalStates.has(data.state) && !turn.finished) {
         turn.done = true;
         turn.terminalState = data.state;
-        if (kind === 'finished') { turn.finished = true; turn.finishedAt = event.at; }
+        if (kind === 'finished') {
+          turn.finished = true;
+          turn.finishedAt = event.at;
+          turn.stopReason = data.stopReason;
+        }
       }
       // The revocation warning also fires for reads and cannot override a recovered receipt.
       const warning = data.canvasOutcome === 'unknown' ? '' : noticeLabel(data.warning);
@@ -293,10 +297,30 @@ function collectTurns(history, currentState) {
   return turns;
 }
 
-function turnOutcome({ requestId, done, terminalState, finished, hasUser, started, promptActivity, calls }) {
+function replyBoundary(turn, answers) {
+  const { lastStart, lastWork } = turn;
+  if (turn.terminalState !== 'done' || answers.some(row => row.updated > lastWork)) return lastWork;
+  // A successful tool can report completion just after the final reply starts.
+  // Failed or unconfirmed work cannot promote earlier progress to a final reply.
+  const tools = [...turn.tools.values()].filter(tool => tool.updated >= lastStart);
+  const calls = [...turn.calls.values()].filter(call => (call.finished ?? call.seq) >= lastStart);
+  if (tools.some(tool => tool.status !== 'completed') || calls.some(call => !call.result)) return lastWork;
+  return tools.some(tool => tool.updated === lastWork) || calls.some(call => call.finished === lastWork)
+    ? lastStart : lastWork;
+}
+
+function turnOutcome(turn) {
+  const { requestId, done, terminalState, stopReason, finished, hasUser, started, promptActivity, calls } = turn;
   if (!done) return { requestId, reply: null, canvas: null };
   let reply;
-  if (terminalState === 'done' || terminalState === 'cancelled') reply = terminalState;
+  if (terminalState === 'cancelled') reply = terminalState;
+  else if (stopReason === 'max_tokens' || stopReason === 'max_turn_requests') reply = 'incomplete';
+  else if (stopReason === 'refusal') reply = 'refused';
+  else if (terminalState === 'done' && stopReason === 'end_turn') {
+    const answers = [...turn.answers.values()];
+    const boundary = replyBoundary(turn, answers);
+    reply = answers.some(row => row.updated > boundary && row.text.trim()) ? 'done' : 'missing_reply';
+  } else if (terminalState === 'done' && !stopReason) reply = 'done'; // Older history lacked the native stop reason.
   else if (started || promptActivity) reply = 'missing_reply';
   // The connector records `started` before dispatch. A restart snapshot alone
   // is not evidence of a confirmed failure in session preparation.
@@ -362,9 +386,7 @@ function presentTurn(turn, files) {
   const workInProgress = !done && (steps.some(step => step.role === 'tool' && runningToolStates.has(step.status))
     || [...turn.permissions.values()].some(step => !step.resolution)
     || [...turn.questions.values()].some(question => !question.resolution) || !lastWork && turn.planning);
-  // A tool's terminal notification can arrive just after the reply starts.
-  const boundary = turn.terminalState === 'done' && !answerRows.some(row => row.updated > lastWork)
-    ? turn.lastStart : lastWork;
+  const boundary = replyBoundary(turn, answerRows);
   for (const row of answerRows) {
     if (workInProgress || row.updated <= boundary) {
       const { text } = replyText(row.text, { imagePaths, imageNames });

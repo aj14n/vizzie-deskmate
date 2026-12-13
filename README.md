@@ -58,7 +58,10 @@ npm run build              # Build Figma plugin (public-doubao/code.js & public-
 npm test                   # Run unit tests (node --test)
 npm run check              # Build + test
 npm run package:connector  # Package connector release archive
+npm run figma:dev          # Build an isolated local panel for that archive
 ```
+
+For local testing, import `output/figma-dev/manifest.json` in Figma Desktop. The dev panel uses a separate plugin ID, private plugin API and port 4332. Rebuild it after changing the connector ZIP. Its setup instructions include a local path. Keep the panel private. See [development options](docs/guide.md#vd-dev) for external team settings and local installers.
 
 To build with your own published or organization Figma Plugin ID without modifying `public/manifest.json`, set `VIZZIE_PLUGIN_ID=<your-plugin-id>` (and optionally `VIZZIE_ENABLE_PRIVATE_PLUGIN_API=1` if your organization plugin uses Figma private APIs).
 
@@ -137,11 +140,14 @@ Figma 桌面版插件（Svelte UI + Figma 沙箱）
 
 ```bash
 npm ci
-npm run build              # 构建 Figma 插件（生成 public/code.js 与 public/index.html）
+npm run build              # 构建 Figma 插件（生成 public-doubao/code.js 与 public-doubao/index.html）
 npm test                   # 运行单元测试（node --test）
 npm run check              # 执行构建与全部测试
 npm run package:connector  # 打包本地连接器发行归档
+npm run figma:dev          # 基于上述归档生成独立开发插件
 ```
+
+在 Figma 桌面版导入 `output/figma-dev/manifest.json` 即可在本机验收。开发版有独立 ID、端口和数据目录。更换连接器安装包后请重建开发版。开发面板含本机路径，仅限本地使用。参见[开发版安装与团队配置](docs/guide.md#vd-dev)。
 
 如需绑定你自己的已发布或组织版 Figma 插件 ID 而无需修改 `public/manifest.json`，可在构建时传入 `VIZZIE_PLUGIN_ID=<your-plugin-id>`（若组织插件需启用 Figma 私有 API，可一并设置 `VIZZIE_ENABLE_PRIVATE_PLUGIN_API=1`）。
 

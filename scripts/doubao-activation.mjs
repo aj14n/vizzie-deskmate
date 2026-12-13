@@ -150,7 +150,7 @@ export async function activateInstallation({
   const staging = await fs.mkdtemp(path.join(base, '.activation-'));
   const changes = [], entries = [];
   let preparedRuntime;
-  let switching = false;
+  let switching = false, installing = false;
   let restoreFailed = false;
   try {
     await fs.mkdir(figma, {recursive:true, mode:0o700});
@@ -208,6 +208,7 @@ export async function activateInstallation({
         if (change.staged) await fs.rename(change.staged, change.target);
       }
     }
+    installing = true;
     const result = await service('install', {
       ...opts, releaseDirectory:next.release, expectedVersion:next.version, onWaiting:waiting,
       onSwitch: switching ? undefined : switchingStarted,
@@ -216,7 +217,9 @@ export async function activateInstallation({
     return result;
   } catch (error) {
     try {
-      if (switching && previous && keepUninstalled) await service('uninstall', opts);
+      // A first install can register an auto-restarting service before health checks fail.
+      // Remove that registration before rolling back its entry point.
+      if (switching && (previous ? keepUninstalled : installing)) await service('uninstall', opts);
       if (switching) await restoreFiles(base, staging, entries);
       if (switching) await restoreRuntime(next.data, oldRuntime);
       if (switching && previous) {

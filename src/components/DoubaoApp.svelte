@@ -22,7 +22,7 @@
   import { downloadMigrationHelper } from '../doubao-migration.js';
   import { fetchCatalog, hasNewerRelease, parseConnectorCatalog, releaseFeed } from '../doubao-updates.js';
   import { readTeamConfig } from '../doubao-team-config.js';
-  import { PLUGIN_ID } from '../doubao-plugin-config.js';
+  import { PLUGIN_ID, CONNECTOR_PORT } from '../doubao-plugin-config.js';
 
   type View = 'setup' | 'chat' | 'skills' | 'settings';
   type Popover = 'selection' | 'run' | 'skills';
@@ -36,7 +36,7 @@
   type TeamSkill = { name: string; displayName?: string; available: boolean; verified: boolean; packageHash?: string };
 
   const pluginName = 'Vizzie Deskmate Local 设计同桌';
-  const base = 'http://localhost:4322';
+  const base = `http://localhost:${CONNECTOR_PORT}`;
   const teamConfig = readTeamConfig(document);
   const syncReadTimeout = 5000;
   const activeStates = ['connecting', 'running', 'waiting_permission', 'waiting_input', 'cancelling', 'finishing'];
@@ -48,6 +48,7 @@
   const replyLabels: Record<string, string> = {
     done: '已结束', cancelled: '已停止', not_sent: '消息未发送',
     missing_reply: '未收到最终回复', unknown: '本轮结果未知',
+    incomplete: '回复未完成', refused: '豆包未接受这项请求',
   };
   function canvasStatusLabel(canvas?: string | null) {
     return canvas === 'verified' || canvas === 'mixed' ? '画布已修改' : '';
@@ -619,7 +620,7 @@
     const pairing = token;
     receiptLookup = undefined;
     socket?.close();
-    const ws = new WebSocket('ws://localhost:4322/events');
+    const ws = new WebSocket(`ws://localhost:${CONNECTOR_PORT}/events`);
     socket = ws;
     const isCurrent = () => !disposed && ws === socket && generation === socketGeneration && pairing === token;
     ws.onopen = () => { if (isCurrent()) ws.send(JSON.stringify({ type: 'hello', token: pairing })); };

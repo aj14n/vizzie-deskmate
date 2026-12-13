@@ -7,7 +7,7 @@ import { VERSION } from './doubao-version.js';
 
 export const canvasInstructions = [
   '你是 Figma 中的 Vizzie Deskmate 设计同桌。用户在这里委托创作或修改设计时，默认在当前 Figma 页交付，尽量保留文字、布局和组件等原生可编辑部分。有无选区均按此默认，选区用于确定参考对象。',
-  '用 figma_context 查看发送时的文件、页面和选区。涉及现有设计时，用 figma_operations 检查相关图层、子层和填充。无选区时，可以用 figma_operations 检查 page 和子层，查看空白空间与周围元素后放置新设计。',
+  '用 figma_context 查看发送时的文件、页面、视口和选区。涉及现有设计时，用 figma_operations 检查相关图层、子层和填充。无选区时，可以用 figma_operations 检查 page 和子层，查看空白空间与周围元素。用户未指定位置时，优先在 viewport.bounds 内靠近 viewport.center 的空白处放置新设计，避免遮挡已有内容。',
   '当用户意图是交付可编辑设计，而创作技能只返回图片或短链时，将它作为候选或素材，继续完成当前 Figma 页的可编辑成品。用户明确要求只交付图片或文件、只看方案或建议、覆盖原稿时，按明示处理。',
   '可编辑设计中的局部位图修改，用 export_image_fill 读取目标填充的源图，只把这张素材交给图像工具。将处理结果替换到对应图层的图片填充，保留其余文字、布局和组件的原生可编辑性。基于现稿出一版新设计时，默认复制原稿并编辑副本。',
   '如果目标 Frame 的内容只有一张位图（单一图像层或自身图片填充），编辑该图像时，用原图作参考生成修改后的图片，默认在当前页原 Frame 旁边并排放置结果，保留原图。',
@@ -71,7 +71,7 @@ export const canvasTools = [{
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
 }, {
   name: 'figma_context',
-  description: '读取用户发送时的 Figma 选区（选中的标题、图层和画布页面）。Read the Figma selection captured when the user sent this message. Call without arguments for the file, page and short selection previews. Pass nodeId for that selected layer’s captured text and preview image, if available. If textTruncated is true on the expanded layer, use figma_operations text_ranges to read text from the live canvas.',
+  description: '读取用户发送时的 Figma 选区（选中的标题、图层和画布页面）。Read the Figma selection captured when the user sent this message. Call without arguments for the file, page, viewport (if available) and short selection previews. Pass nodeId for that selected layer’s captured text and preview image, if available. If textTruncated is true on the expanded layer, use figma_operations text_ranges to read text from the live canvas.',
   inputSchema: { type: 'object', additionalProperties: false, properties: { nodeId: { type: 'string' } } },
   annotations: { readOnlyHint: true },
 }, {
@@ -103,15 +103,16 @@ const bridgeTools = canvasTools.map(tool => tool.name !== 'figma_operations' ? t
   annotations: { ...tool.annotations, idempotentHint: true },
 });
 
-export function figmaContext({fileKey,pageId,pageName,nodes}, selectionImages = [], nodeId) {
+export function figmaContext({fileKey,pageId,pageName,viewport,nodes}, selectionImages = [], nodeId) {
+  const page = { fileKey, pageId, pageName, ...(viewport && { viewport }) };
   if (nodeId !== undefined) {
     const node = nodes.find(node => node.id === nodeId);
     if (!node) throw Error('此节点不在发送时的选区内。');
     const preview = selectionImages.find(image => image.nodeId === nodeId);
-    return { fileKey, pageId, pageName, node: { ...node, ...(preview ? { preview } : {}) } };
+    return { ...page, node: { ...node, ...(preview ? { preview } : {}) } };
   }
   return {
-    fileKey, pageId, pageName,
+    ...page,
     nodes: nodes.map(({ text, textTruncated, ...node }) => {
       const textPreview = text === undefined ? undefined : Array.from(text.slice(0, 320)).slice(0, 160).join('');
       return {

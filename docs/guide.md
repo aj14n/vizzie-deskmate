@@ -45,3 +45,25 @@
 | 安装包校验失败 | 重新获取正式版本。使用手动下载时，保持 ZIP 原样，不要修改其中的文件。 |
 | 提示已恢复之前的连接器 | 可以先继续当前工作，稍后重试。 |
 | 需要进一步修复 | 点「复制修复指令」，将指令粘贴到自己的豆包工作并发送。 |
+
+<a id="vd-dev"></a>
+
+## 本机开发与验收
+
+1. 在仓库根目录运行 `npm ci` 和 `npm run package:connector`，然后运行 `npm run figma:dev`。开发构建直接读取当前源码和本机安装包，无需发布 GitHub Release。
+2. 在 Figma Desktop 选择 Plugins → Development → Import plugin from manifest，导入 `output/figma-dev/manifest.json`。运行「VD Dev · 自动连接」，在有编辑权限的测试文件中按首次安装流程连接。
+3. 修改面板后重新运行开发构建。修改连接器后，先重打本机安装包，再重建面板。已有同版本连接器会复用原安装，需要验证同版本的新代码时，请使用干净的开发环境。
+
+开发版使用独立插件 ID `vizzie-deskmate-dev`，开启 `enablePrivatePluginApi`，通过 `localhost:4332` 连接。开发版维护时短暂占用 4333，正式版使用 4322 和 4323。安装器使用服务标识 `com.vizzie.deskmate.doubao.dev-4332`。macOS 安装目录为 `~/Library/Application Support/Vizzie Deskmate Dev/4332`，Windows 为 `%LOCALAPPDATA%\Vizzie Deskmate Dev\4332`，会话和授权存放在其 `data` 子目录。豆包账号及豆包原生插件仍随当前用户共享。
+
+可选参数示例
+
+```bash
+npm run figma:dev -- --archive "/path/to/local.zip" --team-config "/path/to/team.json"
+```
+
+- `--archive` 选择可信的本机连接器 ZIP，支持普通版、当前平台准备包和团队包。默认读取 `dist-doubao` 中当前版本的普通版。构建时核对同目录下的 `<文件名>.sha256` 或 `SHA256SUMS`，复制出来的指令也会要求解压前校验。仅使用自己构建或已确认来源的安装包。
+- `--team-config` 从仓库外读取团队 JSON，如 `{"skillPackage":"example","installUrl":"https://example.org/install"}`。如需版本下限，可加 `minimumSkillVersion`。使用内置团队服务的安装包时，技能包标识和安装入口需一致。团队配置本身不会提供知识包文件。
+- 如需复用已有开发入口，可传 `--plugin-id vizzie-deskmate-dev-example --output figma-dev-example`。输出目录为 `output/figma-dev-example`，服务和数据仍使用开发版的 4332 环境。
+
+开发面板及准备指令包含本机路径和可选团队配置，仅供本机验收。正式插件和连接器请从通用构建入口单独生成。

@@ -41,6 +41,9 @@ async function selection(includePreview = false) {
   }
   const nodes = selected.slice(0, 12);
   return { fileName: figma.root?.name || '', fileKey: figma.fileKey || '', pageId: page.id, pageName: page.name,
+    ...(includePreview && figma.viewport?.center && { viewport: {
+      center: figma.viewport.center, bounds: figma.viewport.bounds, zoom: figma.viewport.zoom,
+    } }),
     total: selected.length,
     nodes: await Promise.all(nodes.map(async (node, index) => {
       let previewDataUrl: string | undefined;

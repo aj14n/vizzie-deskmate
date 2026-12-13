@@ -8,6 +8,7 @@ import { EventEmitter, once } from 'node:events';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 import http from 'node:http';
 import net from 'node:net';
 import { WebSocket } from 'ws';
@@ -171,6 +172,153 @@ test('two chats submit independently; duplicate requests do not replay; cancel i
   const sa=b.store.get(a.id).sessionId,sc=b.store.get(c.id).sessionId;assert.notEqual(sa,sc);assert.notEqual(b.store.get(a.id).cwd,b.store.get(c.id).cwd);
   await request(`/chats/${a.id}/cancel`,{});await until(()=>b.store.get(a.id).state==='cancelled');assert.equal(b.store.get(c.id).state,'running');fake.pending.get(sc)({stopReason:'end_turn'});await until(()=>b.store.get(c.id).state==='done');
   assert.equal(fake.prompts.length,2);assert.equal(fake.prompts[0].text,input.prompt);assert.deepEqual(fake.prompts[0].blocks,[]);
+});
+
+test('only active turn progress refreshes the idle deadline, which pauses while the user must respond', async t => {
+  const { b, request, fake } = await fixture(t, { promptIdleTimeoutMs: 250 });
+  const chat = b.store.create(), input = body();
+  const route = '/chats/' + chat.id;
+  await request(route + '/turn', input);
+  await until(() => fake.prompts.length === 1);
+  const { process, id: sessionId } = fake.prompts[0];
+  const progress = (sessionId, sessionUpdate) => process.emit('notification', {
+    method: 'session/update', params: { sessionId, update: { sessionUpdate } },
+  });
+  for (let i = 0; i < 4; i++) {
+    await delay(90);
+    progress(sessionId, 'agent_thought_chunk');
+    assert.equal(chat.state, 'running');
+  }
+  assert.ok(!chat.events.some(e => e.data.sessionUpdate === 'agent_thought_chunk'));
+  process.emit('request', { id: 100, method: 'session/request_permission', params: {
+    sessionId, toolCall: { title: 'Read the selection' }, options: [{ optionId: 'allow_once' }],
+  } });
+  const permission = chat.events.at(-1);
+  process.emit('request', { id: 101, method: 'elicitation/create', params: {
+    sessionId, mode: 'form', message: 'Question',
+    requestedSchema: { type: 'object', properties: {
+      name: { type: 'string', title: 'Name' },
+    } },
+  } });
+  const question = chat.events.at(-1);
+  assert.equal(question.kind, 'question');
+  await delay(310);
+  assert.equal(chat.state, 'waiting_input');
+  assert.equal((await request(route + '/answer', { id: question.data.id, action: 'decline' })).status, 200);
+  await delay(310);
+  assert.equal(chat.state, 'waiting_permission');
+  assert.equal((await request(route + '/permission', { id: permission.data.id, optionId: 'allow_once' })).status, 200);
+  assert.equal(chat.events.find(e => e.kind === 'permission_resolved').data.optionId, 'allow_once');
+  const noise = setInterval(() => {
+    progress('different-session', 'agent_message_chunk');
+    progress(sessionId, 'available_commands_update');
+  }, 40);
+  t.after(() => clearInterval(noise));
+  await until(() => chat.state === 'failed');
+  assert.match(chat.events.at(-1).data.error, /长时间未返回进度/);
+  assert.ok(process.closed);
+  assert.equal((await request(route + '/turn', input)).status, 200);
+  assert.equal(fake.prompts.length, 1);
+});
+
+test('repeated unacknowledged cancellations stop the task once without blocking its next turn', async t => {
+  const { b, request, fake } = await fixture(t, { cancelGraceMs: 150 });
+  const chat = b.store.create(), route = '/chats/' + chat.id;
+  await request(route + '/turn', body());
+  await until(() => fake.prompts.length === 1);
+  let cancels = 0;
+  const first = fake.prompts[0].process;
+  first.cancel = () => { cancels++; };
+  for (let i = 0; i < 2; i++) assert.equal((await request(route + '/cancel', {})).status, 202);
+  await until(() => chat.state === 'interrupted');
+  assert.equal(cancels, 1);
+  assert.match(chat.events.at(-1).data.error, /未确认停止/);
+  assert.ok(first.closed);
+  assert.equal((await request(route + '/turn', body())).status, 202);
+  await until(() => fake.prompts.length === 2);
+  assert.equal(chat.events.filter(e => e.kind === 'finished').length, 1);
+});
+
+test('a native disconnect interrupts an unresolved prompt and rejects late results without a replay', async t => {
+  const { b, request, fake } = await fixture(t);
+  const chat = b.store.create(), input = body(), route = '/chats/' + chat.id;
+  let finish;
+  fake.onPrompt = () => new Promise(resolve => { finish = resolve; });
+  await request(route + '/turn', input);
+  await until(() => !!finish);
+  fake.prompts[0].process.emit('disconnect', Error('Agent disconnected'));
+  await until(() => chat.state === 'interrupted');
+  finish({ stopReason: 'end_turn' });
+  assert.equal((await request(route + '/turn', input)).status, 200);
+  assert.equal(chat.state, 'interrupted');
+  assert.equal(fake.prompts.length, 1);
+  assert.equal(chat.events.filter(e => e.kind === 'finished').length, 1);
+});
+
+test('only an explicit native completion is reported as done', async t => {
+  const { b, request, fake } = await fixture(t);
+  const chat = b.store.create(), route = '/chats/' + chat.id;
+  for (const stopReason of ['max_tokens', 'max_turn_requests', 'refusal', undefined]) {
+    fake.onPrompt = async () => stopReason && { stopReason };
+    await request(route + '/turn', body());
+    await until(() => chat.state === 'failed');
+    assert.equal(chat.events.at(-1).data.stopReason, stopReason);
+    assert.ok(chat.events.at(-1).data.error);
+  }
+});
+
+test('an interrupted request retains its idempotency key and reports interruption after restart', async t => {
+  const first = await fixture(t);
+  const chat = first.b.store.create(), input = body(), route = '/chats/' + chat.id + '/turn';
+  await first.request(route, input);
+  await until(() => first.fake.prompts.length === 1);
+  const paused = structuredClone(chat);
+  await first.close();
+  first.b.store.save(paused);
+  const restarted = await fixture(t, { root: first.root });
+  const repeated = await restarted.request(route, input);
+  assert.equal(repeated.status, 200);
+  assert.equal((await repeated.json()).state, 'interrupted');
+  assert.equal(restarted.fake.prompts.length, 0);
+  assert.equal((await restarted.request(route, { ...input, prompt: 'different' })).status, 409);
+});
+
+test('concurrent authenticated reconnects share discovery recovery without replaying a cancelled task', async t => {
+  const { b, request, fake, url } = await fixture(t);
+  const first = b.client;
+  first.emit('disconnect', Error('Discovery exited'));
+  assert.equal((await (await fetch(url + '/health')).json()).connected, false);
+  assert.equal((await fetch(url + '/capabilities')).status, 401);
+  assert.equal(fake.registrations.length, 1);
+  let release;
+  fake.onRegister = () => new Promise(resolve => { release = resolve; });
+  const chat = b.store.create(), route = '/chats/' + chat.id;
+  await request(route + '/turn', body());
+  await until(() => !!release);
+  const reconnect = request('/capabilities');
+  await request(route + '/cancel', {});
+  await until(() => chat.state === 'cancelled');
+  release();
+  assert.equal((await (await reconnect).json()).connected, true);
+  assert.notEqual(b.client, first);
+  assert.equal(fake.registrations.length, 2);
+  assert.equal(fake.prompts.length, 0);
+});
+
+test('a failed discovery candidate backs off until a manual refresh recovers the bridge', async t => {
+  const { b, request, fake, url } = await fixture(t);
+  const previous = b.client;
+  previous.emit('disconnect', Error('Discovery failed'));
+  fake.onRegister = ({ process }) => process.emit('disconnect', Error('candidate exited before initialization'));
+  assert.equal((await request('/capabilities')).status, 400);
+  assert.equal((await (await request('/capabilities')).json()).connected, false);
+  assert.equal((await (await fetch(url + '/health')).json()).connected, false);
+  assert.equal(fake.registrations.length, 2);
+  assert.equal(b.client, previous);
+  assert.ok(fake.registrations.at(-1).process.closed);
+  fake.onRegister = undefined;
+  assert.equal((await (await request('/refresh', {})).json()).connected, true);
+  assert.notEqual(b.client, previous);
 });
 
 test('unselected design requests get the current-page delivery contract through session instructions', async t => {

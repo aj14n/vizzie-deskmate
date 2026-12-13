@@ -32,7 +32,7 @@ function view(overrides = {}) {
   let finish, sent;
   const requestSent = new Promise(resolve => sent = resolve);
   const context = vm.createContext({
-    chatId: 'A', view: 'chat',
+    CONNECTOR_PORT: 4322, chatId: 'A', view: 'chat',
     drafts: { A: { prompt: 'task', attachments: [] }, B: { prompt: '', attachments: [] } },
     model: 'sol', effort: 'medium', skill: '', savedPermissionMode: 'ask_always',
     capabilities: { models: [], preferred: { model: 'sol', effort: 'medium' } },

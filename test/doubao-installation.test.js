@@ -426,6 +426,37 @@ async function registerFixture(record) {
   }));
 }
 
+test('a failed first start unregisters the service before removing its entry point', async t => {
+  const { activateInstallation } = await import('../scripts/doubao-activation.mjs');
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-first-start-'));
+  t.after(() => fs.rm(base, { recursive: true, force: true }));
+  const next = { release: path.join(base, 'new'), data: path.join(base, 'data'), port: 41234,
+    label: 'com.vizzie.deskmate.doubao.test', binary: path.join(base, 'cli'), version: '0.2.20' };
+  const panel = path.join(next.release, 'public-doubao');
+  await fs.mkdir(panel, { recursive: true });
+  for (const file of ['code.js', 'index.html', 'manifest.json']) await fs.writeFile(path.join(panel, file), file);
+  const actions = [];
+  const marker = path.join(base, 'installation.json');
+  const service = async (action, opts) => {
+    actions.push(action);
+    await opts.onSwitch?.();
+    if (action === 'install') throw Error('health check failed');
+    if (action === 'uninstall') {
+      assert.equal(opts.label, next.label);
+      assert.equal(JSON.parse(await fs.readFile(marker)).release, next.release);
+    }
+  };
+  const options = { base, previous: null, next, prepareRuntime: async () => {} };
+  await assert.rejects(activateInstallation(options, service), /health check failed/);
+  assert.deepEqual(actions, ['stop', 'install', 'uninstall']);
+  await assert.rejects(fs.stat(marker), { code: 'ENOENT' });
+  actions.length = 0;
+  await assert.rejects(activateInstallation({ ...options, prepareRuntime: async () => ({
+    activate() { throw Error('runtime failed'); },
+  }) }, service), /runtime failed/);
+  assert.deepEqual(actions, ['stop']);
+});
+
 test('a failed connector activation restores the previous service, pointers, development panel and Python marker', async t => {
   const { activateInstallation } = await import('../scripts/doubao-activation.mjs');
   const base = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-switch-'));

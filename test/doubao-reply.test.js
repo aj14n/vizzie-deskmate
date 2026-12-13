@@ -116,6 +116,62 @@ test('a verified batch without named deliverables survives loss of the final rep
   assert.deepEqual(latestTurnOutcome(t.history, 'failed'), turn.outcome);
 });
 
+test('a refusal is distinct from a missing final answer or a response limit', () => {
+  const t = transcript();
+  t.user('Inspect this file');
+  t.append('started', {});
+  t.append('finished', { state: 'failed', stopReason: 'refusal' });
+  assert.equal(latestTurnOutcome(t.history, 'failed').reply, 'refused');
+  assert.equal(t.view('failed')[0].outcome.reply, 'refused');
+});
+
+test('an empty native end and an explicitly truncated reply do not claim completion', () => {
+  const t = transcript();
+  t.user('Inspect this file');
+  t.append('started', {});
+  t.answer('  ', 'empty');
+  t.append('finished', { state: 'done', stopReason: 'end_turn' });
+  assert.equal(t.view('done')[0].outcome.reply, 'missing_reply');
+
+  t.next('turn-b');
+  t.user('Create a layer and export a file');
+  t.append('started', {});
+  t.start('write', true);
+  t.end('write', { deliverables: [{ fileKey: 'file', nodeId: '1:2', name: 'Created layer' }] });
+  t.append('file', { path: '/tmp/report.md', name: 'report.md' });
+  t.answer('Partial answer', 'partial');
+  t.append('finished', { state: 'failed', stopReason: 'max_tokens' });
+  const [, truncated] = t.view('failed');
+  assert.deepEqual(truncated.outcome, { requestId: 'turn-b', reply: 'incomplete', canvas: 'verified' });
+  assert.deepEqual(texts(truncated.body), ['Partial answer']);
+  assert.equal(truncated.fileReferences[0]?.name, 'report.md');
+  assert.deepEqual(latestTurnOutcome(t.history, 'failed'), truncated.outcome);
+});
+
+test('a failed or unconfirmed trailing tool keeps early text in progress and retains verified outputs', () => {
+  for (const canvasUnconfirmed of [false, true]) {
+    const t = transcript();
+    const deliverable = { fileKey, nodeId: '1:2', name: 'Button' };
+    t.user('创建并更新 Button 组件');
+    t.start('create', true);
+    t.end('create', { deliverables: [deliverable] });
+    t.tool('update', '更新组件', 'in_progress');
+    if (canvasUnconfirmed) t.start('canvas-update', true);
+    t.answer('正在更新，请稍等。', 'progress');
+    if (canvasUnconfirmed) t.append('canvas_finished', { callId: 'canvas-update', state: 'unknown' });
+    t.tool('update', '', canvasUnconfirmed ? 'completed' : 'failed');
+    t.append('finished', { state: 'done', stopReason: 'end_turn' });
+
+    const [turn] = t.view('done');
+    assert.equal(turn.outcome.reply, 'missing_reply');
+    assert.deepEqual(latestTurnOutcome(t.history, 'done'), turn.outcome);
+    assert.deepEqual(turn.body, []);
+    assert.deepEqual(texts(turn.steps.filter(step => step.role === 'progress')), ['正在更新，请稍等。']);
+    assert.deepEqual(turn.canvas.primary, [deliverable]);
+    assert.equal(turn.outcome.canvas, canvasUnconfirmed ? 'mixed' : 'verified');
+  }
+});
+
 test('readonly receipts, including lost receipts, do not imply or verify a canvas write', () => {
   const t = transcript();
   const apparentOutput = { fileKey, nodeId: '1:2', name: 'Read only' };
@@ -250,7 +306,8 @@ test('a trailing tool result does not remove final text and failed or interrupte
   t.tool('a', 'Read canvas', 'in_progress');
   t.answer('The inspection is complete.', 'final');
   t.tool('a', '', 'completed');
-  t.finish('done');
+  t.append('finished', { state: 'done', stopReason: 'end_turn' });
+  assert.equal(t.view('done')[0].outcome.reply, 'done');
   assert.deepEqual(texts(t.view('done')[0].body), ['The inspection is complete.']);
 
   t.next('turn-b');

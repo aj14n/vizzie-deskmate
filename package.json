@@ -12,6 +12,7 @@
     "build": "node scripts/build.js",
     "build:doubao": "npm run build",
     "bridge:doubao": "node bridge/doubao-server.js",
+    "figma:dev": "node scripts/build.js --dev",
     "figma:prepare": "node scripts/figma-prepare.mjs",
     "check": "npm run build && npm run test",
     "test": "node --test test/*.test.js",

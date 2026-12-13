@@ -27,6 +27,7 @@ import { readElicitation, validateElicitationAnswer } from './doubao-elicitation
 
 const turnStates = new Set(['running', 'waiting_permission', 'waiting_input']);
 const activeStates = new Set(['connecting', 'cancelling', 'finishing', ...turnStates]);
+const promptActivity = new Set(['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan']);
 const origins = new Set(['null', 'https://www.figma.com', 'https://figma.com']);
 const skillPackageHeader = 'X-Vizzie-Skill-Package';
 const skillPackagePattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -85,6 +86,13 @@ export function validateTurn(body) {
   if(body.selection.total!==undefined&&(!Number.isSafeInteger(body.selection.total)||body.selection.total!==body.selection.nodes.length))throw Error('未能读取完整选区，请重新选择图层再发送。');
   const selection={fileKey:short(body.selection.fileKey,160),pageId:short(body.selection.pageId,120),pageName:short(body.selection.pageName,200),
     nodes:body.selection.nodes.map(n=>({id:short(n.id,120),name:short(n.name,300),type:short(n.type,60),width:n.width,height:n.height,x:n.x,y:n.y,...(typeof n.text==='string'?{text:n.text.slice(0,MAX_TEXT_LENGTH),textTruncated:n.textTruncated===true||n.text.length>MAX_TEXT_LENGTH}:{})}))};
+  if (body.selection.viewport !== undefined) {
+    const { center, bounds, zoom } = body.selection.viewport ?? {};
+    if (![center?.x, center?.y, bounds?.x, bounds?.y, bounds?.width, bounds?.height, zoom].every(Number.isFinite)
+      || bounds.width <= 0 || bounds.height <= 0 || zoom <= 0) throw Error('未能读取当前 Figma 视口，请重新发送。');
+    selection.viewport = { center: { x: center.x, y: center.y },
+      bounds: { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height }, zoom };
+  }
   if(selection.nodes.some(n=>!n.id))throw Error('未能读取选中的图层，请重新选择再发送。');
   if(body.attachments&&(!Array.isArray(body.attachments)||body.attachments.length>8))throw Error('每轮最多 8 个附件。');
   return selection;
@@ -153,7 +161,11 @@ async function attachmentBlocks(chat, attachments, resources) {
   return blocks;
 }
 
-export async function createDoubaoBridge({ root, binary='doubao', port=4322, acpFactory=options=>new DoubaoACP(options), models, identity, discoverTeam=discoverTeamPackage, teamPackageOptions, eventLimit=40000, prewarm=true, prewarmTtlMs=60000 }={}) {
+export async function createDoubaoBridge({ root, binary='doubao', port=4322, acpFactory=options=>new DoubaoACP(options), models, identity, discoverTeam=discoverTeamPackage, teamPackageOptions, eventLimit=40000, prewarm=true, prewarmTtlMs=60000,
+  promptIdleTimeoutMs = 5 * 60_000, cancelGraceMs = 8_000 }={}) {
+  for (const timeout of [promptIdleTimeoutMs, cancelGraceMs]) {
+    if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2 ** 31 - 1) throw Error('豆包任务的等待时间配置无效。');
+  }
   fs.mkdirSync(root,{recursive:true,mode:0o700});
   const tokenFile=path.join(root,'pairing-token');
   let token;
@@ -216,6 +228,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     const belongsToTurn = item => item.chatId === chat.id && item.requestId === chat.requestId;
     chat.state = [...questions.values()].some(belongsToTurn) ? 'waiting_input'
       : [...permissions.values()].some(belongsToTurn) ? 'waiting_permission' : 'running';
+    refreshPromptTimeout(turns.get(chat.id));
     publish(chat, 'state', { state: chat.state });
   }
   function revoke(chat,requestId){
@@ -236,9 +249,31 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       revocations.set(id,{peer,resolve,timer});peer.send(JSON.stringify({type:'revoke_request',revokeId:id,chatId:chat.id,requestId}));
     }))).then(results=>results.every(Boolean));revokedRequests.set(key,promise);return promise;
   }
+  // Pause the inactivity deadline during permission and question prompts.
+  function refreshPromptTimeout(turn) {
+    if (!turn) return;
+    if (!turn.prompted || turn.chat.cancelRequested || turn.chat.state !== 'running') {
+      clearTimeout(turn.idleTimer);
+      turn.idleTimer = undefined;
+      return;
+    }
+    if (turn.idleTimer) return turn.idleTimer.refresh();
+    turn.idleTimer = setTimeout(() => turn.rejectPrompt(
+      Error('豆包长时间未返回进度，本轮已停止。请先核对已有结果再重试。')
+    ), promptIdleTimeoutMs);
+  }
   function cancelNative(chat) {
     const turn=turns.get(chat.id);
-    if(turn?.prompted)try{turn.connection.client.cancel(turn.sessionId);}catch{/* Disconnect handling owns an unavailable backend. */}
+    turn?.stopWaiting?.();
+    if (turn?.prompted) {
+      clearTimeout(turn.idleTimer);
+      if (turn.cancelTimer) return;
+      turn.cancelTimer = setTimeout(() => {
+        turn.disconnected = Error('豆包未确认停止。请先核对已有结果。');
+        turn.rejectPrompt(turn.disconnected);
+      }, cancelGraceMs);
+      try { turn.connection.client.cancel(turn.sessionId); } catch { /* The deadline still closes this connection. */ }
+    }
     else if(turn?.warmSlot)void retireStandby(turn.warmSlot);
     else if(turn)void closeConnection(turn.connection);
   }
@@ -257,11 +292,13 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     const activeRequest=(turn,message)=>!connection.disconnected&&!connection.closing&&isCurrent(turn)&&turn.prompted&&turn.sessionId===message.params?.sessionId&&turnActive(turn.chat,turn.requestId);
     client.on('notification',message=>{
       if(connection.closing||message.method!=='session/update')return;
-      const {sessionId,update}=message.params;
-      if(update.sessionUpdate==='available_commands_update')return;
       // Ignore session/load history and configuration updates before session/prompt.
       const turn=connection.turn;
-      if(!activeRequest(turn,message)||update.sessionUpdate==='agent_thought_chunk')return;
+      if(!activeRequest(turn,message))return;
+      const { update } = message.params;
+      if (!update || update.sessionUpdate === 'available_commands_update') return;
+      if (promptActivity.has(update.sessionUpdate)) refreshPromptTimeout(turn);
+      if (update.sessionUpdate === 'agent_thought_chunk') return;
       publish(turn.chat,'native',update,turn.requestId);
     });
     client.on('request',message=>{
@@ -273,10 +310,12 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         }catch{/* The turn process may have closed since emitting this request. */}
       };
       if(message.method==='fs/read_text_file'){
-        if(activeRequest(turn,message)&&turn.fallback?.instructionPaths.has(message.params.path)){
+        if(!activeRequest(turn,message))return reply('文件不属于本轮附件或工具说明。');
+        refreshPromptTimeout(turn);
+        if(turn.fallback?.instructionPaths.has(message.params.path)){
           return reply(null,{content:turn.fallback.instructions});
         }
-        const assetId=activeRequest(turn,message)&&turn.resources.get(message.params.path);
+        const assetId=turn.resources.get(message.params.path);
         if(!assetId)return reply('文件不属于本轮附件或工具说明。');
         void assetBytes(turn.chat,assetId).then(({bytes})=>{
           if(!activeRequest(turn,message))throw Error('本轮文件访问已结束。');
@@ -298,6 +337,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         const id = randomUUID();
         questions.set(id, { chatId: chat.id, requestId, client, rpcId: message.id, form });
         chat.state = 'waiting_input';
+        refreshPromptTimeout(turn);
         publish(chat, 'question', { id, ...form }, requestId);
         return;
       }
@@ -311,15 +351,17 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       const permissionId=randomUUID();
       permissions.set(permissionId,{client,rpcId:message.id,chatId:chat.id,requestId:turn.requestId,options:message.params.options});
       chat.state='waiting_permission';
+      refreshPromptTimeout(turn);
       publish(chat,'permission',{id:permissionId,tool:message.params.toolCall,options:message.params.options},turn.requestId);
     });
-    client.on('disconnect',error=>{
+    client.on('disconnect',(error = Error('豆包连接已中断。'))=>{
       connection.disconnected=error;
       if(standby?.connection===connection)void retireStandby(standby);
       const turn=connection.turn;
       if(turn?.warmSlot?.connection===connection)void retireStandby(turn.warmSlot);
       if(isCurrent(turn)&&turn.prompted){
         turn.disconnected=error;
+        turn.rejectPrompt(error);
         void revoke(turn.chat,turn.requestId);
       }
     });
@@ -329,23 +371,34 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     connection.turn=turn;
     turn.connection=connection;
   }
-  function attachDiscovery(client){client.on('notification',message=>{
-    if(message.method==='session/update'&&message.params.update.sessionUpdate==='available_commands_update'){
-      commands.set(message.params.sessionId,message.params.update.availableCommands||[]);
-    }
-  });
-  client.on('request',message=>{
-    if(message.method==='session/request_permission')return client.respond(message.id,{outcome:{outcome:'cancelled'}});
-    client.reject(message.id,'此 ACP 方法不可用。');
-  });
-  client.on('disconnect',()=>{if(client===discoveryClient){healthy=false;void invalidatePrewarm();}});}
-  attachDiscovery(discoveryClient);
+  function attachDiscovery(client) {
+    let disconnected = false;
+    client.on('notification', message => {
+      if (!disconnected && message.method === 'session/update' && message.params?.update?.sessionUpdate === 'available_commands_update') {
+        commands.set(message.params.sessionId, message.params.update.availableCommands || []);
+      }
+    });
+    client.on('request', message => {
+      if (message.method === 'session/request_permission') return client.respond(message.id, { outcome: { outcome: 'cancelled' } });
+      client.reject(message.id, '此 ACP 方法不可用。');
+    });
+    client.once('disconnect', () => {
+      disconnected = true;
+      if (client === discoveryClient) {
+        healthy = false;
+        void invalidatePrewarm();
+      }
+    });
+    return () => disconnected;
+  }
+  const initialDisconnected = attachDiscovery(discoveryClient);
   // A dedicated unprompted session refreshes the installed-skill catalog without importing task history.
   let discovery;
   try{
     try{if(knowledge)await bindTeamWorkspace(cwd,await knowledge.installed(),knowledge.paths);}catch{/* Surface a broken knowledge install in capabilities without stopping the connector. */}
     await discoveryClient.start();
     discovery=await discoveryClient.create(cwd);
+    if (initialDisconnected()) throw Error('豆包在初始化期间断开连接，请重试。');
     healthy=true;
   }catch(error){
     await discoveryClient.close();
@@ -359,20 +412,23 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       const installed=await knowledge?.installed();
       if(expected!==undefined && (expected?.version||null)!==(installed?.version||null))return false;
       if(knowledge)await bindTeamWorkspace(cwd,installed,knowledge.paths);
+      if (closing) return false;
       const candidate=acpFactory({binary,cwd,...preferred,sessionSetupTimeoutMs:60_000});
       pendingDiscoveries.add(candidate);
-      attachDiscovery(candidate);let session;
+      const disconnected = attachDiscovery(candidate);
+      let session;
       try{
         await candidate.start();session=await candidate.create(cwd);
         const deadline=Date.now()+15000;
-        while(installed && !installed.skills.every(name=>(commands.get(session.sessionId)||[]).some(c=>c.name===name)) && Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,50));
-        const loaded=commands.get(session.sessionId)||[];
-        if(closing)return false;
-        if(installed && !installed.skills.every(name=>loaded.some(c=>c.name===name)))return false;
+        const loaded = () => !installed || installed.skills.every(name => commands.get(session.sessionId)?.some(c => c.name === name));
+        while (!closing && !disconnected() && !loaded() && Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        if (closing || disconnected() || !loaded()) return false;
         const oldClient=discoveryClient,old=discovery;
         discoveryClient=candidate;discovery=session;healthy=true;
         await oldClient.close();commands.delete(old.sessionId);
-        return true;
+        return !closing && !disconnected();
       }finally{pendingDiscoveries.delete(candidate);if(candidate!==discoveryClient){await candidate.close();if(session)commands.delete(session.sessionId);}}
     });
     discoveryRefresh=operation;return operation;
@@ -388,7 +444,8 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
   async function capabilities(skillPackage, refresh = false) {
     let team = { status: 'unconfigured', packages: [], message: '' };
     try {
-      if (refresh) await refreshDiscovery();
+      if (!healthy) await recoverDiscovery(refresh);
+      else if (refresh) await refreshDiscovery();
       if (skillPackage) {
         await checkAccount();
         team = await teamCatalog(skillPackage);
@@ -405,13 +462,31 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
   async function refreshDiscovery() {
     await checkAccount();
     await invalidatePrewarm();
-    if(knowledge?.switching())return;
-    if(!knowledge){
-      const old=discovery; discovery=await discoveryClient.create(cwd);
+    if(closing || knowledge?.switching())return;
+    if(!knowledge && healthy){
+      const client = discoveryClient;
+      const next = await client.create(cwd);
+      if (!healthy || client !== discoveryClient) { commands.delete(next.sessionId); return; }
+      const old=discovery; discovery=next;
       if(old.sessionId!==discovery.sessionId)commands.delete(old.sessionId);
       return;
     }
-    if(!await reloadDiscovery())throw Error('知识包尚未被豆包加载，请重试刷新。');
+    if(!await reloadDiscovery())throw Error(knowledge ? '知识包尚未被豆包加载，请重试刷新。' : '豆包尚未就绪，请稍后刷新。');
+  }
+  // Only authenticated panel requests and new tasks may restart discovery.
+  // Coalesce simultaneous reconnects and keep /health strictly observational.
+  let recoveringDiscovery, retryDiscoveryAt = 0;
+  async function recoverDiscovery(force = false) {
+    if (recoveringDiscovery) return recoveringDiscovery;
+    if (closing || maintenanceUntil > Date.now() || (!force && Date.now() < retryDiscoveryAt)) return;
+    recoveringDiscovery = refreshDiscovery().catch(error => {
+      if (error.accountIssue) throw error;
+      throw Error('豆包尚未就绪，请确认已登录后刷新。');
+    }).finally(() => {
+      retryDiscoveryAt = healthy ? 0 : Date.now() + 5_000;
+      recoveringDiscovery = undefined;
+    });
+    return recoveringDiscovery;
   }
   function showImage(chat,asset,requestId,source,canvasCallId){
     chat.publishedImages||={};
@@ -777,7 +852,13 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     const {chat,requestId,skillPackage}=turn;
     const checkCancelled=()=>{if(chat.cancelRequested||chat.requestId!==requestId)throw Object.assign(Error('会话准备期间已终止，本轮没有发送给豆包。'),{cancelledBeforePrompt:true});};
     try{
-      if(!healthy)throw Error('豆包连接中断，请重启本地连接程序。');
+      if (!healthy) {
+        const cancelled = new Promise(resolve => { turn.stopWaiting = resolve; });
+        await Promise.race([recoverDiscovery(), cancelled]);
+        turn.stopWaiting = undefined;
+        checkCancelled();
+        if (!healthy) throw Error('豆包尚未就绪，请确认已登录后刷新。');
+      }
       if(!identity)await checkAccount();
       checkCancelled();
       const ownedWorkspace=path.join(store.root,'workspaces',chat.id);
@@ -846,11 +927,16 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       const attachments=inputs.attachments.map(({id,name,mimeType,bytes})=>({id,name,mimeType,bytes}));
       publish(chat,'started',{attachments,sessionId:turn.sessionId,model:modelId,modelName:model.name,effort,permissionMode:chat.permissionMode,binding,mcpRegistration:{...prepared.mcp,prewarmHit,prewarmState:prepared.prewarmState||'cold',waitMs}});
       checkCancelled();
+      const interruption = new Promise((_, reject) => { turn.rejectPrompt = reject; });
       turn.prompted=true;
-      result=await turn.connection.client.prompt(turn.sessionId,makeTurnPrompt(body,skill),blocks);
+      refreshPromptTimeout(turn);
+      result=await Promise.race([interruption, turn.connection.client.prompt(turn.sessionId,makeTurnPrompt(body,skill),blocks)]);
     }catch(cause){
       error=cause;
       if(!turn.prompted)try{checkCancelled();}catch(cancelled){error=cancelled;}
+    }finally{
+      clearTimeout(turn.idleTimer);
+      clearTimeout(turn.cancelTimer);
     }
     try{
       chat.state='finishing';
@@ -858,11 +944,21 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       const revoked=revoke(chat,requestId);
       const closed=await closeConnection(turn.connection);
       const canvasStopped=await revoked;
-      const terminalState=turn.disconnected?'interrupted':error?(error.cancelledBeforePrompt?'cancelled':'failed'):result.stopReason==='cancelled'?'cancelled':'done';
+      const stopReason = typeof result?.stopReason === 'string' ? result.stopReason : undefined;
+      let terminalState;
+      if (turn.disconnected) terminalState = 'interrupted';
+      else if (error?.cancelledBeforePrompt || stopReason === 'cancelled') terminalState = 'cancelled';
+      else if (!error && stopReason === 'end_turn') terminalState = 'done';
+      else {
+        terminalState = 'failed';
+        if (!error) error = Error(stopReason === 'refusal' ? '豆包拒绝了本轮请求。'
+          : ['max_tokens', 'max_turn_requests'].includes(stopReason) ? '豆包已达到本轮处理上限。请先核对已有结果再继续。'
+          : '豆包未返回可确认的结束状态。请先核对已有结果。');
+      }
       chat.replyFiles ||= {};
       chat.replyFiles[requestId]=await recordReplyFiles(store.root,chat,requestId,terminalState).catch(()=>[]);
       chat.state=terminalState;
-      chat.requests[requestId].state=chat.state;publish(chat,'finished',{state:chat.state,stopReason:result?.stopReason,error:turn.disconnected?.message||error?.message,mcpRegistration:error?.mcpRegistration,...(!canvasStopped?{canvasOutcome:'unknown',warning:'画布撤销没有得到回执，请先回读结果。'}:{})},requestId);
+      chat.requests[requestId].state=chat.state;publish(chat,'finished',{state:chat.state,stopReason,error:turn.disconnected?.message||error?.message,mcpRegistration:error?.mcpRegistration,...(!canvasStopped?{canvasOutcome:'unknown',warning:'画布撤销没有得到回执，请先回读结果。'}:{})},requestId);
       canPrewarm=closed===true&&canvasStopped&&!!result&&['done','cancelled'].includes(terminalState);
     }finally{
       turn.fallback?.cleanup();
@@ -910,6 +1006,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         const body=JSON.parse(Buffer.concat(chunks).toString('utf8'));
         const {chat,binding,selection,selectionImages,python}=scope;
         const {requestId}=binding;
+        refreshPromptTimeout(scope.turn);
         const checkActive=()=>{if(!active())throw Error('本轮 MCP 连接已过期。');};
         await handleMcp(req,res,body,{
           context:nodeId=>figmaContext(selection,selectionImages,nodeId),
@@ -931,6 +1028,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
             return reference;
           },
         });
+        if(active())refreshPromptTimeout(scope.turn);
       }catch(error){if(!res.headersSent)send(400,{error:error.message});else res.end();}
       return;
     }
@@ -1064,6 +1162,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       }
       if(req.method==='POST'&&match[2]==='cancel'){
         if(!activeStates.has(chat.state))return send(409,{error:'当前没有可终止的任务。'});
+        if(chat.state==='cancelling'||chat.state==='finishing')return send(202,{state:chat.state});
         if(standby?.chat===chat)void retireStandby();
         chat.cancelRequested=true;void revoke(chat,chat.requestId);cancelNative(chat);chat.state='cancelling';publish(chat,'state',{state:'cancelling'});return send(202,{state:'cancelling'});
       }
@@ -1159,7 +1258,10 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       if(turn.chat.state==='finishing')continue;
       turn.chat.cancelRequested=true;
       void revoke(turn.chat,turn.requestId);
-      if(turn.prompted)turn.disconnected=Error('本地连接已结束。');
+      if(turn.prompted){
+        turn.disconnected=Error('本地连接已结束。');
+        turn.rejectPrompt(turn.disconnected);
+      }
       cancelNative(turn.chat);
     }
     for(const p of peers)p.close();
