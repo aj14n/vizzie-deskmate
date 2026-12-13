@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { saveAsset,publishImage,assetBytes,captureInputs } from '../bridge/doubao-assets.js';
+import { saveAsset, publishImage, assetBytes, prepareInputs, saveInputs } from '../bridge/doubao-assets.js';
+
+async function captureInputs(chat, body) {
+  return saveInputs(chat, prepareInputs(chat, body));
+}
 
 const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII=','base64');
 test('selected image is retained independently of source and can be read after metadata restore',async()=>{
@@ -30,4 +34,24 @@ test('an invalid PNG claim is rejected without rejecting other explicit file for
   }finally{
     await fs.rm(cwd,{recursive:true,force:true});
   }
+});
+
+test('resubmitting an attachment or preview repairs a missing or changed asset at full quota', async t => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-repair-'));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  const chat = { cwd };
+  const data = png.toString('base64');
+  const attachment = { attachments: [{ name: 'input.png', data }], selection: { nodes: [] } };
+  const preview = { selection: { nodes: [{ id: '1:1', name: 'Frame', previewDataUrl: 'data:image/png;base64,' + data }] } };
+  const [original] = (await captureInputs(chat, attachment)).attachments;
+  chat.assets.prior = { bytes: 256 * 1024 * 1024 - png.length };
+  await fs.unlink(original.path);
+  const [restored] = (await captureInputs(chat, attachment)).attachments;
+  assert.deepEqual(await fs.readFile(restored.path), png);
+  await fs.writeFile(restored.path, Buffer.alloc(png.length));
+  const [repaired] = (await captureInputs(chat, preview)).selectionImages;
+  assert.equal(repaired.assetId, original.id);
+  assert.deepEqual(await fs.readFile(repaired.path), png);
+  assert.equal((await assetBytes(chat, original.id)).asset.path, repaired.path);
+  assert.equal(Object.keys(chat.assets).length, 2);
 });

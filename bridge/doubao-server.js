@@ -21,8 +21,8 @@ import { connectorUpdater, validRecovery } from './doubao-connector-update.js';
 import { publicUpdateFailure } from './doubao-update-issues.js';
 import { fetchConnectorCatalog } from './doubao-update-proof.js';
 import { installedPython } from "./doubao-python.js";
-import { CANVAS_PROTOCOL, DELIVERABLE_OPERATIONS, MAX_TEXT_LENGTH } from './doubao-operation-contract.js';
-import { saveAsset, publishImage, assetBytes, captureInputs, imageType, MAX_ASSET_BYTES } from './doubao-assets.js';
+import { CANVAS_PROTOCOL, DELIVERABLE_OPERATIONS, MAX_TEXT_LENGTH, MAX_ASSET_BYTES } from './doubao-operation-contract.js';
+import { saveAsset, publishImage, assetBytes, prepareInputs, saveInputs, imageType } from './doubao-assets.js';
 import { listReplyFiles, readReplyFile, recordReplyFiles, verifyReplyFile } from './doubao-reply-files.js';
 import { CanvasExports } from './doubao-canvas-exports.js';
 
@@ -884,7 +884,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     }
     return { managed, pkg, selected };
   }
-  async function run(turn,body,selection){
+  async function run(turn,body,selection,files){
     let result,error,canPrewarm=false;
     const {chat,requestId,skillPackage}=turn;
     const checkCancelled=()=>{if(chat.cancelRequested||chat.requestId!==requestId)throw Object.assign(Error('会话准备期间已终止，本轮没有发送给豆包。'),{cancelledBeforePrompt:true});};
@@ -903,7 +903,8 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       fs.mkdirSync(chatWorkspace,{recursive:true,mode:0o700});
       if(chatWorkspace===ownedWorkspace||chatWorkspace===cwd)initializeWorkspaceInstructions(store.root,chatWorkspace);
       chat.cwd=chatWorkspace;
-      const inputs=await captureInputs(chat,body);
+      const inputs=await saveInputs(chat,files);
+      files = null;
       turn.resources=new Map();
       const blocks=await attachmentBlocks(chat,inputs.attachments,turn.resources);
       const python=await installedPython(root);
@@ -1214,6 +1215,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         if(activeStates.has(chat.state))return send(409,{error:'上一条任务还在进行，结束后即可发送。'});
         if(!store.hasCapacity(chat,8))return send(409,{error:'这段对话已达保存上限，请在新对话中继续。'});
         if([...store.chats.values()].filter(c=>activeStates.has(c.state)).length>=4)return send(429,{error:'已有 4 个任务在运行，等一个结束后再发送。'});
+        const files = prepareInputs(chat, body);
         if(!chat.events.length&&!chat.renamed){
           const title=body.prompt.trim()||(body.skill && '/'+body.skill)||short(body.attachments?.[0]?.name,36).trim()||'附件';
           chat.title=title.slice(0,36);
@@ -1226,7 +1228,8 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         const headerSelection={...target,nodes:nodes.map(({id,name,type})=>({id,name,type}))};
         publish(chat,'user',{text:body.prompt,selection:headerSelection,skill:body.skill||null});
         send(202,{chatId:chat.id,requestId:body.requestId,state:chat.state});
-        turn.done=run(turn,body,selection);
+        const { attachments, selection: snapshot, ...options } = body;
+        turn.done=run(turn,options,selection,files);
         return;
       }
       if(req.method==='POST'&&match[2]==='cancel'){

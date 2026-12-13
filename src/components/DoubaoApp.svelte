@@ -14,6 +14,7 @@
   import DoubaoMessages from './DoubaoMessages.svelte';
   import DoubaoPermission from './DoubaoPermission.svelte';
   import DoubaoUpdateInteractions from './DoubaoUpdateInteractions.svelte';
+  import { MAX_ASSET_BYTES, MAX_INPUT_BYTES } from '../../bridge/doubao-operation-contract.js';
   import { doubaoReplies, latestTurnOutcome } from '../../bridge/doubao-reply.js';
   import { copyRepairInstruction, hasUpdateDestination, openUpdateDestination } from '../doubao-update-help.js';
   import DoubaoSetup from './DoubaoSetup.svelte';
@@ -1341,7 +1342,11 @@
     void checkReleases();
   }
 
-  function snapshot() {
+  function remainingInputBytes(files: Attachment[]) {
+    return files.reduce((remaining, file) => remaining - file.bytes, MAX_INPUT_BYTES);
+  }
+
+  function snapshot(previewBudget = MAX_INPUT_BYTES) {
     return new Promise<any>((resolve, reject) => {
       const requestId = makeId();
       const timer = setTimeout(() => {
@@ -1349,7 +1354,7 @@
         reject(Error('未能读取 Figma 选区，消息未发送。请回到画布后再发送。'));
       }, 15000);
       snapshots.set(requestId, { resolve, reject, timer });
-      sendNative({ type: 'snapshot', requestId });
+      sendNative({ type: 'snapshot', requestId, previewBudget });
     });
   }
 
@@ -1371,7 +1376,7 @@
     sending = true;
     error = '';
     try {
-      const captured = await snapshot();
+      const captured = await snapshot(remainingInputBytes(files));
       if (!synchronized || endpoint !== socketGeneration || pairing !== token) {
         throw Error('消息未发送。请等连接和同步完成后再试。');
       }
@@ -1400,7 +1405,9 @@
     try {
       for (const file of Array.from(input.files || [])) {
         if (target.attachments.length >= 8) throw Error('一条消息最多添加 8 个附件。请先移除一个。');
-        if (file.size > 8 * 1024 * 1024) throw Error(`「${file.name}」超过 8 MB，请换个小一点的文件。`);
+        if (!file.size) throw Error(`「${file.name}」是空文件，请选择其他文件。`);
+        if (file.size > MAX_ASSET_BYTES) throw Error(`「${file.name}」超过 8 MB，请换个小一点的文件。`);
+        if (file.size > remainingInputBytes(target.attachments)) throw Error('本轮附件总量超过 16 MB。请减少附件后重试。');
         const data = await new Promise<string>((resolve, reject) => {
           const reader = new FileReader();
           reader.onload = () => resolve(String(reader.result).split(',')[1]);
