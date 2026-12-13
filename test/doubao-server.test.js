@@ -2450,3 +2450,54 @@ test('connector preferences are paired, strictly boolean and independent of manu
   }
   assert.equal((await (await request('/connector-update', { version: '1.0.0', automatic: true })).json()).phase, 'idle');
 });
+
+test('invalid input batches are rejected before accepting a turn or charging chat storage', async t => {
+  const { b, fake, request } = await fixture(t);
+  const chat = b.store.create();
+  const route = '/chats/' + chat.id + '/turn';
+  const input = body();
+  const file = { name: 'one.txt', data: 'YQ==' };
+  const large = { name: 'large.bin', data: Buffer.alloc(8 * 1024 * 1024).toString('base64') };
+  for (const [attachments, reason] of [
+    [[file, { data: '' }], /附件/],
+    [[file, { data: 'Y===Z' }], /附件/],
+    [[file, { data: 'YQ==', mimeType: 'image/png' }], /PNG/],
+    [[{ ...large, data: Buffer.alloc(8 * 1024 * 1024 + 1).toString('base64') }], /8 MB/],
+    [[large, large, file], /16 MB/],
+  ]) {
+    const response = await request(route, { ...input, attachments });
+    assert.equal(response.status, 400);
+    assert.match((await response.json()).error, reason);
+  }
+  chat.assets = { prior: { bytes: 256 * 1024 * 1024 - 1 } };
+  const over = await request(route, { ...input, attachments: [file, { data: 'Yg==' }] });
+  assert.equal(over.status, 400);
+  assert.match((await over.json()).error, /256 MB/);
+  assert.deepEqual(Object.keys(chat.assets), ['prior']);
+  assert.equal(chat.state, 'idle');
+  assert.equal(chat.events.length, 0);
+  assert.deepEqual(chat.requests, {});
+  assert.equal(fake.prompts.length, 0);
+  const corrected = { ...input, attachments: [file, { ...file, name: 'two.txt' }] };
+  assert.equal((await request(route, corrected)).status, 202);
+  await until(() => fake.prompts.length === 1);
+  assert.equal(Object.keys(chat.assets).length, 2);
+  assert.deepEqual(fake.prompts[0].blocks.map(block => block.name), ['one.txt', 'two.txt']);
+  assert.equal((await request(route, corrected)).status, 200);
+});
+
+test('16 MiB of attachments take priority over previews without losing layer metadata', async t => {
+  const { b, fake, request } = await fixture(t);
+  const chat = b.store.create();
+  const nodes = [1, 2, 3].map(i => ({ id: '2:' + i, type: 'FRAME', name: 'Layer ' + i,
+    previewDataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII=' }));
+  const attachments = [1, 2].map(i => ({ name: i + '.bin', data: Buffer.alloc(8 * 1024 * 1024, i).toString('base64') }));
+  const response = await request('/chats/' + chat.id + '/turn', { ...body(), selection: { ...selection, nodes }, attachments });
+  assert.equal(response.status, 202);
+  await until(() => fake.prompts.length === 1);
+  assert.equal(fake.prompts[0].blocks.length, 2);
+  assert.equal(Object.keys(chat.assets).length, 2);
+  const mcp = await nativeClient(t, fake, chat.id);
+  const context = await mcp.callTool({ name: 'figma_context', arguments: {} });
+  assert.deepEqual(JSON.parse(context.content[0].text).nodes, nodes.map(({ previewDataUrl, ...node }) => node));
+});

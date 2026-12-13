@@ -7,12 +7,13 @@ import { updateFeedback, updateIssue } from '../src/components/connector-update-
 import { hasNewerRelease, parseConnectorCatalog, releaseFeed } from '../src/doubao-updates.js';
 import { readUpdateInteractions } from '../src/doubao-update-interactions.js';
 import { applySkillMinimum } from '../src/doubao-team-config.js';
+import { MAX_ASSET_BYTES, MAX_INPUT_BYTES } from '../bridge/doubao-operation-contract.js';
 import { doubaoReplies, latestTurnOutcome } from '../bridge/doubao-reply.js';
 
 const source = fs.readFileSync(new URL('../src/components/DoubaoApp.svelte', import.meta.url), 'utf8').match(/<script lang="ts">([\s\S]*?)<\/script>/)[1];
 const ast = ts.createSourceFile('DoubaoApp.ts', source, ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS);
 const tested = [
-  'cancel', 'submit', 'openChat', 'registerChatView', 'changePermissionMode', 'teamSkills', 'skillReady', 'checkReleases', 'pair', 'watchSetup', 'saveSetup', 'finishSetup',
+  'cancel', 'submit', 'snapshot', 'addFiles', 'remainingInputBytes', 'openChat', 'registerChatView', 'changePermissionMode', 'teamSkills', 'skillReady', 'checkReleases', 'pair', 'watchSetup', 'saveSetup', 'finishSetup',
   'canvasStatusLabel', 'permissionOptionLabel', 'togglePanel', 'applyPanelState', 'native', 'permission', 'connectEvents', 'receive', 'rememberEvents',
   'boundRecovery', 'recoverUpdate', 'copyUpdateHelp',
   'setLocalIssue', 'clearVerifiedRecovery', 'decodeUpdate', 'noteUpdateDelay', 'readConnectorUpdate', 'updateConnector', 'useMigrationHelper', 'validateCapabilities', 'recordInstalled',
@@ -33,7 +34,7 @@ function view(overrides = {}) {
   let finish, sent;
   const requestSent = new Promise(resolve => sent = resolve);
   const context = vm.createContext({
-    CONNECTOR_PORT: 4322, chatId: 'A', view: 'chat',
+    MAX_ASSET_BYTES, MAX_INPUT_BYTES, CONNECTOR_PORT: 4322, chatId: 'A', view: 'chat',
     drafts: { A: { prompt: 'task', attachments: [] }, B: { prompt: '', attachments: [] } },
     model: 'sol', effort: 'medium', skill: '', savedPermissionMode: 'ask_always',
     capabilities: { models: [], preferred: { model: 'sol', effort: 'medium' } },
@@ -55,7 +56,12 @@ function view(overrides = {}) {
     disposed: false, connection: 'online', synchronization: 'synced', chats: [], minimized: true, latestTurnOutcome,
     AbortSignal, AbortController, setTimeout, clearTimeout, syncReadTimeout: 5000,
     sending: false, canSend: true, state: 'running', error: '',
-    makeId: () => 'request', snapshot: async () => ({ pageId: 'page-a' }),
+    makeId: () => 'request', snapshots: new Map(),
+    nativeSender: { source: null, origin: 'https://www.figma.com' },
+    sendNative({ type, requestId }) {
+      assert.equal(type, 'snapshot');
+      context.native({ ...context.nativeSender, data: { pluginMessage: { type, requestId, selection: { pageId: 'page-a' } } } });
+    },
     refreshHistory: async () => {}, scrollToLatest: async () => {}, effortLabels: {},
     fail: error => { throw error; },
     api: () => new Promise(resolve => { finish = resolve; sent(); }),
@@ -68,6 +74,7 @@ function view(overrides = {}) {
   ]) Object.defineProperty(context, name, { get });
   vm.runInContext(compiled, context);
   if (Object.hasOwn(overrides, 'connect')) context.connect = overrides.connect;
+  if (overrides.snapshot) context.snapshot = overrides.snapshot;
   return { context, requestSent, respond: () => finish({}) };
 }
 
@@ -1695,4 +1702,53 @@ test('the paired panel syncs policy on negotiation, keeps chat available on conf
   context.validateCapabilities({ ...caps, teamConfigProtocol: undefined });
   assert.equal(context.capabilities.team.issue, 'connector_update');
   assert.equal(context.capabilities.team.packages.length, 0);
+});
+
+test('attachment picker rejects empty and over-budget files before reading, allowing exactly 16 MiB', async () => {
+  const errors = [], reads = [];
+  const { context } = view({
+    addingFiles: false, fail: error => errors.push(error.message),
+    FileReader: class {
+      readAsDataURL(file) {
+        reads.push(file.name);
+        this.result = 'data:text/plain;base64,YQ==';
+        this.onload();
+      }
+    },
+  });
+  context.draft = context.drafts.A;
+  const pick = (name, size) => context.addFiles({ currentTarget: { files: [{ name, size }] } });
+  await pick('empty', 0);
+  await pick('a', 8 * 1024 * 1024);
+  await pick('b', 8 * 1024 * 1024);
+  await pick('extra', 1);
+  assert.deepEqual(reads, ['a', 'b']);
+  assert.match(errors[0], /空/);
+  assert.match(errors[1], /16 MB/);
+  assert.equal(context.draft.attachments.length, 2);
+  assert.equal(context.addingFiles, false);
+});
+
+test('submit reserves attachment bytes for the snapshot and preserves the entire rejected draft', async () => {
+  const errors = [], budgets = [];
+  const { context } = view({
+    skill: 'design', selectedSkill: { name: 'design' },
+    api: async () => { throw Object.assign(Error('图片无效'), { status: 400 }); },
+    fail: error => errors.push(error.message),
+  });
+  const send = context.sendNative;
+  context.sendNative = message => {
+    budgets.push(message.previewBudget);
+    send(message);
+  };
+  const draft = context.drafts.A;
+  draft.skill = 'design';
+  draft.attachments = ['a', 'b'].map(name => ({ name, bytes: 8 * 1024 * 1024 }));
+  const before = structuredClone(draft);
+  await context.submit();
+  assert.deepEqual(draft, before);
+  assert.deepEqual(errors, ['图片无效']);
+  draft.attachments.pop();
+  await context.submit();
+  assert.deepEqual(budgets, [0, 8 * 1024 * 1024]);
 });

@@ -1,5 +1,5 @@
 import { executeOperations } from './doubao-operations';
-import { CANVAS_PROTOCOL, MAX_TEXT_LENGTH, EXPORT_CHUNK_BYTES } from '../bridge/doubao-operation-contract.js';
+import { CANVAS_PROTOCOL, MAX_TEXT_LENGTH, MAX_INPUT_BYTES, EXPORT_CHUNK_BYTES } from '../bridge/doubao-operation-contract.js';
 const DOUBAO_STORAGE = 'vizzie_doubao_connection_v1';
 const FAVORITES = 'vizzie_doubao_favorites_v1';
 const PANEL_SIZE = { width: 400, height: 680 };
@@ -31,7 +31,7 @@ function setPanelMinimized(next: boolean) {
   }
 }
 
-async function selection(includePreview = false) {
+async function selection(includePreview = false, previewBudget = MAX_INPUT_BYTES) {
   const page = figma.currentPage;
   // A page deep link can expose a PageNode in selection at runtime.
   const selected = (page.selection as readonly BaseNode[]).filter((node): node is SceneNode =>
@@ -45,8 +45,8 @@ async function selection(includePreview = false) {
       center: figma.viewport.center, bounds: figma.viewport.bounds, zoom: figma.viewport.zoom,
     } }),
     total: selected.length,
-    nodes: await Promise.all(nodes.map(async (node, index) => {
-      let previewDataUrl: string | undefined;
+    nodes: (await Promise.all(nodes.map(async (node, index) => {
+      let preview: Uint8Array | undefined;
       const { width, height, x, y } = node;
       const finiteWidth = Number.isFinite(width), finiteHeight = Number.isFinite(height);
       const text = includePreview && (node.type === 'TEXT' || node.type === 'TEXT_PATH') ? node.characters : undefined;
@@ -54,16 +54,21 @@ async function selection(includePreview = false) {
         width: finiteWidth ? width : undefined, height: finiteHeight ? height : undefined,
         x: Number.isFinite(x) ? x : undefined, y: Number.isFinite(y) ? y : undefined,
         ...(text !== undefined ? { text: text.slice(0, MAX_TEXT_LENGTH), textTruncated: text.length > MAX_TEXT_LENGTH } : {}) };
-      if (includePreview && index < 3 && finiteWidth && finiteHeight && 'exportAsync' in node) {
+      if (includePreview && previewBudget > 0 && index < 3 && finiteWidth && finiteHeight && 'exportAsync' in node) {
         try {
           const bytes = await node.exportAsync({ format: 'PNG', constraint: { type: 'SCALE', value: Math.min(1, 768 / Math.max(width, height, 1)) } });
-          if (bytes.length <= 4 * 1024 * 1024) previewDataUrl = 'data:image/png;base64,' + figma.base64Encode(bytes);
+          if (bytes.length <= 4 * 1024 * 1024) preview = bytes;
         } catch {
           throw Error('无法预览所选图层，消息未发送。请调整选区后重试。');
         }
       }
-      return { ...snapshot, previewDataUrl };
-    })) };
+      return { snapshot, preview };
+    }))).map(({ snapshot, preview }) => {
+      // Charge in selection order, regardless of which export finished first.
+      if (!preview || preview.length > previewBudget) return snapshot;
+      previewBudget -= preview.length;
+      return { ...snapshot, previewDataUrl: 'data:image/png;base64,' + figma.base64Encode(preview) };
+    }) };
 }
 async function changed() { figma.ui.postMessage({ type: 'selection', selection: await selection() }); }
 figma.on('selectionchange', () => void changed());
@@ -254,7 +259,7 @@ figma.ui.onmessage = async (message: any) => {
       figma.closePlugin();
       return;
     } else if (message.type === 'snapshot') {
-      figma.ui.postMessage({ type: 'snapshot', requestId: message.requestId, selection: await selection(true) });
+      figma.ui.postMessage({ type: 'snapshot', requestId: message.requestId, selection: await selection(true, message.previewBudget) });
     } else if (message.type === 'set-panel-minimized' && typeof message.minimized === 'boolean') {
       try {
         setPanelMinimized(message.minimized);

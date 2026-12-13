@@ -610,3 +610,30 @@ test('snapshot keeps selected scene node metadata when bounds cannot produce a f
   assert.equal(second.previewDataUrl, 'data:image/png;base64,AQI=');
   assert.equal(scale, 0.5);
 });
+
+test('snapshot skips exports at zero budget and allocates remaining bytes in selection order', async () => {
+  const { host, sent, create } = runtime();
+  let exports = 0;
+  const nodes = [3, 2, 1, 1].map(size => {
+    const node = create('TEXT');
+    node.characters = '标题';
+    node.exportAsync = async () => {
+      exports++;
+      if (size === 3) await new Promise(resolve => setImmediate(resolve));
+      return new Uint8Array(size);
+    };
+    return node;
+  });
+  host.currentPage.selection = nodes;
+  await host.ui.onmessage({ type: 'snapshot', requestId: 'full', previewBudget: 0 });
+  assert.equal(exports, 0);
+  const full = sent.at(-1).selection;
+  assert.equal(full.total, 4);
+  assert.equal(full.nodes[0].text, '标题');
+  assert.deepEqual(structuredClone(full.viewport), host.viewport);
+  assert.ok(full.nodes.every(node => !node.previewDataUrl));
+  await host.ui.onmessage({ type: 'snapshot', requestId: 'partial', previewBudget: 4 });
+  assert.equal(exports, 3);
+  const partial = sent.at(-1).selection;
+  assert.deepEqual(Array.from(partial.nodes, node => !!node.previewDataUrl), [true, false, true, false]);
+});

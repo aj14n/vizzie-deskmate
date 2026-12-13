@@ -1,10 +1,10 @@
 import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
-import { MAX_EXPORT_BYTES } from './doubao-operation-contract.js';
+import { createHash, randomUUID } from 'node:crypto';
+import { MAX_ASSET_BYTES, MAX_INPUT_BYTES, MAX_EXPORT_BYTES } from './doubao-operation-contract.js';
 
-export const MAX_ASSET_BYTES = 8 * 1024 * 1024;
+const MAX_CHAT_BYTES = 256 * 1024 * 1024;
 export const readFlags = constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0);
 const imageExtensions = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp' };
 
@@ -31,17 +31,53 @@ export function imageType(bytes){
   if(bytes.length>12&&bytes.toString('ascii',0,4)==='RIFF'&&bytes.toString('ascii',8,12)==='WEBP')return'image/webp';
   throw Error('图片需要有效的 PNG、JPEG 或 WebP 文件。');
 }
-export async function saveAsset(chat,bytes,{name='image.png',imageOnly=true,mimeType}={}){
-  if(!Buffer.isBuffer(bytes)||!bytes.length||bytes.length>MAX_ASSET_BYTES)throw Error('单个附件需要在 8 MB 以内。');
-  const type=imageOnly?imageType(bytes):assetMimeType(mimeType);
-  const id=createHash('sha256').update(bytes).digest('hex');
+function prepareAsset(bytes, { name = 'image.png', imageOnly = true, mimeType } = {}) {
+  if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > MAX_ASSET_BYTES) throw Error('单个附件需要在 8 MB 以内。');
+  const type = imageOnly ? imageType(bytes) : assetMimeType(mimeType);
+  const id = createHash('sha256').update(bytes).digest('hex');
+  return { id, bytes, name: String(name).slice(0, 160), mimeType: type };
+}
+
+function checkCapacity(chat, files) {
+  if (!files.length) return;
+  let used = Object.values(chat.assets || {}).reduce((n, asset) => n + asset.bytes, 0);
+  const added = new Set();
+  for (const { id, bytes } of files) {
+    if (chat.assets?.[id] || added.has(id)) continue;
+    used += bytes.length;
+    if (used > MAX_CHAT_BYTES) throw Error('此会话附件超过 256 MB，请新建会话。');
+    added.add(id);
+  }
+}
+
+async function storeAsset(chat, { id, name, mimeType, bytes }) {
+  if (chat.assets?.[id]) {
+    try { return (await assetBytes(chat, id)).asset; }
+    catch { /* Restore missing or changed content from this upload. */ }
+  }
+  const ext = imageExtensions[mimeType] || path.extname(name).replace(/[^a-zA-Z0-9.]/g, '').slice(0, 12) || '.bin';
+  const folder = path.join(chat.cwd, 'assets');
+  await fs.mkdir(folder, { recursive: true, mode: 0o700 });
+  const file = path.join(folder, id + ext);
+  // Replace the directory entry atomically without following a stale symlink.
+  const temporary = path.join(folder, '.' + randomUUID());
+  try {
+    await fs.writeFile(temporary, bytes, { mode: 0o600, flag: 'wx' });
+    await fs.rename(temporary, file);
+  } catch (error) {
+    await fs.rm(temporary, { force: true });
+    throw error;
+  }
+  return { id, name, mimeType, bytes: bytes.length, path: file };
+}
+
+export async function saveAsset(chat, bytes, options) {
+  const file = prepareAsset(bytes, options);
+  checkCapacity(chat, [file]);
+  const asset = await storeAsset(chat, file);
   chat.assets ||= {};
-  if(chat.assets[id])return chat.assets[id];
-  if(Object.values(chat.assets).reduce((n,a)=>n+a.bytes,0)+bytes.length>256*1024*1024)throw Error('此会话附件超过 256 MB，请新建会话。');
-  const ext=imageExtensions[type]||path.extname(name).replace(/[^a-zA-Z0-9.]/g,'').slice(0,12)||'.bin';
-  const folder=path.join(chat.cwd,'assets');await fs.mkdir(folder,{recursive:true,mode:0o700});const file=path.join(folder,id+ext);
-  await fs.writeFile(file,bytes,{mode:0o600});
-  const asset={id,name:String(name).slice(0,160),mimeType:type,bytes:bytes.length,path:file};chat.assets[id]=asset;return asset;
+  chat.assets[file.id] = asset;
+  return asset;
 }
 export async function publishImage(chat,file){
   if(typeof file!=='string')throw Error('缺少图片路径。');
@@ -64,28 +100,45 @@ async function readAssetPath(file,maxBytes=MAX_ASSET_BYTES){
   try{return await readBoundedAsset(handle,await handle.stat(),maxBytes);}
   finally{await handle.close();}
 }
-export async function captureInputs(chat,body){
-  const attachments=[];const selectionImages=[];let total=0;
-  for(const attachment of body.attachments||[]){
-    if(typeof attachment?.data!=='string'||!/^[A-Za-z0-9+/=]+$/.test(attachment.data))throw Error('附件数据无效。');
-    const bytes=Buffer.from(attachment.data,'base64');total+=bytes.length;
-    if(total>16*1024*1024)throw Error('本轮附件总量超过 16 MB。');
-    const name=typeof attachment.name==='string'&&attachment.name
-      ? attachment.name.replace(/[\x00-\x1f\x7f]/g,' ').slice(0,160) : 'attachment';
-    let mimeType=assetMimeType(attachment.mimeType);
-    if(imageExtensions[mimeType])mimeType=imageType(bytes);
-    else try { mimeType=imageType(bytes); } catch { /* Other file formats remain ordinary attachments. */ }
-    const asset=await saveAsset(chat,bytes,{name,mimeType,imageOnly:false});
-    attachments.push({...asset,name,mimeType});
+// Validate the whole batch before accepting a turn. Only storage deduplicates bytes.
+export function prepareInputs(chat, body) {
+  const files = [];
+  let total = 0;
+  for (const attachment of body.attachments || []) {
+    const data = attachment?.data;
+    if (typeof data !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(data) ||
+        data.length % 4 === 1 || (data.endsWith('=') && data.length % 4)) throw Error('附件数据无效。');
+    const bytes = Buffer.from(data, 'base64');
+    total += bytes.length;
+    if (total > MAX_INPUT_BYTES) throw Error('本轮附件总量超过 16 MB。');
+    const name = typeof attachment.name === 'string' && attachment.name
+      ? attachment.name.replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 160) : 'attachment';
+    let mimeType = assetMimeType(attachment.mimeType);
+    if (imageExtensions[mimeType]) mimeType = imageType(bytes);
+    else try { mimeType = imageType(bytes); } catch { /* Other file formats remain ordinary attachments. */ }
+    files.push(prepareAsset(bytes, { name, mimeType, imageOnly: false }));
   }
-  for(const node of body.selection.nodes){
-    const match=typeof node.previewDataUrl==='string'?node.previewDataUrl.match(/^data:(image\/png);base64,([A-Za-z0-9+/=]+)$/):null;
-    if(!match)continue;
-    const bytes=Buffer.from(match[2],'base64');
-    if(total+bytes.length>16*1024*1024)continue;
-    total+=bytes.length;
-    const asset=await saveAsset(chat,bytes,{name:node.name+'.png'});
-    selectionImages.push({nodeId:node.id,assetId:asset.id,path:asset.path});
+  for (const node of body.selection.nodes) {
+    const match = typeof node.previewDataUrl === 'string' && node.previewDataUrl.match(/^data:image\/png;base64,([A-Za-z0-9+/=]+)$/);
+    if (!match) continue;
+    const bytes = Buffer.from(match[1], 'base64');
+    if (total + bytes.length > MAX_INPUT_BYTES) continue;
+    total += bytes.length;
+    files.push({ ...prepareAsset(bytes, { name: node.name + '.png' }), nodeId: node.id });
   }
-  return {attachments,selectionImages};
+  checkCapacity(chat, files);
+  return files;
+}
+
+export async function saveInputs(chat, files) {
+  const attachments = [], selectionImages = [];
+  const saved = {};
+  for (const file of files) {
+    const { id, name, mimeType, nodeId } = file;
+    const asset = saved[id] ??= await storeAsset(chat, file);
+    if (nodeId !== undefined) selectionImages.push({ nodeId, assetId: id, path: asset.path });
+    else attachments.push({ ...asset, name, mimeType });
+  }
+  if (files.length) Object.assign(chat.assets ??= {}, saved);
+  return { attachments, selectionImages };
 }
