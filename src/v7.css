@@ -289,7 +289,10 @@ button.vd-layer-ref:hover { background: color-mix(in srgb, var(--vd-accent) 20%,
 .vd-msg-source-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 7px; font-size: 11.5px; color: var(--vd-ink); border-radius: 6px; }
 .vd-msg-source-item .vd-layer-name { flex: 1; }
 .vd-msg-source-item small { font: 500 10px/1 var(--font-mono); color: var(--vd-faint); flex: none; }
-.vd-msg-attachments { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; width: 100%; }
+.vd-msg-attachments {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; width: 100%;
+  max-height: 98px; overflow-y: auto; /* Two 46px rows and one gap. */
+}
 .vd-msg-attachments.is-single { grid-template-columns: minmax(0, 172px); width: auto; }
 .vd-msg-att-cell { display: flex; align-items: center; gap: 8px; height: 46px; min-width: 0; padding: 6px 8px 6px 6px; border-radius: 10px; background: var(--vd-hover); overflow: hidden; }
 .vd-msg-att-thumb { width: 34px; height: 34px; border-radius: 7px; object-fit: cover; flex: none; box-shadow: 0 0 0 1px var(--vd-line); }
@@ -361,6 +364,8 @@ button.vd-layer-ref:hover { background: color-mix(in srgb, var(--vd-accent) 20%,
 .vd-exec-step-row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
 .vd-exec-step-row small { font: 500 10px/1 var(--font-mono); color: var(--vd-success); flex: none; }
 .vd-exec-code { margin: 6px 0 0; padding: 7px 9px; border-radius: 8px; background: var(--vd-hover); box-shadow: inset 0 0 0 1px var(--vd-line); color: var(--vd-muted); font: 500 10.5px/1.55 var(--font-mono); white-space: pre-wrap; word-break: break-all; }
+
+.vd-media-list { --vd-media-height: min(34vh, 220px); max-height: var(--vd-media-height); overflow-y: auto; }
 
 /* Reply outputs share one compact list with an optional layer disclosure. */
 .vd-results { min-width: 0; border-radius: 12px; background: var(--vd-surface); box-shadow: inset 0 0 0 1px var(--vd-line-strong); }
@@ -580,7 +585,10 @@ img.stamp {object-fit:contain}
 .vd-stop-btn:not(.vd-hidden) { animation: vd-pop-in .35s var(--ease-spring) both; }
 
 /* Draft attachments */
-.vd-draft-attachments { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 10px 4px; }
+.vd-draft-attachments {
+  display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 10px;
+  max-height: 66px; overflow-y: auto; /* Two 26px rows, gap and padding. */
+}
 .vd-draft-chip { display: inline-flex; align-items: center; gap: 6px; height: 26px; max-width: 100%; padding: 0 5px 0 4px; border-radius: 8px; background: var(--vd-hover); box-shadow: inset 0 0 0 1px var(--vd-line); font-size: 11.5px; color: var(--vd-ink-2); transition: background-color .15s, box-shadow .15s; }
 .vd-draft-chip:hover { background: var(--vd-press); }
 .vd-draft-chip.is-new { animation: vd-pop-in .45s var(--ease-spring) both; }

@@ -85,7 +85,7 @@
           </div>
         {/if}
         {#if message.attachments?.length}
-          <div class="vd-msg-attachments" class:is-single={message.attachments.length === 1}>
+          <div class="vd-msg-attachments vd-scroll" class:is-single={message.attachments.length === 1}>
             {#each message.attachments as asset}
               <DoubaoImage {asset} {chatId} {token} attachment />
             {/each}
@@ -133,7 +133,7 @@
           <div class="attention"><DoubaoText text={notice.text} {openNode} /></div>
         {/each}
         {#if written || reply.images.length || reply.files.length || reply.exports.length}
-          <div class="vd-results">
+          <div class="vd-results vd-media-list vd-scroll">
             {#if written}
               <details class="vd-canvas-results">
                 <summary>

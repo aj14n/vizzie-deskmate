@@ -154,6 +154,7 @@
   let addingFiles = $state(false), sending = $state(false), openingChat = $state(''), creatingChat = $state(false);
   let sendingPermission = $state(''), stopping = $state(false), awayFromLatest = $state(false);
   let attachmentInput = $state<HTMLInputElement>();
+  let draftAttachments = $state<HTMLDivElement>();
   let promptInput = $state<ReturnType<typeof DoubaoEditor>>();
   let messagesElement = $state<HTMLElement>();
   let footer = $state<HTMLElement>();
@@ -1400,6 +1401,7 @@
     const input = event.currentTarget as HTMLInputElement;
     const target = draft;
     if (!target || addingFiles) return;
+    const previousCount = target.attachments.length;
     addingFiles = true;
     error = '';
     try {
@@ -1418,6 +1420,10 @@
       }
     } catch (e) { fail(e); }
     finally { input.value = ''; addingFiles = false; }
+    if (target.attachments.length > previousCount) {
+      await tick();
+      if (draft === target && draftAttachments) draftAttachments.scrollTop = draftAttachments.scrollHeight;
+    }
   }
 
   async function cancel() {
@@ -1957,7 +1963,7 @@
       <div class="vd-composer">
         <DoubaoEditor bind:this={promptInput} {draft} selected={selectedSkill} {submit} {slash} {picker} {dismiss} disabled={!draft || sending} />
         {#if draft?.attachments.length}
-          <div id="draft-attachments" class="vd-draft-attachments" aria-label="待发送附件">
+          <div id="draft-attachments" class="vd-draft-attachments vd-scroll" aria-label="待发送附件" bind:this={draftAttachments}>
             {#each draft.attachments as file (file.id)}
               {@const kind = file.name.split('.').pop()?.slice(0,5).toUpperCase() || 'FILE'}
               <button type="button" class="vd-draft-chip is-new" title={'移除 '+file.name} aria-label={'移除 '+file.name}

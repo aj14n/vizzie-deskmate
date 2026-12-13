@@ -7,7 +7,7 @@
   type Part =
     | { type: 'text' | 'block' | 'code'; text: string }
     | { type: 'bold'; children: Part[] }
-    | { type: 'image'; href: string }
+    | { type: 'images'; hrefs: string[] }
     | { type: 'status'; warning: boolean; text: string }
     | { type: 'link'; text: string; href: string; target: { fileKey: string; nodeId: string } | null };
 
@@ -21,16 +21,25 @@
     const expression = /\x60{3}[^\n]*\n[\s\S]*?\x60{3}|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|<(https?:\/\/[^\s>]+)>|\*\*([^*\n]+)\*\*|\x60([^\x60\n]+)\x60|(https?:\/\/(?:www\.)?figma\.com\/[A-Za-z0-9%_~.?&=+:/;,#@-]+)/gi;
     let start = 0;
     for (const match of value.matchAll(expression)) {
-      if (match.index > start) parts.push({ type: 'text', text: value.slice(start, match.index) });
       const [token, label, markdownHref, autolink, bold, code, bareHref] = match;
+      const gap = value.slice(start, match.index);
+      start = match.index + token.length;
+      // Only consecutive previews share a scroller. Keep captions and prose in reading order.
+      const previous = parts.at(-1);
+      const image = markdownHref && imageLinks?.has(match.index);
+      if (image && previous?.type === 'images' && !gap.trim()) {
+        previous.hrefs.push(markdownHref);
+        continue;
+      }
+      if (gap) parts.push({ type: 'text', text: gap });
       if (token.startsWith('```')) {
         parts.push({ type: 'block', text: token.replace(/^\x60{3}[^\n]*\n/, '').slice(0, -3) });
       } else if (bold) {
         parts.push({ type: 'bold', children: tokenize(bold) });
       } else if (code) {
         parts.push({ type: 'code', text: code });
-      } else if (markdownHref && imageLinks?.has(match.index)) {
-        parts.push({ type: 'image', href: markdownHref });
+      } else if (image) {
+        parts.push({ type: 'images', hrefs: [markdownHref] });
       } else {
         const href = markdownHref || autolink || bareHref.replace(/[.,;:]+$/, '');
         const target = figmaNodeTarget(href);
@@ -41,7 +50,6 @@
           parts.push({ type: 'text', text: label || token });
         }
       }
-      start = match.index + token.length;
     }
     if (start < value.length) parts.push({ type: 'text', text: value.slice(start) });
     return parts;
@@ -92,15 +100,19 @@
 
 {#snippet content(tokens: Part[])}
   {#each tokens as part}
-    {#if part.type === 'image'}
-      <span class="generated-image">
-        {#if failedPreviews.has(part.href)}
-          <span class="image-error">图片无法预览。</span>
-        {:else}
-          <img src={part.href} alt="豆包生成的图片" loading="lazy" referrerpolicy="no-referrer"
-            onerror={() => failedPreviews.add(part.href)} />
-        {/if}
-        <a href={part.href} target="_blank" rel="noreferrer">打开原图</a>
+    {#if part.type === 'images'}
+      <span class="generated-images vd-media-list vd-scroll">
+        {#each part.hrefs as href}
+          <span class="generated-image">
+            {#if failedPreviews.has(href)}
+              <span class="image-error">图片无法预览。</span>
+            {:else}
+              <img src={href} alt="豆包生成的图片" loading="lazy" referrerpolicy="no-referrer"
+                onerror={() => failedPreviews.add(href)} />
+            {/if}
+            <a {href} target="_blank" rel="noreferrer">打开原图</a>
+          </span>
+        {/each}
       </span>
     {:else if part.type === 'status'}
       <span class="vd-tag" class:is-ok={!part.warning} class:is-warn={part.warning}>{part.text}</span>
@@ -148,8 +160,9 @@
   table { white-space: normal; }
   .vd-tag { white-space: normal; }
   a { font:inherit; color:var(--vd-accent); text-decoration:underline; }
-  .generated-image { display:grid; gap:5px; justify-items:start; }
-  .generated-image img { display:block; max-width:100%; max-height:350px; object-fit:contain; border-radius:8px; }
+  .generated-images { display:grid; grid-template-columns:minmax(0,1fr); gap:10px; }
+  .generated-image { display:grid; grid-template-columns:minmax(0,1fr); gap:5px; justify-items:start; }
+  .generated-image img { display:block; max-width:100%; max-height:calc(var(--vd-media-height) - 1lh - 5px); object-fit:contain; border-radius:8px; }
   .image-error { color:var(--vd-muted); }
   pre { overflow:auto; background:var(--vd-raised); padding:8px; border-radius:5px; white-space:pre-wrap; }
   .text:not(.vd-rich-text) code, pre code { font:11px/1.5 SFMono-Regular,Menlo,monospace; }
