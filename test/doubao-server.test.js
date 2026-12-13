@@ -38,7 +38,7 @@ test('the service starts through a directory alias and checks its own pairing da
 
 const models=[{id:'sol',name:'Example Model',efforts:['medium','high'],default_effort:'high'}];
 const selection={fileKey:'fileA',pageId:'1:2',pageName:'验收页',nodes:[]};
-const body=()=>({requestId:randomUUID(),prompt:'创建验收卡 https://example.test/doc',selection,model:'sol',effort:'medium'});
+const body=()=>({requestId:randomUUID(),prompt:'创建示例徽章 https://example.test/doc',selection,model:'sol',effort:'medium'});
 const exec = promisify(execFile);
 const startupError = () => Object.assign(Error('Internal error: MCP server startup failed.'), { code: -32603 });
 const skillPackageHeader = 'X-Vizzie-Skill-Package';
@@ -1091,7 +1091,7 @@ test('durable store isolates identities and marks interrupted tasks without resu
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'vd-store-'));try{const a=new DoubaoStore(root,'a');const c=a.create();c.state='running';a.event(c,'user',{text:'persist'});const reload=new DoubaoStore(root,'a');assert.equal(reload.get(c.id).state,'interrupted');assert.equal(reload.since(c.id,0).length,1);assert.equal(reload.since(c.id,1).length,0);assert.equal(new DoubaoStore(root,'b').list().length,0);}finally{await fs.rm(root,{recursive:true,force:true});}
 });
 
-test('turn validation preserves explicit target and prompt does not embed package answers',()=>{const b=body();const target=validateTurn(b);assert.equal(target.pageId,'1:2');assert.ok(makeTurnPrompt(b,'vizzie-check-card').startsWith('/vizzie-check-card\n'));assert.throws(()=>validateTurn({...b,selection:{...selection,fileKey:''}}));});
+test('turn validation preserves explicit target and prompt does not embed package answers',()=>{const b=body();const target=validateTurn(b);assert.equal(target.pageId,'1:2');assert.ok(makeTurnPrompt(b,'sample-badge').startsWith('/sample-badge\n'));assert.throws(()=>validateTurn({...b,selection:{...selection,fileKey:''}}));});
 
 test('maintenance refuses active native work and atomically rejects new turns until released',async t=>{
   const {b,fake,request}=await fixture(t);const chat=await(await request('/chats',{})).json();await request(`/chats/${chat.id}/turn`,body());await until(()=>fake.prompts.length===1);
@@ -1623,7 +1623,7 @@ test('malformed and oversized unpaired websocket frames cannot stop the bridge o
   async function sendBadFrame(frame){await new Promise((resolve,reject)=>{
     const socket=net.connect({host:'127.0.0.1',port:b.server.address().port});let upgraded=false;const timer=setTimeout(()=>{socket.destroy();reject(Error('Bad peer was not closed'));},3000);
     socket.on('error',()=>{});socket.on('close',()=>{clearTimeout(timer);resolve();});
-    socket.on('connect',()=>socket.write(`GET /events HTTP/1.1\r\nHost: 127.0.0.1:${b.server.address().port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\nSec-WebSocket-Version: 13\r\nOrigin: null\r\n\r\n`));
+    socket.on('connect',()=>socket.write(`GET /events HTTP/1.1\r\nHost: 127.0.0.1:${b.server.address().port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${randomBytes(16).toString('base64')}\r\nSec-WebSocket-Version: 13\r\nOrigin: null\r\n\r\n`));
     socket.on('data',bytes=>{if(!upgraded){assert.match(bytes.toString(),/101 Switching Protocols/);upgraded=true;socket.write(frame);}});
   });}
   await sendBadFrame(Buffer.from([0x81,0x00]));
@@ -2240,15 +2240,15 @@ test('first knowledge install restarts process-cached discovery without creating
   const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'vd-team-cold-')));
   t.after(()=>fs.rm(root,{recursive:true,force:true}));
   const zip=new JSZip();zip.file('plugin.json',JSON.stringify({name:'example-team',version:'0.3.0'}));
-  zip.file('skills/vizzie-check-card/SKILL.md','---\nname: vizzie-check-card\ndescription: Check\n---\nRead rules.');
-  const names=['vizzie-check-card',...Array.from({length:13},(_,i)=>`example-skill-${i+1}`)];
+  zip.file('skills/sample-badge/SKILL.md','---\nname: sample-badge\ndescription: Check\n---\nRead rules.');
+  const names=['sample-badge',...Array.from({length:13},(_,i)=>`example-skill-${i+1}`)];
   for(const name of names.slice(1))zip.file(`skills/${name}/SKILL.md`,`---\nname: ${name}\ndescription: Check\n---\nTest.`);
   const bytes=await zip.generateAsync({type:'nodebuffer'}),fake=new FakeACP(),clients=[];
   const {b,request}=await fixture(t,{root,fake,
     discoverTeam: (user, commands, _, name, catalog) => discoverTeamPackage(user, commands, path.join(root, 'doubao'), name, catalog),
     acpFactory:options=>{
     const client=fake.createClient(options);clients.push(client);let cached=[];
-    client.start=async()=>{if(await fs.access(path.join(options.cwd,'.agents/skills/example-team/skills/vizzie-check-card/SKILL.md')).then(()=>true,()=>false))cached=names.map(name=>({name,description:'Check'}));};
+    client.start=async()=>{if(await fs.access(path.join(options.cwd,'.agents/skills/example-team/skills/sample-badge/SKILL.md')).then(()=>true,()=>false))cached=names.map(name=>({name,description:'Check'}));};
     const create=client.create;
     client.create=async(...args)=>{const session=await create(...args);client.emit('notification',{method:'session/update',params:{sessionId:session.sessionId,update:{sessionUpdate:'available_commands_update',availableCommands:[]}}});setTimeout(()=>client.emit('notification',{method:'session/update',params:{sessionId:session.sessionId,update:{sessionUpdate:'available_commands_update',availableCommands:cached}}}),20);return session;};
     return client;
@@ -2272,7 +2272,7 @@ test('first knowledge install restarts process-cached discovery without creating
 
   // A newly installed native catalog must also supersede an existing managed package.
   await fs.writeFile(path.join(root, 'native-skills.json'), JSON.stringify({
-    name: 'example-team', version: '0.3.2', skills: { 'vizzie-check-card': 'a'.repeat(64) },
+    name: 'example-team', version: '0.3.2', skills: { 'sample-badge': 'a'.repeat(64) },
   }));
   const switched = await b.capabilities('example-team');
   assert.equal(switched.team.status, 'missing');

@@ -3,16 +3,16 @@ import test from 'node:test';
 import { miniStatus, pixel, skillSeed } from '../src/v7-motion.js';
 
 test('V7 art keys use trimmed, case-sensitive identifiers and whole Unicode code points', () => {
-  assert.equal(skillSeed(' character-poster '), 3475918274);
+  assert.equal(skillSeed(' sample-banner '), 2680558492);
   assert.equal(skillSeed('A🦋B'), 2650126469);
-  assert.equal(skillSeed('麦位静态素材切图'), 2287361019);
+  assert.equal(skillSeed('示例图标导出'), 4061170559);
   assert.notEqual(skillSeed('a'), skillSeed('A'));
 });
 
 test('the pixel icon stays stable across renames and contains only generated glyphs', () => {
-  const name = 'character-poster';
-  const icon = pixel({ name, displayName: '人物海报' });
-  assert.equal(icon, pixel({ name: ' ' + name, displayName: '海报换人', order: 14 }));
+  const name = 'sample-banner';
+  const icon = pixel({ name, displayName: '示例横幅' });
+  assert.equal(icon, pixel({ name: ' ' + name, displayName: '横幅改色', order: 14 }));
   assert.match(icon, /viewBox="-1 -1 13 13"/);
   assert.match(icon, /<rect /);
   assert.doesNotMatch(pixel({ name: '<script>alert(1)</script>' }), /script/i);

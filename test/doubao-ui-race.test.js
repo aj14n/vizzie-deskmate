@@ -1049,7 +1049,7 @@ test('only the chat that finishes opening as the current view is reported to the
 test('canvas navigation is reconstructed from bound receipts and deduplicated per turn', () => {
   const fileKey = 'file-a', pageId = '1:1', requestId = 'turn-a';
   const binding = { fileKey, pageId, requestId };
-  const target = { fileKey, nodeId: '3:1', name: '头像框成品' };
+  const target = { fileKey, nodeId: '3:1', name: '示例徽章成品' };
   let seq = 0;
   const event = (kind, data, turn = requestId) => ({ seq: ++seq, requestId: turn, kind, data });
   const start = (callId, writes) => event('canvas_started', { callId, binding, writes });

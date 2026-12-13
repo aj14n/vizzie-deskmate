@@ -16,6 +16,7 @@ test('bundled notices preserve the license text from shipped browser dependencie
   const { migrationFiles } = migrationResources();
   const notices = migrationFiles['THIRD_PARTY_NOTICES.md'];
   for (const license of [
+    '@noble/hashes/LICENSE', 'sax/LICENSE.md', 'yaml/LICENSE',
     'svelte/LICENSE.md', 'esm-env/LICENSE', 'clsx/license', 'style-inject/LICENSE',
     'lie/license.md', 'immediate/LICENSE.txt', 'setimmediate/LICENSE.txt', 'pako/LICENSE',
   ]) {
