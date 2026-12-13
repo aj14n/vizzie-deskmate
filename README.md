@@ -6,13 +6,11 @@
 
 Ask Doubao Work about a selection in Figma Desktop, edit native layers, or export a frame without leaving your design file.
 
-> **0.2.20 is a release candidate.** The setup flow below requires a compatible connector. If your organization hasn't supplied a verified package and [Releases](https://github.com/aj14n/vizzie-deskmate/releases) has no compatible build, use the [local development build](#dev-en).
-
 ## Start in Figma
 
-You'll need an Apple Silicon Mac or Windows x64 computer, [Figma Desktop](https://www.figma.com/downloads/), and a signed-in Doubao Work account on the same computer. The standard connector needs [Node.js](https://nodejs.org/en/download) 20+ with npm. A platform-specific setup package can include its own runtime.
+You'll need an Apple Silicon Mac or Windows x64 computer, [Figma Desktop](https://www.figma.com/downloads/), and a signed-in Doubao Work account on the same computer. The standard connector needs [Node.js](https://nodejs.org/en/download) 20+ with npm. The organization setup flow uses the matching [first-use archive](https://github.com/aj14n/vizzie-deskmate/releases/latest) with its own runtime.
 
-Organization plugins are available to members granted access by their administrator. This repository provides source code. Team settings and skills are distributed separately.
+Organization plugins are available to members granted access by their administrator. This repository provides source code. The administrator includes the verification policy in the organization plugin. Doubao Work delivers enterprise skills separately.
 
 1. Open **Vizzie Deskmate** in a Figma design file you can edit. Click **复制准备指令** (Copy setup instructions).
 2. Paste the instructions into a new Doubao Work conversation and send once. Complete any sign-in and system permission prompts. Keep the plugin open. It connects automatically.
@@ -25,7 +23,7 @@ New chats can default to **全部允许** (Allow all) when supported. For a firs
 
 The plugin talks to a local connector on `localhost:4322` over HTTP and WebSocket. The connector uses ACP to run Doubao Work sessions and MCP to handle canvas operations. Requests can include selected text, layer metadata, previews and attachments. Doubao Work may process this data online. Use files you are allowed to share with the agent.
 
-Check **连接设置** for connector updates. Updates wait for active tasks. If activation fails, the installer attempts to restore the previous version. After reconnecting, check your chat and canvas before retrying. Figma plugin updates are distributed separately.
+Check **连接设置** for connector updates. Manual updates are the default. Enable **空闲时自动更新连接器** to install stable releases while the panel is open and idle. Updates wait for active tasks. If activation fails, the installer attempts to restore the previous version. After reconnecting, check your chat and canvas before retrying. Figma plugin updates are distributed separately.
 
 <a id="dev-en"></a>
 
@@ -58,13 +56,11 @@ The connector requires a file key and page ID for canvas requests. The developme
 
 在 Figma 桌面版选中图层，就能请豆包工作查看选区、修改原生图层或导出画板。
 
-> **0.2.20 处于候选阶段。** 如果组织尚未提供可信准备包，[版本列表](https://github.com/aj14n/vizzie-deskmate/releases)中也没有兼容版本，可以先[本地构建](#dev-zh)。
-
 ## 从 Figma 开始
 
-准备一台 Apple 芯片 Mac 或 Windows x64 电脑，在同一台电脑上安装 [Figma 桌面版](https://www.figma.com/downloads/)并登录豆包工作。标准连接器需要 [Node.js](https://nodejs.org/en/download) 20 或更高版本及 npm。平台专用准备包可以自带运行环境。
+准备一台 Apple 芯片 Mac 或 Windows x64 电脑，在同一台电脑上安装 [Figma 桌面版](https://www.figma.com/downloads/)并登录豆包工作。标准连接器需要 [Node.js](https://nodejs.org/en/download) 20 或更高版本及 npm。组织版初装指令会让 Agent 下载[对应平台的通用准备包](https://github.com/aj14n/vizzie-deskmate/releases/latest)，其中已含运行环境。
 
-组织版插件仅对管理员授权的成员可见。仓库提供插件和连接器源码，团队配置与知识包由组织单独分发。
+组织版插件仅对管理员授权的成员可见。管理员在组织版中加入校验配置，连接授权后自动同步到本机。企业技能由豆包工作独立分发。
 
 1. 在可编辑的 Figma 设计文件里打开「设计同桌」，点击 **复制准备指令**。
 2. 在豆包工作中新建对话，粘贴并发送一次。按提示完成登录或系统授权，保持插件打开。准备完成后会自动连接并进入首页。
@@ -77,7 +73,7 @@ The connector requires a file key and page ID for canvas requests. The developme
 
 插件通过 `localhost:4322` 与本机连接器通信。连接器通过 ACP 管理豆包工作会话，通过 MCP 处理画布操作。请求可能包含选区文字、图层属性、预览和附件。豆包工作可能在线处理这些内容，请只使用允许交给 Agent 的文件。
 
-在「连接设置」查看连接器更新。更新会等待进行中的任务结束。新版本启动失败时，安装程序会尝试恢复上一版。重连后先检查对话和画布结果，再决定是否重试。Figma 插件单独更新。
+在「连接设置」查看连接器更新。默认手动更新。开启「空闲时自动更新连接器」后，面板打开且空闲时会安装新的正式版。更新会等待进行中的任务结束。新版本启动失败时，安装程序会尝试恢复上一版。重连后先检查对话和画布结果，再决定是否重试。Figma 插件单独更新。
 
 <a id="dev-zh"></a>
 

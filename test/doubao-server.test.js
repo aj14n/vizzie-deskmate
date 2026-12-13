@@ -2099,7 +2099,7 @@ test('bridge shutdown waits for a completed ACP turn to finish recording its res
 test('connector maintenance has a paired version-only endpoint independent from chats and canvas', async t => {
   const {request,url,b,root}=await fixture(t);
   assert.equal((await fetch(url+'/connector-update')).status,401);
-  assert.deepEqual(await (await request('/connector-update')).json(),{phase:'idle',updateProtocol:2});
+  assert.deepEqual(await (await request('/connector-update')).json(),{phase:'idle',updateProtocol:2,autoUpdate:false});
   assert.equal((await fetch(url+'/connector-update/open',{method:'POST',body:JSON.stringify({destination:'storage'})})).status,401);
   assert.equal((await request('/connector-update/open')).status,405);
   assert.equal((await request('/connector-update/open',{destination:'https://example.com/'})).status,400);
@@ -2403,4 +2403,48 @@ test('the installed minimum skill version applies even if a client omits or lowe
     const error = chat.events.findLast(e => e.kind === 'finished').data.error;
     assert.ok(error.includes(minimumSkillVersion === '0.3.11' ? '0.3.11' : '0.3.10'));
   }
+});
+
+test('only the paired panel can install a scoped enterprise policy, older panels cannot revert it', async t => {
+  const { request, url, root } = await fixture(t, {
+    discoverTeam: async (_, commands, source, name, native) => {
+      assert.equal(name, native.name);
+      return { status: 'missing', packages: [] };
+    },
+  });
+  const route = '/team-plugin/config', file = path.join(root, 'native-skills.json');
+  const headers = { 'X-Vizzie-Skill-Package': 'demo' };
+  const native = { name: 'demo', version: '1.0.0', skills: { card: 'a'.repeat(64) },
+    updates: { anchor: 'card', ids: { card: '123' }, publicKey: 'b'.repeat(64) } };
+  const config = { enterpriseOnly: true, skillPackage: 'demo', configRevision: 1, native };
+  assert.equal((await fetch(url + route, { method: 'POST', body: JSON.stringify(config), headers })).status, 401);
+  assert.equal((await request(route, config)).status, 400);
+  assert.equal((await request(route, config, { 'X-Vizzie-Skill-Package': 'other' })).status, 409);
+  assert.equal((await request(route, { ...config, native: { ...native, updates: null } }, headers)).status, 409);
+  await assert.rejects(fs.access(file), { code: 'ENOENT' });
+  const result = await (await request(route, config, headers)).json();
+  assert.equal(result.team.nativeUpdates, true);
+  assert.equal(result.teamConfigProtocol, 1);
+  assert.ok(!JSON.stringify(result).includes(native.updates.publicKey));
+  const stat = await fs.stat(file);
+  assert.equal((await request(route, config, headers)).status, 200);
+  assert.equal((await fs.stat(file)).ino, stat.ino);
+  const revised = { ...config, minimumSkillVersion: '1.0.1' };
+  assert.equal((await request(route, revised, headers)).status, 409);
+  assert.equal((await request(route, { ...revised, configRevision: 2 }, headers)).status, 200);
+  assert.equal((await request(route, config, headers)).status, 200);
+  assert.equal(JSON.parse(await fs.readFile(file)).minimumSkillVersion, '1.0.1');
+});
+
+test('connector preferences are paired, strictly boolean and independent of manual updates', async t => {
+  const { request, url } = await fixture(t);
+  const route = '/connector-update/preference';
+  assert.equal((await fetch(url + route, { method: 'POST' })).status, 401);
+  assert.equal((await request(route, { autoUpdate: 'true' })).status, 400);
+  assert.equal((await request(route, { autoUpdate: true, version: '1.1.1' })).status, 400);
+  for (const autoUpdate of [true, false]) {
+    assert.equal((await request(route, { autoUpdate })).status, 200);
+    assert.equal((await (await request('/connector-update')).json()).autoUpdate, autoUpdate);
+  }
+  assert.equal((await (await request('/connector-update', { version: '1.0.0', automatic: true })).json()).phase, 'idle');
 });

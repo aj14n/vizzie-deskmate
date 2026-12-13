@@ -134,8 +134,19 @@ export function connectorUpdater({ root, release = packageRoot, current = VERSIO
       ? Math.min(prev.count+1,Number.MAX_SAFE_INTEGER) : 1;
     return {phase:'failed',...receipt,issue,error:userMessage,failureCount,...(missingBytes ? {missingBytes} : {})};
   }
-  function start(version, busy = false, recovery) {
+  const preference = path.join(root, 'connector-preferences.json');
+  function autoUpdate() {
+    try { return JSON.parse(fs.readFileSync(preference, 'utf8')).autoUpdate === true; }
+    catch { return false; }
+  }
+  function setAutoUpdate(enabled) {
+    if (typeof enabled !== 'boolean') throw Error('自动更新设置无效。');
+    writeState(preference, { autoUpdate: enabled });
+  }
+  function start(version, busy = false, recovery, automatic = false) {
     const previous = status();
+    if (automatic && (!autoUpdate() || busy || !ready() || recovery ||
+        (previous.phase === 'failed' && previous.version === version))) return previous;
     if (recovery && (!validRecovery(recovery) || previous.phase !== 'failed' || previous.version !== version ||
         previous.attemptId !== recovery.attemptId || previous.issue !== recovery.issue)) return previous;
     if (active.has(previous.phase)) {
@@ -159,5 +170,5 @@ export function connectorUpdater({ root, release = packageRoot, current = VERSIO
     catch (error) { recordUpdate(root, id, {phase:'failed',issue:publicUpdateFailure(error).issue}); }
     return status();
   }
-  return { status, start };
+  return { status, start, autoUpdate, setAutoUpdate };
 }

@@ -2,6 +2,10 @@
 
 Vizzie Deskmate includes the following third-party software in its Figma panel, connector or update helper. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md) for FigCC and FigClaw.
 
+## First-use archives
+
+The platform-specific first-use ZIP also distributes Node.js with npm, CPython from python-build-standalone, Pillow, NumPy and the production dependency tree. See `prepared/node/LICENSE` and the bundled npm directory, the license files in `prepared/python.tar.gz`, the respective wheel license directories in `prepared/wheels/` and the individual packages in `prepared/production.zip`. These components retain their respective licenses.
+
 ## Figma panel runtime
 
 ### @noble/hashes

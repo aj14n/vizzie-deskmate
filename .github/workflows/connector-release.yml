@@ -80,6 +80,8 @@ jobs:
           assets=(
             "$connector"
             vizzie-release.json
+            "vizzie-deskmate-first-use-$version-darwin-arm64.zip"
+            "vizzie-deskmate-first-use-$version-win32-x64.zip"
             "vizzie-deskmate-figma-$version.zip"
             "vizzie-deskmate-migration-mac-$version.zip"
             "vizzie-deskmate-migration-windows-$version.zip"

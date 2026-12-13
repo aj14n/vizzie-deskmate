@@ -25,7 +25,7 @@ const tar = process.platform === 'win32'
 
 async function download(url, maxBytes, digest) {
   if (!url.startsWith('https://')) throw Error('准备包子制品必须从 HTTPS 获取。');
-  const response = await fetch(url, { signal: AbortSignal.timeout(180000) });
+  const response = await fetch(url, { signal: AbortSignal.timeout(600000) });
   if (!response.ok || !response.body || !response.url.startsWith('https://')) throw Error('准备包下载失败：HTTP ' + response.status + ' ' + url);
   const chunks = [];
   let bytes = 0;

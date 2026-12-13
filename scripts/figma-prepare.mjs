@@ -74,6 +74,15 @@ export async function readExternalTeamConfig(filename) {
     throw Error('无法读取团队配置 JSON。');
   }
   if (!config) throw Error('团队配置须指定有效的 skillPackage，并选择 enterpriseOnly 或 HTTPS installUrl。');
+  if (config.enterpriseOnly) {
+    const file = path.join(path.dirname(resolved), 'native-skills.json');
+    if (config.native || config.setupUrl || (await fs.lstat(file).catch(() => null))?.size > 64 * 1024) {
+      throw Error('请使用企业配置和同目录的技能校验清单，无需指定安装包。');
+    }
+    const native = await readRegularFile(file).then(JSON.parse).catch(() => null);
+    config = parseTeamConfig({ configRevision: 1, ...config, native });
+    if (!config) throw Error('请检查同目录的 native-skills.json 及团队更新公钥。');
+  }
   return { config, directory: path.join(path.dirname(resolved), 'figma-team-release') };
 }
 

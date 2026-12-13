@@ -7,7 +7,7 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { DoubaoACP, discoverModels, defaultModel } from './doubao-acp.js';
 import { DoubaoStore, validId } from './doubao-store.js';
-import { previewDirectory } from './doubao-native-release.js';
+import { previewDirectory, syncNativeConfig } from './doubao-native-release.js';
 import { account, discoverTeamPackage, doubaoDataRoot, nativeSessionForWorkspace } from './doubao-discovery.js';
 import { canvasInstructions, figmaContext, handleMcp } from './doubao-mcp.js';
 import { mcpConfigFile } from './doubao-mcp-connection.js';
@@ -454,7 +454,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     const currentCommands = commands.get(discovery.sessionId) || [];
     const useNative = native?.name === skillPackage;
     if (useNative) enterpriseConfigured = true;
-    if ((previewRoot && !useNative) || (!native && nativeOnly())) return { managed: false, team: { status: 'missing', packages: [] } };
+    if (!useNative && nativeOnly()) return { managed: false, team: { status: 'missing', packages: [] } };
     const managed = !useNative && isManaged(skillPackage);
     const installed = managed ? await discoverManagedTeam(knowledge.paths, currentCommands) : null;
     const team = installed ?? await discoverTeam(userId, currentCommands, undefined, skillPackage, native, previewRoot);
@@ -477,7 +477,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       team = { status: 'unavailable', packages: [], issue: 'account_unavailable', message: error.message };
     }
     const permissionOptions = nativePermissionOption()?.options || [];
-    return { version: VERSION, connected: healthy, models: catalog, preferred, permissionOptions, teamSkillProtocol: 1, team,
+    return { version: VERSION, connected: healthy, models: catalog, preferred, permissionOptions, teamSkillProtocol: 1, teamConfigProtocol: 1, team,
       ...(managed && !team.issue ? { teamUpdateProtocol: 1, teamUpdate: knowledge.status() } : {}),
       canvas: { protocol: CANVAS_PROTOCOL, backgroundWrites: false, message: '关闭 Figma 插件后画布工具尚不可用。' } };
   }
@@ -1105,6 +1105,13 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         setupApproval = { challenge: body.challenge, expiresAt: Date.now() + 10 * 60_000 };
         return send(200, { approved: true });
       }
+      if (url.pathname === '/team-plugin/config') {
+        if (req.method !== 'POST' || !skillPackage) return send(400, { error: '缺少团队插件配置。' });
+        try { syncNativeConfig(nativeFile, skillPackage, body); }
+        catch { return send(409, { error: '团队配置同步失败，请联系管理员检查组织插件版本。' }); }
+        enterpriseConfigured = true;
+        return send(200, await capabilities(skillPackage));
+      }
       if(url.pathname==='/team-plugin/check' || url.pathname==='/team-plugin/update'){
         if(!isManaged(skillPackage))return send(404,{error:'此团队尚未配置知识服务。'});
         await checkAccount();
@@ -1122,13 +1129,23 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         try {await openUpdateDesktop(body.destination);return send(200,{opened:true});}
         catch {return send(503,{error:body.destination==='storage'?'请从系统设置打开存储空间。':'请从电脑上打开豆包工作。'});}
       }
+      if (url.pathname === '/connector-update/preference') {
+        if (port === 4332 || req.method !== 'POST' || typeof body?.autoUpdate !== 'boolean'
+            || Object.keys(body).length !== 1) return send(400, { error: '自动更新设置无效。' });
+        updater.setAutoUpdate(body.autoUpdate);
+        return send(200, { autoUpdate: updater.autoUpdate() });
+      }
       if(url.pathname==='/connector-update'){
         try {
-          if(req.method==='GET')return send(200,{...updater.status(), updateProtocol:2});
+          const receipt = status => ({ ...status, updateProtocol: 2, ...(port === 4332 ? {} : { autoUpdate: updater.autoUpdate() }) });
+          if(req.method==='GET')return send(200,receipt(updater.status()));
           if(req.method!=='POST')return send(405,{error:'此操作不可用。'});
-          if(!body || typeof body.version!=='string' || Object.keys(body).some(k=>k!=='version'&&k!=='recovery') ||
+          if(!body || typeof body.version!=='string' || Object.keys(body).some(k=>k!=='version'&&k!=='recovery'&&k!=='automatic') ||
+             (Object.hasOwn(body,'automatic')&&(body.automatic!==true||port===4332||body.recovery)) ||
              (Object.hasOwn(body,'recovery')&&!validRecovery(body.recovery))) return send(400,{error:'更新请求无效。'});
-          return send(202,{...updater.start(body.version,[...store.chats.values()].some(c=>activeStates.has(c.state)),body.recovery), updateProtocol:2});
+          const busy = [...store.chats.values()].some(c => activeStates.has(c.state))
+            || closing || maintenanceUntil > Date.now() || knowledge?.switching();
+          return send(202, receipt(updater.start(body.version, busy, body.recovery, body.automatic)));
         } catch(error) {
           const {issue,userMessage,missingBytes}=publicUpdateFailure(error);
           return send(409,{phase:'failed',issue,error:userMessage,...(missingBytes?{missingBytes}:{}),updateProtocol:2});

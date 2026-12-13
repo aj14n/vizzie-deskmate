@@ -4,7 +4,7 @@ export const TEAM_CONFIG_SCRIPT_ID = 'vizzie-team-config';
 
 export function parseTeamConfig(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)
-      || Object.keys(value).some(key => !['skillPackage', 'installUrl', 'setupUrl', 'setupSha256', 'minimumSkillVersion', 'enterpriseOnly'].includes(key))
+      || Object.keys(value).some(key => !['skillPackage', 'installUrl', 'setupUrl', 'setupSha256', 'minimumSkillVersion', 'enterpriseOnly', 'native', 'configRevision'].includes(key))
       || !Object.hasOwn(value, 'skillPackage')) return null;
 
   const { skillPackage, installUrl, enterpriseOnly } = value;
@@ -36,6 +36,20 @@ export function parseTeamConfig(value) {
     if (Object.hasOwn(value, 'minimumSkillVersion')) {
       if (!isVersion(value.minimumSkillVersion)) return null;
       result.minimumSkillVersion = value.minimumSkillVersion;
+    }
+    if (Object.hasOwn(value, 'configRevision')) {
+      if (!enterpriseOnly || !Number.isSafeInteger(value.configRevision) || value.configRevision < 1) return null;
+      result.configRevision = value.configRevision;
+    }
+    if (Object.hasOwn(value, 'native')) {
+      const { native } = value;
+      if (!enterpriseOnly || result.setupUrl || !result.configRevision || !native?.updates) return null;
+      validateNativeCatalog(native, skillPackage);
+      if (Object.keys(native).some(k => !['name', 'version', 'skills', 'updates', 'minimumSkillVersion'].includes(k))
+          || Object.keys(native.updates).some(k => !['anchor', 'publicKey', 'ids'].includes(k))
+          || Array.isArray(native.updates.ids)
+          || Object.keys(native.updates.ids).some(k => !Object.hasOwn(native.skills, k))) return null;
+      result.native = native;
     }
     return result;
   } catch {

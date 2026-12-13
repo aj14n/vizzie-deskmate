@@ -6,6 +6,7 @@ import { VERSION } from '../bridge/doubao-version.js';
 import { maxReleaseBytes, releaseFeed } from '../src/doubao-updates.js';
 import { connectorArchive, connectorArchiveName } from './package-doubao.mjs';
 import { figmaArtifactFiles, readPanel, writeArtifactDirectory } from './figma-prepare.mjs';
+import { buildPreparedArchive } from './package-prepared.mjs';
 import { migrationResources } from './migration/resources.mjs';
 import { json, sha256, zipFiles } from './release-archive.mjs';
 
@@ -30,6 +31,8 @@ export async function releaseFiles(commit) {
   ]);
   return {
     [connectorArchiveName]: connector,
+    ['vizzie-deskmate-first-use-' + VERSION + '-darwin-arm64.zip']: await buildPreparedArchive('darwin-arm64', panel),
+    ['vizzie-deskmate-first-use-' + VERSION + '-win32-x64.zip']: await buildPreparedArchive('win32-x64', panel),
     'vizzie-release.json': json({ version: VERSION, commit, sha256: sha256(connector), size: connector.length }),
     [`vizzie-deskmate-figma-${VERSION}.zip`]: figma,
     [`vizzie-deskmate-migration-mac-${VERSION}.zip`]: mac,

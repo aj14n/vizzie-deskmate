@@ -1,8 +1,10 @@
-import { createPublicKey, verify } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import sync from 'node:fs';
+import { createPublicKey, randomUUID, verify } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { validateNativeCatalog } from '../src/doubao-team-config.js';
+import { parseTeamConfig, stricterMinimum, validateNativeCatalog } from '../src/doubao-team-config.js';
 import { hasNewerRelease } from '../src/doubao-updates.js';
 
 export const releaseIndex = 'vd/release.json';
@@ -36,7 +38,32 @@ export async function localPreview(directory, name) {
   return preview;
 }
 
-// Only the installer can supply the trust root. The signed document travels
+// Keep the paired panel's trust root outside replaceable connector releases.
+// The read/compare/rename runs in one event-loop turn even with multiple files open.
+export function syncNativeConfig(file, name, input) {
+  const team = parseTeamConfig(input);
+  if (!team?.native || team.skillPackage !== name) throw Error('组织插件配置无效。');
+  const next = { ...team.native, configRevision: team.configRevision };
+  const minimum = stricterMinimum(next.minimumSkillVersion, team.minimumSkillVersion);
+  if (minimum) next.minimumSkillVersion = minimum;
+  let previous;
+  try { previous = JSON.parse(sync.readFileSync(file, 'utf8')); }
+  catch (e) { if (e.code !== 'ENOENT') throw e; }
+  if (previous !== undefined) {
+    validateNativeCatalog(previous, name);
+    if (previous.configRevision > next.configRevision || isDeepStrictEqual(previous, next)) return;
+    if (previous.configRevision === next.configRevision || hasNewerRelease(next.version, previous.version)) {
+      throw Error('组织插件配置冲突，请联系管理员检查配置版本。');
+    }
+  }
+  const tmp = file + '.' + randomUUID();
+  try {
+    sync.writeFileSync(tmp, JSON.stringify(next), { mode: 0o600, flag: 'wx' });
+    sync.renameSync(tmp, file);
+  } finally { sync.rmSync(tmp, { force: true }); }
+}
+
+// The paired panel or a legacy installer supplies the trust root. The signed document travels
 // inside one enterprise skill because the CLI does not install plugin.json.
 export async function nativeRelease(directory, baseline) {
   const updates = baseline.updates;

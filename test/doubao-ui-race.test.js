@@ -41,7 +41,7 @@ function view(overrides = {}) {
     selection: null, fileIndex: undefined,
     lastNativeRefresh: 0, nativeSettleTimer: undefined, inventoryRevision: 0, readingInventory: 0, refreshing: false, teamRefreshPending: false, teamInstallPending: false,
     teamReturnTimer: undefined, teamConfig: null, knowledge: null, knowledgeRevision: 0, checkingKnowledge: false, knowledgeNotice: '', knowledgeUpdating: false, teamVersion: '',
-    updateRevision: 0, updateRead: undefined, updateNotice: '', statusUnavailableSince: 0,
+    savingPreference: false, autoUpdate: undefined, updateRevision: 0, updateRead: undefined, updateNotice: '', statusUnavailableSince: 0,
     repairFor: undefined, copiedFor: undefined, actionBusy: false, actionIssue: '', helperFailed: false, copyMessage: '', copiedUpdateHelp: '已复制，发给豆包工作 Agent 修复',
     storageOpened: false, catalogMessage: '', connectorAhead: false,
     updateFeedback, updateIssue, document: { hidden: false },
@@ -1677,4 +1677,22 @@ test('enterprise panels refuse managed copies and reload a healthy native catalo
   t.mock.timers.tick(50);
   await settled();
   assert.equal(panel.capabilities.team.packages[0].version,'0.3.5');
+});
+
+test('the paired panel syncs policy on negotiation, keeps chat available on conflict and directs legacy users to update', async () => {
+  const calls = [];
+  const teamConfig = { enterpriseOnly: true, skillPackage: 'demo', native: { name: 'demo' } };
+  const caps = { ...teamCapabilities('ready', [exampleSkill]), teamConfigProtocol: 1 };
+  const { context } = view({ teamConfig, connected: false, api: async (route, body, signal, scoped) => {
+    calls.push([route, scoped]);
+    if (route === '/capabilities') return caps;
+    assert.equal(body, teamConfig);
+    throw Object.assign(Error(), { status: 409 });
+  } });
+  context.validateCapabilities(await context.readCapabilities(() => true, true));
+  assert.deepEqual(calls, [['/capabilities', false], ['/team-plugin/config', true]]);
+  assert.equal(context.capabilities.team.issue, 'config_conflict');
+  context.validateCapabilities({ ...caps, teamConfigProtocol: undefined });
+  assert.equal(context.capabilities.team.issue, 'connector_update');
+  assert.equal(context.capabilities.team.packages.length, 0);
 });

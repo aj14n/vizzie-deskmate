@@ -160,7 +160,7 @@ async function prepareKnowledge(connector, { source, skillPackage, minimumVersio
         const old = await readOptional(target);
         if (old) {
           const previous = JSON.parse(old);
-          if (previous.name !== name || (previous.updates && !catalog.updates)) return failure('configuration');
+          if (previous.configRevision || previous.name !== name || (previous.updates && !catalog.updates)) return failure('configuration');
         }
         if (old !== contents) {
           const temporary = target + '.' + randomUUID();
@@ -265,7 +265,7 @@ async function setupAgent({ values }) {
   let knowledge = failure('connector');
   if (available(active) && !hasNewerRelease(active.installation.version, VERSION) && verifiedAgent(active).phase === 'ready') {
     try {
-      knowledge = await prepareKnowledge(active, { source, skillPackage, minimumVersion,
+      knowledge = values['panel-config'] ? { phase: 'pending', source: 'panel' } : await prepareKnowledge(active, { source, skillPackage, minimumVersion,
         required: values['team-source'] !== undefined, progress });
     } catch (error) {
       knowledge = failure(error.name === 'TimeoutError' ? 'timeout' : error.issue || 'network');
@@ -325,7 +325,7 @@ async function setup() {
 const agentMode = process.argv.includes('--agent', 2);
 try {
   if (agentMode) await setupAgent(parseArgs({ options: {
-    agent: { type: 'boolean' }, 'setup-challenge': { type: 'string' }, 'skill-package': { type: 'string' }, 'skill-version': { type: 'string' }, 'team-source': { type: 'string' },
+    agent: { type: 'boolean' }, 'panel-config': { type: 'boolean' }, 'setup-challenge': { type: 'string' }, 'skill-package': { type: 'string' }, 'skill-version': { type: 'string' }, 'team-source': { type: 'string' },
   } }));
   else await setup();
 } catch (error) {

@@ -12,9 +12,9 @@
 | 只有仓库源码 | 按[本机开发与验收](#vd-dev)生成开发插件，导入后再回来继续 |
 | 只有连接器安装包 | 先取得配套的 Figma 插件。安装包自身不会在 Figma 中添加组织入口 |
 
-准备一台 Apple 芯片 Mac 或 Windows x64 电脑，安装 Figma 桌面版并登录豆包工作。标准包需要 Node.js 20 或更高版本及 npm。若管理员提供了包含运行环境的准备包，请确认它与你的系统和处理器匹配。首次准备可能需要联网获取依赖和豆包 CLI。
+准备一台 Apple 芯片 Mac 或 Windows x64 电脑，安装 Figma 桌面版并登录豆包工作。标准包需要 Node.js 20 或更高版本及 npm。组织版初装会按系统和处理器选择带运行环境的通用准备包。首次准备可能需要联网获取依赖和豆包 CLI。
 
-这版面板的自动准备流程需要 0.2.20 或更高版本的连接器。请先确认[版本列表](https://github.com/aj14n/vizzie-deskmate/releases)中有兼容的正式版，或使用管理员提供的可信准备包。候选版本可以按本文末尾的步骤在本机验证。
+组织版同步校验配置需要 0.2.21 或更高版本的连接器。Agent 从 [GitHub 正式版](https://github.com/aj14n/vizzie-deskmate/releases/latest) 获取对应平台的 first-use ZIP，核对大小和 SHA-256 后再安装。团队标识、校验清单和公钥由已授权的组织插件传给本机连接器，无需再次粘贴。
 
 1. 在可编辑的 Figma 设计文件里打开「设计同桌」，点 **复制准备指令**。
 2. 在同一台电脑的豆包工作中新建对话，粘贴并发送一次。保持插件打开，需要扫码、登录或系统授权时按提示完成。
@@ -42,6 +42,8 @@
 单个导出文件上限为 64 MiB。PNG 和 JPG 长边最多 16384 像素，总像素最多 64 × 1024 × 1024。超限时缩小尺寸或拆分导出。导出过程中请保持插件连接并停留在目标页面。若只读导出中断，检查回复中是否已有完整文件，再决定是否重试。
 
 ## 更新连接器
+
+默认仅提示。开启「连接设置 → 空闲时自动更新连接器」后，本机会记住选择。面板打开且可见时会定期检查正式版。所有对话空闲后才能自动启动更新，同一版本失败后需要手动重试。
 
 1. 打开「连接设置」，有可用版本时按提示更新。若任务在等你回答或授权，先处理任务。连接器会等任务结束再切换。
 2. 更新期间可能短暂断开。恢复后检查连接器版本、原会话和画布结果。如果面板提供更新助手，只使用与系统对应的可信版本，解压后按提示运行。
@@ -90,7 +92,8 @@ npm run figma:dev -- --archive "/path/to/local.zip" --team-config "/path/to/team
 ```
 
 - `--archive` 选择可信的本机连接器 ZIP，支持普通版、当前平台准备包和团队包。默认读取 `dist-doubao` 中当前版本的普通版。构建时核对同目录下的 `<文件名>.sha256` 或 `SHA256SUMS`，复制出来的指令也会要求解压前校验。仅使用自己构建或已确认来源的安装包。
-- `--team-config` 从仓库外读取团队 JSON，如 `{"skillPackage":"example","installUrl":"https://example.org/install"}`。如需版本下限，可加 `minimumSkillVersion`。使用内置团队服务的安装包时，技能包标识和安装入口需一致。团队配置本身不会提供知识包文件。
+- 企业版使用仓库外的 `team.json`，例如 `{"skillPackage":"example","enterpriseOnly":true,"configRevision":1}`。同目录需有 `native-skills.json`，包含名称、基线版本、技能摘要和用于验证后续签名版本的公钥、清单载体及技能 ID。仅在校验配置变化时递增 `configRevision`。请勿包含私钥或凭据。管理员使用原插件 ID 运行 `npm run figma:prepare -- --team-config /path/to/team.json`，核对私有制品后在 Figma 手动发布组织可见的更新。兼容的技能和连接器更新各自独立发布。
+- 其他分发模式也可用 `--team-config` 从仓库外读取团队 JSON，如 `{"skillPackage":"example","installUrl":"https://example.org/install"}`。如需版本下限，可加 `minimumSkillVersion`。使用内置团队服务的安装包时，技能包标识和安装入口需一致。团队配置本身不会提供知识包文件。
 - 如需复用已有开发入口，可传 `--plugin-id vizzie-deskmate-dev-example --output figma-dev-example`。输出目录为 `output/figma-dev-example`，服务和数据仍使用开发版的 4332 环境。
 
 ### 通用构建与组织版

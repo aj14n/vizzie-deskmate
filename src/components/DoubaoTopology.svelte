@@ -5,6 +5,7 @@
   let {
     connected, pending, detected, label, version, availableVersion, updating,
     update, disconnect, setupAction, recovery, updateDisabled, disconnectDisabled,
+    autoUpdate, savingPreference, toggleAutoUpdate,
     latest = false, phase = 'idle',
   } = $props();
 
@@ -98,6 +99,12 @@
         <span class="vd-status-pill is-online">✓ 已是最新</span>
       {/if}
     </div>
+    {#if connected && autoUpdate !== undefined}
+      <button class="vd-auto-update" type="button" role="switch" aria-checked={autoUpdate}
+        disabled={updating || savingPreference} onclick={toggleAutoUpdate}>
+        空闲时自动更新连接器<span aria-hidden="true"></span>
+      </button>
+    {/if}
     {#if updating}
       <div class="vd-progress-wrap">
         <div class="vd-progress-track" aria-hidden="true">

@@ -146,3 +146,26 @@ test('plugin ID and private plugin API flags resolve safely from environment', (
   assert.equal(resolvePrivatePluginApi({ VIZZIE_ENABLE_PRIVATE_PLUGIN_API: '1' }), true);
   assert.equal(resolvePrivatePluginApi({ VIZZIE_ENABLE_PRIVATE_PLUGIN_API: 'true' }), true);
 });
+
+test('organization builds require a public verification policy and keep it out of the setup instruction', async t => {
+  const { preparationInstruction, createSetup } = await import('../src/doubao-onboarding.js');
+  const dir = await directory(t), file = path.join(dir, 'team.json');
+  const catalog = path.join(dir, 'native-skills.json');
+  const team = { enterpriseOnly: true, skillPackage: 'private-example' };
+  const native = { name: team.skillPackage, version: '1.0.0', skills: { example: 'a'.repeat(64) },
+    updates: { anchor: 'example', ids: { example: '123456789' }, publicKey: 'b'.repeat(64) } };
+  await fs.writeFile(file, JSON.stringify(team));
+  await assert.rejects(readExternalTeamConfig(file), /native-skills/);
+  await fs.writeFile(catalog, JSON.stringify({ ...native, privateKey: 'never' }));
+  await assert.rejects(readExternalTeamConfig(file), /native-skills/);
+  await fs.writeFile(catalog, JSON.stringify(native));
+  const { config } = await readExternalTeamConfig(file);
+  assert.deepEqual(config, { ...team, configRevision: 1, native });
+  const setup = createSetup(), text = preparationInstruction({ setup, team: config });
+  assert.match(text, /releases\/latest/);
+  assert.match(text, /first-use-/);
+  assert.match(text, /--panel-config/);
+  for (const secret of [setup.verifier, team.skillPackage, native.updates.publicKey, '--skill-package', '--skill-version']) {
+    assert.ok(!text.includes(secret));
+  }
+});

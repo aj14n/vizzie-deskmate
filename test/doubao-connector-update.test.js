@@ -248,3 +248,24 @@ test('a failed loopback health check is a local recovery issue',async t=>{
   t.mock.method(globalThis,'fetch',async()=>{throw Object.assign(Error('private health detail'),{code:'ECONNREFUSED'});});
   await assert.rejects(verifiedInstallation(info.base,info.root,info.current),{issue:'local_problem'});
 });
+
+test('automatic updates require a persisted opt-in and idle service, never retry a failed release', async t => {
+  const info = await installation(t), launches = [];
+  const controller = () => connectorUpdater({ ...info, ready: () => true, launch: (...args) => launches.push(args) });
+  const start = (busy = false) => controller().start('0.2.16', busy, undefined, true);
+  assert.equal(controller().autoUpdate(), false);
+  assert.equal(start().phase, 'idle');
+  controller().setAutoUpdate(true);
+  assert.equal(controller().autoUpdate(), true);
+  assert.equal(start(true).phase, 'idle');
+  controller().setAutoUpdate(false);
+  assert.equal(start().phase, 'idle');
+  controller().setAutoUpdate(true);
+  assert.equal(start().phase, 'preparing');
+  assert.equal(start().phase, 'preparing');
+  recordUpdate(info.root, launches[0][2][3], { phase: 'failed', issue: 'doubao_login' });
+  assert.equal(start().phase, 'failed');
+  assert.equal(launches.length, 1);
+  assert.equal(controller().start('0.2.16').phase, 'preparing');
+  assert.equal(launches.length, 2);
+});

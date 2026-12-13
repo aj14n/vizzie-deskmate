@@ -18,8 +18,8 @@ export function preparationInstruction({ team, connector, setup }) {
   if (!validSetup(setup)) throw Error('准备指令已过期，请重新复制。');
   const config = team == null ? null : parseTeamConfig(team);
   if (team != null && !config) throw Error('团队准备信息无效，请重新打开插件。');
-  const args = ['--agent', '--setup-challenge', bytesToHex(sha256(setup.verifier)), ...(config ? ['--skill-package', config.skillPackage] : []),
-    ...(config?.minimumSkillVersion ? ['--skill-version', config.minimumSkillVersion] : [])];
+  const args = ['--agent', '--setup-challenge', bytesToHex(sha256(setup.verifier)), ...(config?.native ? ['--panel-config'] : config ? ['--skill-package', config.skillPackage] : []),
+    ...(!config?.native && config?.minimumSkillVersion ? ['--skill-version', config.minimumSkillVersion] : [])];
   return [
     '请在本机为 Figma 插件「设计同桌」准备运行环境。只在需要我登录、扫码或确认系统权限时暂停，完成后继续。保留现有配对、会话和作品，已有更新版本不要降级。',
     ...(DEV_SETUP ? [DEV_SETUP.instructions, DEV_SETUP.command + args.join(' ')] : publishedSetup(config, connector, args)),
@@ -30,6 +30,16 @@ export function preparationInstruction({ team, connector, setup }) {
 }
 
 function publishedSetup(config, connector, args) {
+  if (config?.native) {
+    return [
+      '读取 GitHub 正式版 ' + releaseFeed + '，仅使用 v0.2.21 或更高的稳定版本。取 tag_name 去掉 v 作为版本。',
+      '仅支持 Apple 芯片 Mac（darwin-arm64）与 Windows x64（win32-x64）。按本机平台选取 assets 中唯一的 vizzie-deskmate-first-use-<版本>-<平台>.zip。',
+      '仅从 https://github.com/aj14n/vizzie-deskmate/releases/download/<tag_name>/ 下载该附件，先核对大小和该附件 digest 中的 SHA-256，再解压到新临时目录并进入该目录。来源不可用、校验值缺失或不符时停止并说明原因。',
+      'Mac   /bin/bash ./Install.command ' + args.join(' '),
+      'Windows   cmd.exe /d /c Install.cmd ' + args.join(' '),
+      'knowledge 为 pending 时由 Figma 连接后自动检查，请勿另行安装技能。',
+    ];
+  }
   const release = connector ? parseConnectorCatalog({ connector }).connector : null;
   const source = config?.setupUrl ? { setupUrl: config.setupUrl, setupSha256: config.setupSha256 }
     : release && !hasNewerRelease(release.version, VERSION) ? release : { catalog: releaseFeed };
