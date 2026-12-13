@@ -250,6 +250,21 @@ test('opening the packaged installer reinstalls an unregistered service and reta
   const teamSource = path.join(source, 'team-source');
   const providerConfig = path.join(data, 'team-provider.json');
   await fs.mkdir(teamSource);
+  await t.test('a native team distribution retains its minimum skill version after setup', async () => {
+    const catalog = { name: skillPackage, version: '0.3.2', skills: { check: 'a'.repeat(64) } };
+    const file = path.join(teamSource, 'native-skills.json');
+    await fs.writeFile(file, JSON.stringify(catalog));
+    await fs.writeFile(path.join(teamSource, 'team.json'), JSON.stringify({
+      skillPackage, installUrl: 'https://example.test/install', minimumSkillVersion: '0.3.3',
+    }));
+    const result = await setupAgent(undefined, 0, ['--skill-version', '0.3.1']);
+    assert.equal(result.approved, true);
+    assert.deepEqual(result.knowledge, outdated.knowledge);
+    assert.deepEqual(JSON.parse(await fs.readFile(path.join(data, 'native-skills.json'), 'utf8')),
+      { ...catalog, minimumSkillVersion: '0.3.3' });
+    await fs.unlink(file);
+    await fs.unlink(path.join(data, 'native-skills.json'));
+  });
   await fs.writeFile(path.join(teamSource, 'team.json'), JSON.stringify({ skillPackage, installUrl: 'https://example.test/install' }));
   await fs.writeFile(path.join(teamSource, 'provider.mjs'), 'export const release = () => {}; export const download = () => {};');
   const activityBefore = await fs.readFile(activity, 'utf8');

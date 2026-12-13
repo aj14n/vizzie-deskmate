@@ -8,12 +8,13 @@
 [![Platform](https://img.shields.io/badge/Platform-macOS%20arm64%20%7C%20Windows%20x64-lightgrey.svg)](#quick-start-en)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20-339933.svg)](https://nodejs.org/en/download)
 
-A Figma Desktop plugin and local connector that bridges your active Figma canvas with your local **Doubao Work** agent—enabling selection inspection, permission-gated native canvas editing, and design exports.
+A Figma Desktop plugin and local connector that bridges your active Figma canvas with your local **Doubao Work** agent—enabling selection inspection, native canvas editing, and design exports.
 
 ## Features
 
 - **Canvas Context Reading** — Capture the current file, page, and up to 12 selected layers (metadata, text styles, and visual previews) for your local agent.
-- **Structured Canvas Editing** — Create, clone, style, reparent, update text ranges, manage components, and swap image fills via 1–100 validated structured operations (no arbitrary `eval`). All writes require user approval.
+- **Structured Canvas Editing** — Create, clone, style, reparent, update text ranges, manage components, and swap image fills via 1–100 validated structured operations (no arbitrary `eval`).
+- **Tool Permissions** — New chats default to **Allow all** when supported by Doubao Work. The agent can edit the canvas without asking for confirmation. To review each tool call, select **Always ask** in Run Settings.
 - **Native Design Export** — Export layers as `PNG`, `JPG`, `SVG`, or `PDF` with custom scale/dimension constraints and chunked downloads up to 64 MB.
 - **Local-First Security** — Loopback-only (`localhost:4322`) bridge with automatic authorization during setup, Figma target-page validation, and per-account session isolation.
 - **Managed Lifecycle** — Built-in connector update checks, task-safe restarts, and optional external team-skill configuration (kept outside this public repository).
@@ -94,12 +95,13 @@ Licensed under the [MIT License](LICENSE). See [NOTICE.md](NOTICE.md) and [THIRD
 [![Platform](https://img.shields.io/badge/Platform-macOS%20arm64%20%7C%20Windows%20x64-lightgrey.svg)](#quick-start-zh)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20-339933.svg)](https://nodejs.org/en/download)
 
-连接 Figma 桌面版画布与本机 **豆包工作** Agent 的插件与本地连接器，支持读取选区上下文、授权后编辑原生画布以及导出设计资产。
+连接 Figma 桌面版画布与本机 **豆包工作** Agent 的插件与本地连接器，支持读取选区上下文、编辑原生画布以及导出设计资产。
 
 ## 核心特性
 
 - **选区与画布读取** — 读取当前文件、页面及最多 12 个选中图层的属性、文本样式与视觉预览，直接交给本机 Agent 检查或分析。
-- **结构化画布编辑** — 通过 1–100 项结构化操作创建、复制、修改样式与排版、编辑文本区间、管理组件及替换图片填充（不执行任意 `eval`），所有写入均需用户确认。
+- **结构化画布编辑** — 通过 1–100 项结构化操作创建、复制、修改样式与排版、编辑文本区间、管理组件及替换图片填充（不执行任意 `eval`）。
+- **工具权限** — 在豆包工作支持的情况下，新对话默认「全部允许」，Agent 可以直接修改画布。如需逐次确认工具调用，请在「运行设置」中选择「始终询问」。
 - **原生设计导出** — 支持导出 `PNG`、`JPG`、`SVG`、`PDF`，可指定位图倍率或尺寸，分块传输并下载最高 64 MB 的成品文件。
 - **本地安全隔离** — 仅监听本机回环地址（`localhost:4322`），支持自动连接授权、目标文件/页面校验与多账号会话隔离。
 - **平滑更新与扩展** — 内置连接器更新检测与任务安全重启；支持通过外部配置接入团队技能包（不随公开仓库分发）。

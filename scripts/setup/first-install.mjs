@@ -10,8 +10,8 @@ import { inspectInstallation } from '../install-doubao.mjs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CANVAS_PROTOCOL } from '../../bridge/doubao-operation-contract.js';
 import { VERSION } from '../../bridge/doubao-version.js';
-import { parseTeamConfig } from '../../src/doubao-team-config.js';
-import { hasNewerRelease } from '../../src/doubao-updates.js';
+import { applySkillMinimum, parseTeamConfig, stricterMinimum, validateNativeCatalog } from '../../src/doubao-team-config.js';
+import { hasNewerRelease, isVersion } from '../../src/doubao-updates.js';
 import { ask } from '../migration/dialogs.mjs';
 import { loginForUpdate } from '../../bridge/doubao-update-login.js';
 
@@ -52,7 +52,6 @@ async function readOptional(file) {
 }
 
 const installationFile = path.join(base, 'installation.json');
-const versionPattern = /^(0|[1-9]\d{0,8})(\.(0|[1-9]\d{0,8})){2}$/;
 const failure = issue => ({ phase: 'failed', issue });
 
 async function verifiedConnector() {
@@ -66,14 +65,15 @@ async function verifiedConnector() {
 }
 
 function discoveredKnowledge(capabilities, skillPackage, minimumVersion) {
-  const team = capabilities.team;
+  const team = applySkillMinimum(capabilities.team, minimumVersion);
   const pkg = team?.packages?.[0];
-  if (capabilities.teamSkillProtocol === 1 && team?.status === 'ready' && team.packages.length === 1 && pkg.name === skillPackage
-      && versionPattern.test(pkg.version) && pkg.skills?.length && pkg.skills.every(skill => skill.available && skill.verified)) {
-    const source = pkg.source === 'managed' ? 'managed' : 'native';
-    return hasNewerRelease(pkg.version, minimumVersion)
-      ? { ...failure('outdated'), source, version: pkg.version, minimumVersion }
-      : { phase: 'ready', source, version: pkg.version };
+  if (capabilities.teamSkillProtocol !== 1 || team?.packages?.length !== 1 || pkg.name !== skillPackage) return;
+  const source = pkg.source === 'managed' ? 'managed' : 'native';
+  if (team.status === 'outdated') {
+    return { ...failure('outdated'), source, version: pkg.version, minimumVersion: team.minimumSkillVersion };
+  }
+  if (team.status === 'ready' && isVersion(pkg.version) && pkg.skills?.length && pkg.skills.every(skill => skill.available && skill.verified)) {
+    return { phase: 'ready', source, version: pkg.version };
   }
 }
 
@@ -139,7 +139,44 @@ async function prepareKnowledge(connector, { source, skillPackage, minimumVersio
   } catch { invalidConfig = true; }
   const name = skillPackage || team?.skillPackage || configured?.skillPackage;
   if (!name) return invalidConfig ? failure('configuration') : { phase: 'unconfigured' };
+  const teamMinimum = team?.skillPackage === name ? team.minimumSkillVersion
+    : configured?.skillPackage === name ? configured.minimumSkillVersion : undefined;
+  minimumVersion = stricterMinimum(minimumVersion, teamMinimum);
   progress('knowledge');
+  // The native desktop/CLI runtime manages downloads. Keep the private digest
+  // list outside the generic connector so an update retains the team's scope.
+  if (team && !invalidConfig && team.skillPackage === name) {
+    const native = await readOptional(path.join(source, 'native-skills.json'));
+    if (native !== null) {
+      try {
+        const catalog = JSON.parse(native);
+        validateNativeCatalog(catalog, name);
+        const minimum = stricterMinimum(catalog.minimumSkillVersion, teamMinimum);
+        const contents = minimum === catalog.minimumSkillVersion ? native : JSON.stringify({ ...catalog, minimumSkillVersion: minimum });
+        minimumVersion = stricterMinimum(minimumVersion, minimum);
+        const target = path.join(connector.installation.data, 'native-skills.json');
+        const old = await readOptional(target);
+        if (old && JSON.parse(old).name !== name) return failure('configuration');
+        if (old !== contents) {
+          const temporary = target + '.' + randomUUID();
+          try {
+            await fs.writeFile(temporary, contents, { mode: 0o600, flag: 'wx' });
+            await fs.rename(temporary, target);
+          } finally { await fs.rm(temporary, { force: true }); }
+        }
+      } catch { return failure('configuration'); }
+      // session/new may advertise commands just before the ZIPs finish unpacking.
+      const deadline = Date.now() + 8000;
+      let caps, result;
+      do {
+        caps = await requestConnector(connector.installation.port, connector.token, '/capabilities', { skillPackage: name });
+        result = discoveredKnowledge(caps, name, minimumVersion);
+        if (result || caps.team?.issue) break;
+        await new Promise(resolve => setTimeout(resolve, 400));
+      } while (Date.now() < deadline);
+      return result || failure(caps.team?.issue || caps.team?.status || 'unavailable');
+    }
+  }
   let capabilities = await connectorKnowledge(connector, name);
   if (capabilities.team?.issue) return failure(capabilities.team.issue);
   const discovered = discoveredKnowledge(capabilities, name, minimumVersion);
@@ -193,7 +230,7 @@ async function setupAgent({ values }) {
   if (skillPackage !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(skillPackage)) {
     throw new Error('团队技能包名称无效。');
   }
-  if (minimumVersion !== undefined && !versionPattern.test(minimumVersion)) {
+  if (minimumVersion !== undefined && !isVersion(minimumVersion)) {
     throw new Error('最低知识包版本无效。');
   }
   const source = path.resolve(values['team-source'] || path.join(root, 'team-source'));

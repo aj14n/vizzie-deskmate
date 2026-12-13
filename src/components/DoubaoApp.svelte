@@ -21,7 +21,7 @@
   import { updateFeedback, updateIssue } from './connector-update-feedback.js';
   import { downloadMigrationHelper } from '../doubao-migration.js';
   import { fetchCatalog, hasNewerRelease, parseConnectorCatalog, releaseFeed } from '../doubao-updates.js';
-  import { readTeamConfig } from '../doubao-team-config.js';
+  import { applySkillMinimum, readTeamConfig } from '../doubao-team-config.js';
   import { PLUGIN_ID, CONNECTOR_PORT } from '../doubao-plugin-config.js';
 
   type View = 'setup' | 'chat' | 'skills' | 'settings';
@@ -218,6 +218,7 @@
 
   function teamGuidance(team: any) {
     switch (team?.status) {
+      case 'outdated': return team.message;
       case 'ambiguous': return '请在豆包工作的插件管理中只保留一个团队插件版本，再点「刷新」。';
       case 'incompatible': return '请在豆包工作中更新团队插件，再点「刷新」。';
       case 'version_mismatch': return '请在豆包工作中更新团队插件并新建对话，再点「刷新」。';
@@ -728,7 +729,7 @@
 
   function shouldRefreshTeamOnReturn() {
     return !disposed && teamConfig && connected && !document.hidden && !minimized && capabilities?.teamSkillProtocol === 1
-      && (teamInstallPending || capabilities.team?.status === 'missing' || capabilities.team?.issue === 'account_unavailable'
+      && (teamInstallPending || ['missing', 'outdated'].includes(capabilities.team?.status) || capabilities.team?.issue === 'account_unavailable'
         || hasUnloadedTeamSkills(capabilities));
   }
 
@@ -1062,7 +1063,8 @@
       throw Error(connectorAhead ? '关闭并重新打开插件后即可使用新版设计同桌。' : '更新本机连接器后即可继续使用设计同桌。');
     }
     if (!next.connected) throw Error('未能连接豆包工作。请确认已登录，再重启连接程序。');
-    capabilities = next;
+    capabilities = teamConfig?.minimumSkillVersion
+      ? { ...next, team: applySkillMinimum(next.team, teamConfig.minimumSkillVersion) } : next;
     void readKnowledge(true);
   }
 
@@ -1286,6 +1288,7 @@
     const endpoint = socketGeneration, pairing = token;
     const text = currentDraft.prompt, files = [...currentDraft.attachments];
     const choice = { model, effort, skill, permissionMode: currentDraft.permissionMode ?? savedPermissionMode,
+      minimumSkillVersion: skill ? teamConfig?.minimumSkillVersion : undefined,
       expectedTeamVersion: skill ? teamVersion : undefined,
       expectedSkillHash: skill ? selectedSkill?.packageHash : undefined };
     sending = true;

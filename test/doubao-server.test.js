@@ -1,3 +1,4 @@
+import { doubaoDataRoot } from '../bridge/doubao-discovery.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -1830,6 +1831,33 @@ test('a partial team package validates the selected skill again before each nati
   await submit('A','a','old',/刷新/);
 });
 
+test('skill turns enforce the minimum skill version independently of the selected digest and retry ID', async t => {
+  const pkg = { version: '0.3.9', skills: [{ name: 'check', available: true, verified: true, packageHash: 'hash' }] };
+  const { b, fake, request } = await fixture(t, {
+    discoverTeam: async () => ({ status: 'partial', packages: [pkg] }),
+  });
+  const { id } = await (await request('/chats', {})).json();
+  const send = input => request('/chats/' + id + '/turn', input, teamHeader('demo'));
+  const skill = { skill: 'check', expectedSkillHash: 'hash', minimumSkillVersion: '0.3.10' };
+  const input = { ...body(), ...skill, expectedTeamVersion: pkg.version };
+  assert.equal((await send(input)).status, 202);
+  const chat = b.store.get(id);
+  await until(() => chat.state === 'failed' || fake.prompts.length);
+  assert.equal(fake.prompts.length, 0);
+  assert.match(chat.events.findLast(e => e.kind === 'finished').data.error, /0\.3\.10/);
+  assert.equal((await send(input)).status, 200);
+  assert.equal((await send({ ...input, minimumSkillVersion: '0.3.9' })).status, 409);
+  assert.equal((await send({ ...body(), ...skill, minimumSkillVersion: 'invalid' })).status, 400);
+  for (const version of [undefined, '0.3.10', '0.4.0']) {
+    if (version) pkg.version = version;
+    assert.equal((await send({ ...body(), ...(version ? skill : {}) })).status, 202);
+    await until(() => fake.pending.has(chat.sessionId));
+    fake.pending.get(chat.sessionId)({ stopReason: 'end_turn' });
+    await until(() => chat.state === 'done');
+  }
+  assert.deepEqual(fake.prompts.map(p => p.text.startsWith('/check')), [false, true, true]);
+});
+
 test('fresh VD chats default to native Allow all and preserve subsequent user choices and legacy history', async t => {
   const native = new FakeACP();
   let supported = ['ask_always', 'ask_risky', 'always_allow'];
@@ -2205,7 +2233,9 @@ test('first knowledge install restarts process-cached discovery without creating
   const names=['vizzie-check-card',...Array.from({length:13},(_,i)=>`example-skill-${i+1}`)];
   for(const name of names.slice(1))zip.file(`skills/${name}/SKILL.md`,`---\nname: ${name}\ndescription: Check\n---\nTest.`);
   const bytes=await zip.generateAsync({type:'nodebuffer'}),fake=new FakeACP(),clients=[];
-  const {b,request}=await fixture(t,{root,fake,acpFactory:options=>{
+  const {b,request}=await fixture(t,{root,fake,
+    discoverTeam: (user, commands, _, name, catalog) => discoverTeamPackage(user, commands, path.join(root, 'doubao'), name, catalog),
+    acpFactory:options=>{
     const client=fake.createClient(options);clients.push(client);let cached=[];
     client.start=async()=>{if(await fs.access(path.join(options.cwd,'.agents/skills/example-team/skills/vizzie-check-card/SKILL.md')).then(()=>true,()=>false))cached=names.map(name=>({name,description:'Check'}));};
     const create=client.create;
@@ -2228,6 +2258,14 @@ test('first knowledge install restarts process-cached discovery without creating
   assert.equal(result.phase,'done');assert.equal(clients.length,2);assert.equal(clients[0].closed,true);
   const caps=await b.capabilities('example-team');assert.equal(caps.team.status,'ready');assert.equal(caps.team.packages[0].skills.length,14);assert.equal(caps.team.packages[0].version,'0.3.0');
   assert.equal(b.store.list().length,0);assert.equal(fake.prompts.length,0);
+
+  // A newly installed native catalog must also supersede an existing managed package.
+  await fs.writeFile(path.join(root, 'native-skills.json'), JSON.stringify({
+    name: 'example-team', version: '0.3.2', skills: { 'vizzie-check-card': 'a'.repeat(64) },
+  }));
+  const switched = await b.capabilities('example-team');
+  assert.equal(switched.team.status, 'missing');
+  assert.equal(switched.teamUpdateProtocol, undefined);
 });
 
 test('skill-only and attachment-only turns work without effort options and still enforce team verification', async t => {
@@ -2295,4 +2333,45 @@ test('Agent setup requires installer approval and the original plugin verifier, 
   const later = Date.now() + 601000;
   t.mock.method(Date, 'now', () => later);
   assert.equal((await claim(verifier)).status, 202);
+});
+
+
+test('a verified flat skill resolves by native entry point even when a personal copy shares its slash command', async t => {
+  const { b, fake, request } = await fixture(t, {
+    discoverTeam: async () => ({ status: 'ready', packages: [{ source:'native', version:'0.3.4',
+      skills:[{ name:'check', available:true, verified:true, packageHash:'abc' }] }] }),
+  });
+  const { id } = await (await request('/chats', {})).json();
+  const input = { ...body(), prompt: 'Inspect the page', skill: 'check', expectedSkillHash:'abc' };
+  assert.equal((await request('/chats/' + id + '/turn', input, teamHeader('demo'))).status, 202);
+  await until(() => fake.prompts.length === 1);
+  const prompt = fake.prompts[0].text;
+  assert.ok(!prompt.startsWith('/check'));
+  assert.ok(prompt.includes(JSON.stringify(path.join(doubaoDataRoot(), 'agent_mode', '1234', 'workspace', '.skills', 'check', 'SKILL.md'))));
+  assert.ok(prompt.endsWith(input.prompt));
+  assert.ok(!prompt.includes('0.3.4'));
+  fake.pending.get(b.store.get(id).sessionId)({ stopReason:'end_turn' });
+  await until(() => b.store.get(id).state === 'done');
+});
+
+test('the installed minimum skill version applies even if a client omits or lowers its minimum', async t => {
+  const { root, b, fake, request } = await fixture(t, {
+    discoverTeam: async (user, commands, directory, name, catalog) => ({ status: 'ready', packages: [{
+      name, version: catalog.version, source: 'native', skills: [{ name: 'check', verified: true, available: true }],
+    }] }),
+  });
+  const catalog = { name: 'demo', version: '0.3.9', minimumSkillVersion: '0.3.10', skills: { check: 'a'.repeat(64) } };
+  await fs.writeFile(path.join(root, 'native-skills.json'), JSON.stringify(catalog));
+  assert.equal((await b.capabilities('demo')).team.status, 'outdated');
+  assert.equal((await b.capabilities('other')).team.status, 'ready');
+  for (const minimumSkillVersion of [undefined, '0.3.1', '0.3.11']) {
+    const { id } = await (await request('/chats', {})).json();
+    const input = { ...body(), skill: 'check', minimumSkillVersion };
+    assert.equal((await request('/chats/' + id + '/turn', input, teamHeader('demo'))).status, 202);
+    const chat = b.store.get(id);
+    await until(() => chat.state === 'failed' || fake.prompts.length);
+    assert.equal(fake.prompts.length, 0);
+    const error = chat.events.findLast(e => e.kind === 'finished').data.error;
+    assert.ok(error.includes(minimumSkillVersion === '0.3.11' ? '0.3.11' : '0.3.10'));
+  }
 });

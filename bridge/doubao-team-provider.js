@@ -20,5 +20,6 @@ export async function loadTeamProvider(root) {
   if (typeof provider.release !== 'function' || typeof provider.download !== 'function') {
     throw Error('团队知识服务不支持当前安装协议。');
   }
-  return { name: team.skillPackage, release: provider.release, download: provider.download };
+  return { name: team.skillPackage, minimumSkillVersion: team.minimumSkillVersion,
+    release: provider.release, download: provider.download };
 }

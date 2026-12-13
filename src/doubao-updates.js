@@ -1,6 +1,6 @@
 // Release packages use stable three-part versions. Unknown installations cannot be compared.
 const versionPattern = /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
-const isVersion = value => typeof value === 'string' && versionPattern.test(value);
+export const isVersion = value => typeof value === 'string' && versionPattern.test(value);
 
 export function hasNewerRelease(installed, released) {
   if (!isVersion(installed) || !isVersion(released)) return false;

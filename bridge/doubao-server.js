@@ -7,13 +7,15 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { DoubaoACP, discoverModels, defaultModel } from './doubao-acp.js';
 import { DoubaoStore, validId } from './doubao-store.js';
-import { account, discoverTeamPackage, nativeSessionForWorkspace } from './doubao-discovery.js';
+import { account, discoverTeamPackage, doubaoDataRoot, nativeSessionForWorkspace } from './doubao-discovery.js';
 import { canvasInstructions, figmaContext, handleMcp } from './doubao-mcp.js';
 import { mcpConfigFile } from './doubao-mcp-connection.js';
 import { VERSION } from './doubao-version.js';
 import { openUpdateDesktop } from './doubao-update-desktop.js';
 import { teamPackageManager, discoverManagedTeam, bindTeamWorkspace } from './doubao-team-package.js';
 import { loadTeamProvider } from './doubao-team-provider.js';
+import { applySkillMinimum } from '../src/doubao-team-config.js';
+import { isVersion } from '../src/doubao-updates.js';
 import { connectorUpdater, validRecovery } from './doubao-connector-update.js';
 import { publicUpdateFailure } from './doubao-update-issues.js';
 import { fetchConnectorCatalog } from './doubao-update-proof.js';
@@ -79,6 +81,7 @@ function acpRegistrationFailure(error) {
 export function validateTurn(body) {
   if (!validId(body.requestId)) throw Error('这条消息格式有误，请重新打开插件。');
   if (body.skill && (typeof body.skill !== 'string' || !body.skill.trim())) throw Error('所选技能无效。');
+  if (body.skill && body.minimumSkillVersion !== undefined && !isVersion(body.minimumSkillVersion)) throw Error('最低技能包版本无效。');
   if (typeof body.prompt !== 'string' || (!body.prompt.trim() && !body.skill && !body.attachments?.length)) throw Error('请先输入消息。');
   if (body.prompt.length > 32000) throw Error('消息太长，请缩短到 32,000 字符以内。');
   if (!body.selection || !body.selection.fileKey || !body.selection.pageId || !Array.isArray(body.selection.nodes)) throw Error('未能读取当前 Figma 页面，请在设计文件中重新打开插件。');
@@ -97,7 +100,13 @@ export function validateTurn(body) {
   if(body.attachments&&(!Array.isArray(body.attachments)||body.attachments.length>8))throw Error('每轮最多 8 个附件。');
   return selection;
 }
-export function makeTurnPrompt(body, skill) {
+export function makeTurnPrompt(body, skill, nativeSkillFile) {
+  // Bare slash commands can resolve to an older personal copy of the same skill.
+  if (nativeSkillFile) {
+    const instruction = '请执行本轮选择的 ' + skill + ' 技能。先用文件工具直接读取已核验的 ' +
+      JSON.stringify(nativeSkillFile) + '，以该文件所在目录解析技能引用。不要使用其他同名副本。读取失败时停止并说明。';
+    return body.prompt.trim() ? instruction + '\n' + body.prompt : instruction;
+  }
   return skill ? (body.prompt.trim() ? `/${skill}\n${body.prompt}` : `/${skill}`) : body.prompt;
 }
 
@@ -435,20 +444,25 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
   }
   function nativePermissionOption(){return discovery.configOptions?.find(option=>option.id==='_permissions');}
   async function teamCatalog(skillPackage) {
-    if(isManaged(skillPackage)){
-      const managed=await discoverManagedTeam(knowledge.paths,commands.get(discovery.sessionId)||[]);
-      if(managed)return managed;
-    }
-    return discoverTeam(userId, commands.get(discovery.sessionId) || [], undefined, skillPackage);
+    const native = await fs.promises.readFile(path.join(root, 'native-skills.json'), 'utf8')
+      .then(JSON.parse).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    const currentCommands = commands.get(discovery.sessionId) || [];
+    const useNative = native?.name === skillPackage;
+    const managed = !useNative && isManaged(skillPackage);
+    const installed = managed ? await discoverManagedTeam(knowledge.paths, currentCommands) : null;
+    const team = installed ?? await discoverTeam(userId, currentCommands, undefined, skillPackage, native);
+    const minimum = useNative ? native.minimumSkillVersion : managed ? provider.minimumSkillVersion : undefined;
+    return { team: applySkillMinimum(team, minimum), managed };
   }
   async function capabilities(skillPackage, refresh = false) {
     let team = { status: 'unconfigured', packages: [], message: '' };
+    let managed = false;
     try {
       if (!healthy) await recoverDiscovery(refresh);
       else if (refresh) await refreshDiscovery();
       if (skillPackage) {
         await checkAccount();
-        team = await teamCatalog(skillPackage);
+        ({ team, managed } = await teamCatalog(skillPackage));
       }
     } catch (error) {
       if (!skillPackage || error.accountIssue !== 'account_unavailable') throw error;
@@ -456,7 +470,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     }
     const permissionOptions = nativePermissionOption()?.options || [];
     return { version: VERSION, connected: healthy, models: catalog, preferred, permissionOptions, teamSkillProtocol: 1, team,
-      ...(isManaged(skillPackage) && !team.issue ? { teamUpdateProtocol: 1, teamUpdate: knowledge.status() } : {}),
+      ...(managed && !team.issue ? { teamUpdateProtocol: 1, teamUpdate: knowledge.status() } : {}),
       canvas: { protocol: CANVAS_PROTOCOL, backgroundWrites: false, message: '关闭 Figma 插件后画布工具尚不可用。' } };
   }
   async function refreshDiscovery() {
@@ -865,7 +879,6 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       const chatWorkspace=chat.cwd||(chat.sessionId?cwd:ownedWorkspace);
       fs.mkdirSync(chatWorkspace,{recursive:true,mode:0o700});
       if(chatWorkspace===ownedWorkspace||chatWorkspace===cwd)initializeWorkspaceInstructions(store.root,chatWorkspace);
-      if(isManaged(skillPackage))await bindTeamWorkspace(chatWorkspace,await knowledge.installed(),knowledge.paths);
       chat.cwd=chatWorkspace;
       const inputs=await captureInputs(chat,body);
       turn.resources=new Map();
@@ -880,13 +893,19 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         : undefined;
       if(efforts.length && !efforts.includes(effort))throw Error('这个模型不支持所选思考深度，请在运行设置中重新选择。');
       const mode=body.permissionMode||chat.permissionMode||'ask_always';
-      let skill;
+      let skill, nativeSkillFile;
       if(body.skill){
-        const team=await teamCatalog(skillPackage);
+        const { team: discovered, managed } = await teamCatalog(skillPackage);
+        const team = applySkillMinimum(discovered, body.minimumSkillVersion);
+        if (team.status === 'outdated') throw Error(team.message);
         const pkg=team.packages[0], selected=pkg?.skills.find(item=>item.name===body.skill);
         if(!['ready','partial'].includes(team.status)||!selected?.available||!selected.verified)throw Error(selected?.reason||team.message||'所选技能暂不可用，请刷新后重新选择。');
         if(body.expectedTeamVersion&&body.expectedTeamVersion!==pkg.version||body.expectedSkillHash&&body.expectedSkillHash!==selected.packageHash)throw Error('所选技能已更新，请刷新后重新发送。');
         skill=selected.name;
+        if (managed) await bindTeamWorkspace(chatWorkspace, await knowledge.installed(), knowledge.paths);
+        if (pkg.source === 'native') {
+          nativeSkillFile = path.join(doubaoDataRoot(), 'agent_mode', userId, 'workspace', '.skills', skill, 'SKILL.md');
+        }
       }
       checkCancelled();
       const waitingSince=performance.now();
@@ -930,7 +949,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       const interruption = new Promise((_, reject) => { turn.rejectPrompt = reject; });
       turn.prompted=true;
       refreshPromptTimeout(turn);
-      result=await Promise.race([interruption, turn.connection.client.prompt(turn.sessionId,makeTurnPrompt(body,skill),blocks)]);
+      result=await Promise.race([interruption, turn.connection.client.prompt(turn.sessionId,makeTurnPrompt(body,skill,nativeSkillFile),blocks)]);
     }catch(cause){
       error=cause;
       if(!turn.prompted)try{checkCancelled();}catch(cancelled){error=cancelled;}
@@ -1138,6 +1157,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
           prompt:body.prompt,selection,previews:body.selection.nodes.map(n=>n.previewDataUrl||''),attachments:body.attachments||[],
           model:body.model||'',effort:body.effort||'',permissionMode:body.permissionMode||'',skill:body.skill||'',
           expectedTeamVersion:body.expectedTeamVersion||'',...(body.expectedSkillHash?{expectedSkillHash:body.expectedSkillHash}:{}),
+          ...(body.skill && body.minimumSkillVersion ? { minimumSkillVersion: body.minimumSkillVersion } : {}),
           ...(body.skill&&skillPackage?{skillPackage}:{}),
         })).digest('hex');
         if(chat.requests[body.requestId])return chat.requests[body.requestId].fingerprint===fingerprint?send(200,{chatId:chat.id,requestId:body.requestId,state:chat.requests[body.requestId].state}):send(409,{error:'这条消息与之前发送的内容冲突，请先查看对话记录。'});

@@ -13,12 +13,13 @@ test('an external provider survives connector releases and never enters panel co
   await fs.mkdir(source);
   assert.equal(await loadTeamProvider(root),null);
   assert.equal((await installTeamKnowledge(root,1)).phase,'unconfigured');
-  const team={skillPackage:'example-team',installUrl:'https://example.test/install'};
+  const team={skillPackage:'example-team',installUrl:'https://example.test/install',minimumSkillVersion:'0.3.7'};
   await fs.writeFile(path.join(source,'team.json'),JSON.stringify(team));
   await fs.writeFile(path.join(source,'provider.mjs'),"export const release = async()=>({version:'1.0.0'}); export const download = async()=>Buffer.from('zip');");
   assert.equal(await configureTeamSource(root,source),true);
   const provider=await loadTeamProvider(root);
   assert.equal(provider.name,team.skillPackage);
+  assert.equal(provider.minimumSkillVersion,team.minimumSkillVersion);
   assert.equal((await provider.release()).version,'1.0.0');
   assert.equal(await configureTeamSource(root,source),false);
   await fs.rm(source,{recursive:true});

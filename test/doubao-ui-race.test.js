@@ -6,6 +6,7 @@ import ts from 'typescript';
 import { updateFeedback, updateIssue } from '../src/components/connector-update-feedback.js';
 import { hasNewerRelease, parseConnectorCatalog, releaseFeed } from '../src/doubao-updates.js';
 import { readUpdateInteractions } from '../src/doubao-update-interactions.js';
+import { applySkillMinimum } from '../src/doubao-team-config.js';
 import { doubaoReplies, latestTurnOutcome } from '../bridge/doubao-reply.js';
 
 const source = fs.readFileSync(new URL('../src/components/DoubaoApp.svelte', import.meta.url), 'utf8').match(/<script lang="ts">([\s\S]*?)<\/script>/)[1];
@@ -45,7 +46,7 @@ function view(overrides = {}) {
     storageOpened: false, catalogMessage: '', connectorAhead: false,
     updateFeedback, updateIssue, document: { hidden: false },
     reviewedCatalog: true, recoveryVersion: '0.2.15', releases: { connector: { version: '0.2.15' } },
-    releaseFeed, parseConnectorCatalog, checkingReleases: false, releaseError: false,
+    releaseFeed, parseConnectorCatalog, applySkillMinimum, checkingReleases: false, releaseError: false,
     catalogRequest: undefined, catalogPairing: undefined, checkedAt: 0, updateInterval: 1800000, updateRetryInterval: 60000,
     submittingUpdate: false, awaitingUpdateReceipt: false, updating: false, verifyingUpdate: false, offlineWithoutCatalog: false, updater: 'unknown', downloadingHelper: false,
     connectorUpdate: { phase: 'idle' }, installed: { connector: '' }, migrationHint: '', migrationTarget: '', hasNewerRelease, executorProtocol: 4,
@@ -1105,6 +1106,26 @@ const teamCapabilities = (status, skills = []) => ({
   team: { status, packages: skills.length ? [{ version: '0.2.3', skills }] : [] },
 });
 
+test('the panel hides outdated team skills until a refresh meets the minimum skill version', () => {
+  const { context: panel } = view({ teamConfig: { ...exampleTeamConfig, minimumSkillVersion: '0.3.10' } });
+  for (const status of ['ready', 'partial']) {
+    for (const version of ['0.3.9', undefined, '0.03.12', '0.3.10', '0.4.0']) {
+      const caps = teamCapabilities(status, [exampleSkill]);
+      caps.team.packages[0].version = version;
+      panel.validateCapabilities(caps);
+      const team = panel.capabilities.team;
+      if (version === '0.3.10' || version === '0.4.0') {
+        assert.equal(panel.teamSkills(team)[0].name, exampleSkill.name);
+        assert.equal(panel.teamGuidance(team), '');
+      } else {
+        assert.equal(panel.teamSkills(team).length, 0);
+        assert.match(panel.teamGuidance(team), /0\.3\.10/);
+        assert.equal(panel.connected, true);
+      }
+    }
+  }
+});
+
 test('the panel negotiates team scope without sending it to unsupported connectors', async () => {
   const calls = [];
   let legacy = true;
@@ -1254,6 +1275,7 @@ test('the result of an automatic catalog refresh cannot overwrite the next conne
 test('submitting a selected skill carries its version and digest through the snapshot', async () => {
   const requests = [];
   const { context } = view({
+    teamConfig: { ...exampleTeamConfig, minimumSkillVersion: '0.2.2' },
     skill: 'a', teamVersion: '0.2.3', selectedSkill: { packageHash: 'hash-a' },
     capabilities: teamCapabilities('ready', [exampleSkill]),
     api: async (route, body, signal, scoped) => requests.push({ route, body, scoped }),
@@ -1264,11 +1286,13 @@ test('submitting a selected skill carries its version and digest through the sna
   assert.equal(scoped, true);
   assert.equal(body.skill, 'a');
   assert.equal(body.expectedTeamVersion, '0.2.3');
+  assert.equal(body.minimumSkillVersion, '0.2.2');
   assert.equal(body.expectedSkillHash, 'hash-a');
   context.skill = '';
   context.drafts.A.prompt = 'regular turn';
   await context.submit();
   assert.equal(requests[1].scoped, false);
+  assert.equal(requests[1].body.minimumSkillVersion, undefined);
 });
 
 test('collapse leaves the native message relay live and expansion opens the same pending approval', async () => {

@@ -1,3 +1,5 @@
+import { hasNewerRelease, isVersion } from './doubao-updates.js';
+
 export const TEAM_CONFIG_SCRIPT_ID = 'vizzie-team-config';
 
 export function parseTeamConfig(value) {
@@ -25,7 +27,7 @@ export function parseTeamConfig(value) {
       result.setupSha256 = value.setupSha256;
     }
     if (Object.hasOwn(value, 'minimumSkillVersion')) {
-      if (typeof value.minimumSkillVersion !== 'string' || !/^(0|[1-9]\d{0,8})(\.(0|[1-9]\d{0,8})){2}$/.test(value.minimumSkillVersion)) return null;
+      if (!isVersion(value.minimumSkillVersion)) return null;
       result.minimumSkillVersion = value.minimumSkillVersion;
     }
     return result;
@@ -42,4 +44,26 @@ export function readTeamConfig(document) {
   } catch {
     return null;
   }
+}
+
+export function stricterMinimum(first, second) {
+  return first === undefined || hasNewerRelease(first, second) ? second : first;
+}
+
+export function applySkillMinimum(team, minimum) {
+  if (minimum === undefined || !['ready', 'partial', 'outdated'].includes(team?.status)) return team;
+  minimum = stricterMinimum(minimum, team.minimumSkillVersion);
+  const version = team.packages?.length === 1 ? team.packages[0].version : undefined;
+  if (isVersion(version) && !hasNewerRelease(version, minimum)) return team;
+  return { ...team, status: 'outdated', minimumSkillVersion: minimum,
+    message: `请将团队技能包更新到 ${minimum} 或更高版本，再点「刷新」。` };
+}
+
+export function validateNativeCatalog(catalog, name) {
+  if (catalog?.name !== name || !isVersion(catalog.version)
+      || (catalog.minimumSkillVersion !== undefined && !isVersion(catalog.minimumSkillVersion))
+      || !catalog.skills || typeof catalog.skills !== 'object' || Array.isArray(catalog.skills)
+      || !Object.keys(catalog.skills).length || Object.keys(catalog.skills).length > 128
+      || Object.entries(catalog.skills).some(([key, value]) => !/^[a-z0-9-]{1,128}$/.test(key)
+        || typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value))) throw Error('团队技能校验清单无效。');
 }

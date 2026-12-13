@@ -66,3 +66,63 @@ test('no configured skill package ignores legacy service selection', async t => 
   const result = await discoverTeamPackage('123', [], '/unused');
   assert.deepEqual(result, { status: 'unconfigured', packages: [], message: '' });
 });
+
+test('flat enterprise skills require the exact team hashes and live commands, ignoring other skills', async t => {
+  const { createHash } = await import('node:crypto');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-native-'));
+  t.after(() => fs.rm(root, {recursive:true,force:true}));
+  const dir = path.join(root,'agent_mode/123/workspace/.skills');
+  const commands = [{name:'example'}, {name:'unrelated'}];
+  const catalog = {name:'team',version:'0.3.4',skills:{}};
+  const discover = (list=commands,team='team',index=catalog) => discoverTeamPackage('123',list,root,team,index);
+  const text = '---\nname: example\nmetadata:\n  display_name: Example\n---\n';
+  const sha = value => createHash('sha256').update(value).digest();
+  catalog.skills.example = createHash('sha256').update('SKILL.md\0').update(sha(text))
+    .update('refs/data.txt\0').update(sha('abc')).digest('hex');
+  assert.equal((await discover()).status, 'missing');
+  for (const {name} of commands) {
+    await fs.mkdir(path.join(dir,name,'refs'),{recursive:true});
+    await fs.writeFile(path.join(dir,name,'SKILL.md'),text);
+    await fs.writeFile(path.join(dir,name,'refs/data.txt'),'abc');
+  }
+  const result = await discover();
+  assert.equal(result.status, 'ready');
+  assert.equal(result.packages[0].source,'native');
+  assert.deepEqual(result.packages[0].skills.map(s=>s.displayName), ['Example']);
+  assert.equal((await discover([])).status,'unavailable');
+  assert.equal((await discover(commands,'another')).status,'missing');
+  assert.equal((await discover(commands,'team',null)).status,'missing');
+  await fs.writeFile(path.join(dir,'example/refs/data.txt'),'changed');
+  assert.equal((await discover()).status,'version_mismatch');
+  await assert.rejects(discover(commands,'team',{...catalog,skills:{'../elsewhere':catalog.skills.example}}),/清单/);
+});
+
+test('a matching native catalog never falls back to a ready legacy plugin with the same name', async t => {
+  const { createHash } = await import('node:crypto');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-coexist-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const workspace = path.join(root, 'agent_mode/123/workspace');
+  const legacy = path.join(workspace, 'plugins/old');
+  const cached = path.join(legacy, 'skills/check');
+  await fs.mkdir(cached, { recursive: true });
+  await fs.writeFile(path.join(legacy, 'plugin.json'), JSON.stringify({ name: 'team', version: '0.3.1' }));
+  await fs.writeFile(path.join(cached, 'SKILL.md'), 'old');
+  await fs.cp(cached, path.join(workspace, '.user_skills/check'), { recursive: true });
+  const discover = catalog => discoverTeamPackage('123', [{ name: 'check' }], root, 'team', catalog);
+  const digest = createHash('sha256').update('SKILL.md\0').update(createHash('sha256').update('new').digest()).digest('hex');
+  const catalog = { name: 'team', version: '0.3.2', skills: { check: digest } };
+  assert.equal((await discover()).status, 'ready');
+  assert.equal((await discover({ ...catalog, name: 'other' })).status, 'ready');
+  assert.equal((await discover(catalog)).status, 'missing');
+  await assert.rejects(discover({ ...catalog, skills: {} }), /清单/);
+  const flat = path.join(workspace, '.skills/check');
+  await fs.mkdir(flat, { recursive: true });
+  await fs.writeFile(path.join(flat, 'SKILL.md'), 'old');
+  assert.equal((await discover(catalog)).status, 'version_mismatch');
+  await fs.writeFile(path.join(flat, 'SKILL.md'), 'new');
+  const result = await discover(catalog);
+  assert.equal(result.status, 'ready');
+  assert.equal(result.packages[0].source, 'native');
+  assert.equal(result.packages[0].version, catalog.version);
+  assert.equal(result.packages[0].skills[0].packageHash, digest);
+});
