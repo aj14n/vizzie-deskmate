@@ -23,7 +23,8 @@ export function preparationInstruction({ team, connector, setup }) {
   return [
     '请在本机为 Figma 插件「设计同桌」准备运行环境。只在需要我登录、扫码或确认系统权限时暂停，完成后继续。保留现有配对、会话和作品，已有更新版本不要降级。',
     ...(DEV_SETUP ? [DEV_SETUP.instructions, DEV_SETUP.command + args.join(' ')] : publishedSetup(config, connector, args)),
-    ...(config ? ['团队知识包需要完整安装。若尚未就绪，可从 ' + config.installUrl + ' 登录并安装完整 Plugin，再运行上面的命令复查。'] : []),
+    ...(DEV_SETUP?.native || config?.enterpriseOnly ? ['团队技能由豆包工作自动同步。如果知识包未就绪，请提醒我在豆包工作「插件 · 技能」中确认团队插件已启用，再新建工作任务并刷新。请勿安装其他来源的同名包。']
+      : config ? ['团队知识包需要完整安装。若尚未就绪，可从 ' + config.installUrl + ' 登录并安装完整 Plugin，再运行上面的命令复查。'] : []),
     '请保留命令中的 --setup-challenge 参数。只依据安装器 JSON 回执说明各项实际状态。approved 为 true 时提醒我回到 Figma，插件会自动连接。若部分失败，说明缺失项和解决方法。勿读取或输出本机令牌、登录凭据和聊天内容。',
   ].join('\n');
 }

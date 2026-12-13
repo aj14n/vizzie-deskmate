@@ -1,3 +1,4 @@
+import { localPreview, nativeRelease, releaseIndex } from './doubao-native-release.js';
 import { validateNativeCatalog } from '../src/doubao-team-config.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -36,13 +37,14 @@ export function compatibleTeamVersion(version){
   const m=/^(\d+)\.(\d+)\.(\d+)$/.exec(version||'');if(!m)return false;
   const [major,minor,patch]=m.slice(1).map(Number);return major===0&&(minor>2||minor===2&&patch>=2);
 }
-async function skillDigest(directory, flat = false){
+async function skillDigest(directory, flat = false, excluded){
   const files = [];
   const hash=createHash('sha256');let bytes=0,count=0;
   async function walk(dir,prefix=''){
     for(const entry of (await fs.readdir(dir,{withFileTypes:true})).sort((a,b)=>a.name.localeCompare(b.name))){
       if(entry.name==='__pycache__'||entry.name==='.DS_Store')continue;
       const relative=prefix+entry.name,file=path.join(dir,entry.name);
+      if (relative === excluded && entry.isFile()) continue;
       if(entry.isDirectory())await walk(file,relative+'/');
       else if(entry.isFile()){const stat=await fs.stat(file);bytes+=stat.size;if(++count>1024||stat.size>2*1024*1024||bytes>16*1024*1024)throw Error('包内容超过核验上限');files.push([relative, createHash('sha256').update(await fs.readFile(file)).digest()]);}
       else throw Error('无法核验链接文件');
@@ -54,24 +56,49 @@ async function skillDigest(directory, flat = false){
   for (const [relative, digest] of files) hash.update(relative+'\0').update(digest);
   return hash.digest('hex');
 }
-// Enterprise installs can flatten several plugins into .skills. Only trust the
-// team installer's exact file hashes and commands offered in the active session.
-async function discoverNativeSkills(directory, commands, catalog) {
-  const skills = [];
+// ACP lists user-facing slash commands. Embedded plugin skills can have none,
+// and a same-name command can belong to an unrelated personal installation.
+async function enterpriseInstalls(root, workspace) {
+  const file = path.join(root, 'sandbox_envs_dir', '.state', 'Preferences');
+  try {
+    const stat = await fs.lstat(file);
+    if (!stat.isFile() || stat.size > 8 * 1024 * 1024) return [];
+    const { saman } = JSON.parse(await fs.readFile(file, 'utf8'));
+    const records = saman?.user_agent_workspace?.remote_skill_install_info_v2?.[workspace]?.skills;
+    return Array.isArray(records) ? records : [];
+  } catch {
+    // Never infer activation from leftover files when the registry is unreadable.
+    return [];
+  }
+}
+
+async function discoverNativeSkills(root, workspace, baseline, previewRoot) {
+  const preview = await localPreview(previewRoot, baseline.name);
+  const directory = preview ? path.join(previewRoot, preview.snapshot, 'skills') : path.join(workspace, '.skills');
   if (!(await fs.lstat(directory).catch(() => null))?.isDirectory()) return null;
+  if (await fs.realpath(directory) !== path.join(await fs.realpath(preview ? previewRoot : root),
+      path.relative(preview ? previewRoot : root, directory))) return null;
+  const installs = preview ? [] : await enterpriseInstalls(root, workspace);
+  const catalog = preview ? preview.catalog : await nativeRelease(directory, baseline);
+  const skills = [];
   for (const [name, packageHash] of Object.entries(catalog.skills)) {
     const folder = path.join(directory, name);
-    const runtimeHash = await skillDigest(folder, true).catch(() => null);
-    const command = commands.find(c => c.name === name);
+    const excluded = !preview && catalog !== baseline && name === baseline.updates.anchor ? releaseIndex : undefined;
+    const runtimeHash = await skillDigest(folder, true, excluded).catch(() => null);
+    const matches = installs.filter(entry => entry?.name === name);
+    const id = baseline.updates?.ids[name];
+    const available = !!preview || (matches.length === 1 && matches[0].skill_source_type === 'ENTERPRISE'
+      && matches[0].status === 'READY' && (!id || matches[0].id === id));
     const verified = runtimeHash === packageHash;
     const text = verified ? await fs.readFile(path.join(folder, 'SKILL.md'), 'utf8').catch(() => '') : '';
-    const visuals = text ? await skillVisuals(folder, name, text, command) : {};
-    skills.push({ name, ...visuals, available: !!command, verified: !!text, packageHash, runtimeHash,
+    const visuals = text ? await skillVisuals(folder, name, text) : {};
+    skills.push({ name, ...visuals, available, verified: !!text, packageHash, runtimeHash,
       ...(!text ? { reason: '技能尚未同步，请在豆包工作中新建任务，再刷新连接。' }
-        : !command ? { reason: '豆包尚未加载此技能，请刷新连接。' } : {}) });
+        : !available ? { reason: '尚未确认企业技能已就绪，请在豆包工作中确认插件已启用，再刷新连接。' } : {}) });
   }
   if (skills.every(skill => !skill.runtimeHash)) return null;
-  return { name: catalog.name, version: catalog.version, source: 'native', skills };
+  return { name: catalog.name, version: catalog.version, skills,
+    ...(preview ? { source: 'preview', snapshot: preview.snapshot } : { source: 'native' }) };
 }
 
 async function discoverLegacyPlugins(directory, commands, packageName) {
@@ -108,7 +135,7 @@ async function discoverLegacyPlugins(directory, commands, packageName) {
   return installed;
 }
 
-export async function discoverTeamPackage(userId, commands, root = doubaoDataRoot(), packageName, nativeCatalog) {
+export async function discoverTeamPackage(userId, commands, root = doubaoDataRoot(), packageName, nativeCatalog, previewRoot) {
   if (!packageName) return { status: 'unconfigured', packages: [], message: '' };
   if (!/^\d+$/.test(userId)) throw Error('豆包账号标识无效。');
   const workspace = path.join(root, 'agent_mode', userId, 'workspace');
@@ -116,7 +143,17 @@ export async function discoverTeamPackage(userId, commands, root = doubaoDataRoo
   if (nativeCatalog?.name === packageName) {
     // A missing or unsynced native skill must never select a same-name cached plugin.
     validateNativeCatalog(nativeCatalog, packageName);
-    const pkg = await discoverNativeSkills(path.join(workspace, '.skills'), commands, nativeCatalog);
+    let pkg;
+    try {
+      pkg = await discoverNativeSkills(root, workspace, nativeCatalog, previewRoot);
+    } catch {
+      return { status: 'version_mismatch', packages: [], message: '技能发布信息无法核验，请等待同步完成再刷新。' };
+    }
+    // A release is one set. Never combine an old entry with new dependencies.
+    if (pkg && nativeCatalog.updates && pkg.skills.some(skill => !skill.verified || !skill.available)) {
+      return { status: pkg.skills.some(skill => !skill.available) ? 'unavailable' : 'version_mismatch',
+        packages: [], message: '企业技能尚未全部同步，请稍后刷新。' };
+    }
     installed = pkg ? [pkg] : [];
   } else {
     installed = await discoverLegacyPlugins(path.join(workspace, 'plugins'), commands, packageName);

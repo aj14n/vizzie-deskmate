@@ -2266,6 +2266,8 @@ test('first knowledge install restarts process-cached discovery without creating
   const switched = await b.capabilities('example-team');
   assert.equal(switched.team.status, 'missing');
   assert.equal(switched.teamUpdateProtocol, undefined);
+  assert.equal((await scoped('/team-plugin/check',{})).status,404);
+  assert.equal((await scoped('/team-plugin/update',{version:'0.3.0'})).status,404);
 });
 
 test('skill-only and attachment-only turns work without effort options and still enforce team verification', async t => {
@@ -2352,6 +2354,22 @@ test('a verified flat skill resolves by native entry point even when a personal 
   assert.ok(!prompt.includes('0.3.4'));
   fake.pending.get(b.store.get(id).sessionId)({ stopReason:'end_turn' });
   await until(() => b.store.get(id).state === 'done');
+});
+
+test('a native skill removed during session startup never reaches the agent', async t => {
+  let discoveries = 0;
+  const { b, fake, request } = await fixture(t, {
+    discoverTeam: async () => ++discoveries === 1
+      ? { status:'ready', packages:[{ source:'native', version:'0.3.4',
+          skills:[{ name:'check', available:true, verified:true, packageHash:'abc' }] }] }
+      : { status:'missing', packages:[], message:'Skill removed' },
+  });
+  const { id } = await (await request('/chats', {})).json();
+  const input = { ...body(), skill:'check' };
+  assert.equal((await request('/chats/' + id + '/turn', input, teamHeader('demo'))).status, 202);
+  await until(() => b.store.get(id).state === 'failed' || fake.prompts.length);
+  assert.equal(fake.prompts.length, 0);
+  assert.equal(b.store.get(id).events.findLast(e => e.kind === 'finished').data.error, 'Skill removed');
 });
 
 test('the installed minimum skill version applies even if a client omits or lowers its minimum', async t => {

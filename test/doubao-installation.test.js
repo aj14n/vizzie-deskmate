@@ -756,3 +756,20 @@ test('the installer frees an unpublished candidate on disk or npm failure and pr
     }
   }
 });
+
+test('a missing shell launcher reuses the verified user runtime without reinstalling a running CLI', async t => {
+  const { ensureCliRuntime } = await import('../scripts/install-doubao.mjs');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-cli-'));
+  t.after(() => fs.rm(root, {recursive:true,force:true}));
+  let installs = 0, checked = 0;
+  const runtime = { appRoot: () => root, checkCurrent(dir) { assert.equal(dir, root); checked++; } };
+  const install = () => { installs++; };
+  await ensureCliRuntime(runtime, install);
+  assert.equal(installs, 1);
+  await fs.mkdir(path.join(root, 'current'));
+  await ensureCliRuntime(runtime, install);
+  assert.equal(checked, 1);
+  runtime.checkCurrent = () => { throw Error('invalid runtime'); };
+  await assert.rejects(ensureCliRuntime(runtime, install), /invalid runtime/);
+  assert.equal(installs, 1);
+});

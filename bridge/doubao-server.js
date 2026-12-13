@@ -7,6 +7,7 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { DoubaoACP, discoverModels, defaultModel } from './doubao-acp.js';
 import { DoubaoStore, validId } from './doubao-store.js';
+import { previewDirectory } from './doubao-native-release.js';
 import { account, discoverTeamPackage, doubaoDataRoot, nativeSessionForWorkspace } from './doubao-discovery.js';
 import { canvasInstructions, figmaContext, handleMcp } from './doubao-mcp.js';
 import { mcpConfigFile } from './doubao-mcp-connection.js';
@@ -195,12 +196,16 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
   let recentChatId, prewarmEpoch=0, standby;
   const instanceId=randomUUID();
   const updater=connectorUpdater({root,ready:()=>healthy});
-  const provider = teamPackageOptions ?? await loadTeamProvider(root);
+  const previewRoot = previewDirectory(root, port);
+  const nativeFile = path.join(root, 'native-skills.json');
+  let enterpriseConfigured = !!previewRoot;
+  const nativeOnly = () => enterpriseConfigured ||= fs.existsSync(nativeFile);
+  const provider = nativeOnly() ? null : teamPackageOptions ?? await loadTeamProvider(root);
   const knowledge = provider ? teamPackageManager({root, ...provider,
     busy:()=>[...store.chats.values()].some(c=>activeStates.has(c.state)) || maintenanceUntil>Date.now(),
     reload:async installed=>{ await checkAccount(); await invalidatePrewarm(); return reloadDiscovery(installed); },
   }) : null;
-  const isManaged = name => !!knowledge && name === knowledge.paths.name;
+  const isManaged = name => !!knowledge && !nativeOnly() && name === knowledge.paths.name;
   function broadcast(chat,event) {
     if (!event || !peers.size) return event;
     // An open panel can see a background chat's terminal event without having its earlier events.
@@ -404,7 +409,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
   // A dedicated unprompted session refreshes the installed-skill catalog without importing task history.
   let discovery;
   try{
-    try{if(knowledge)await bindTeamWorkspace(cwd,await knowledge.installed(),knowledge.paths);}catch{/* Surface a broken knowledge install in capabilities without stopping the connector. */}
+    try{if(knowledge && !nativeOnly())await bindTeamWorkspace(cwd,await knowledge.installed(),knowledge.paths);}catch{/* Surface a broken knowledge install in capabilities without stopping the connector. */}
     await discoveryClient.start();
     discovery=await discoveryClient.create(cwd);
     if (initialDisconnected()) throw Error('豆包在初始化期间断开连接，请重试。');
@@ -418,9 +423,9 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
   function reloadDiscovery(expected){
     const operation=discoveryRefresh.catch(()=>{}).then(async()=>{
       if(closing)return false;
-      const installed=await knowledge?.installed();
+      const installed=nativeOnly()?null:await knowledge?.installed();
       if(expected!==undefined && (expected?.version||null)!==(installed?.version||null))return false;
-      if(knowledge)await bindTeamWorkspace(cwd,installed,knowledge.paths);
+      if(knowledge && !nativeOnly())await bindTeamWorkspace(cwd,installed,knowledge.paths);
       if (closing) return false;
       const candidate=acpFactory({binary,cwd,...preferred,sessionSetupTimeoutMs:60_000});
       pendingDiscoveries.add(candidate);
@@ -444,15 +449,18 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
   }
   function nativePermissionOption(){return discovery.configOptions?.find(option=>option.id==='_permissions');}
   async function teamCatalog(skillPackage) {
-    const native = await fs.promises.readFile(path.join(root, 'native-skills.json'), 'utf8')
+    const native = await fs.promises.readFile(nativeFile, 'utf8')
       .then(JSON.parse).catch(error => { if (error.code !== 'ENOENT') throw error; });
     const currentCommands = commands.get(discovery.sessionId) || [];
     const useNative = native?.name === skillPackage;
+    if (useNative) enterpriseConfigured = true;
+    if ((previewRoot && !useNative) || (!native && nativeOnly())) return { managed: false, team: { status: 'missing', packages: [] } };
     const managed = !useNative && isManaged(skillPackage);
     const installed = managed ? await discoverManagedTeam(knowledge.paths, currentCommands) : null;
-    const team = installed ?? await discoverTeam(userId, currentCommands, undefined, skillPackage, native);
+    const team = installed ?? await discoverTeam(userId, currentCommands, undefined, skillPackage, native, previewRoot);
     const minimum = useNative ? native.minimumSkillVersion : managed ? provider.minimumSkillVersion : undefined;
-    return { team: applySkillMinimum(team, minimum), managed };
+    const result = applySkillMinimum(team, minimum);
+    return { team: useNative && native.updates ? { ...result, nativeUpdates: true } : result, managed };
   }
   async function capabilities(skillPackage, refresh = false) {
     let team = { status: 'unconfigured', packages: [], message: '' };
@@ -477,7 +485,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     await checkAccount();
     await invalidatePrewarm();
     if(closing || knowledge?.switching())return;
-    if(!knowledge && healthy){
+    if((!knowledge || nativeOnly()) && healthy){
       const client = discoveryClient;
       const next = await client.create(cwd);
       if (!healthy || client !== discoveryClient) { commands.delete(next.sessionId); return; }
@@ -861,6 +869,21 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       throw Object.assign(Error('豆包账号已切换。请重启本机连接器，再重新打开插件。'), { accountIssue: 'account_changed' });
     }
   }
+  async function resolveTurnSkill(skillPackage, body) {
+    const { team: discovered, managed } = await teamCatalog(skillPackage);
+    const team = applySkillMinimum(discovered, body.minimumSkillVersion);
+    if (team.status === 'outdated') throw Error(team.message);
+    const pkg = team.packages[0], selected = pkg?.skills.find(item => item.name === body.skill);
+    if (!['ready', 'partial'].includes(team.status) || !selected?.available || !selected.verified) {
+      throw Error(selected?.reason || team.message || '所选技能暂不可用，请刷新后重新选择。');
+    }
+    if ((body.expectedSkillSource && body.expectedSkillSource !== pkg.source) ||
+        (body.expectedTeamVersion && body.expectedTeamVersion !== pkg.version) ||
+        (body.expectedSkillHash && body.expectedSkillHash !== selected.packageHash)) {
+      throw Error('所选技能已更新，请刷新后重新发送。');
+    }
+    return { managed, pkg, selected };
+  }
   async function run(turn,body,selection){
     let result,error,canPrewarm=false;
     const {chat,requestId,skillPackage}=turn;
@@ -893,18 +916,13 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         : undefined;
       if(efforts.length && !efforts.includes(effort))throw Error('这个模型不支持所选思考深度，请在运行设置中重新选择。');
       const mode=body.permissionMode||chat.permissionMode||'ask_always';
-      let skill, nativeSkillFile;
+      let skill, nativeSkillFile, nativeSelection;
       if(body.skill){
-        const { team: discovered, managed } = await teamCatalog(skillPackage);
-        const team = applySkillMinimum(discovered, body.minimumSkillVersion);
-        if (team.status === 'outdated') throw Error(team.message);
-        const pkg=team.packages[0], selected=pkg?.skills.find(item=>item.name===body.skill);
-        if(!['ready','partial'].includes(team.status)||!selected?.available||!selected.verified)throw Error(selected?.reason||team.message||'所选技能暂不可用，请刷新后重新选择。');
-        if(body.expectedTeamVersion&&body.expectedTeamVersion!==pkg.version||body.expectedSkillHash&&body.expectedSkillHash!==selected.packageHash)throw Error('所选技能已更新，请刷新后重新发送。');
+        const { managed, pkg, selected } = await resolveTurnSkill(skillPackage, body);
         skill=selected.name;
         if (managed) await bindTeamWorkspace(chatWorkspace, await knowledge.installed(), knowledge.paths);
-        if (pkg.source === 'native') {
-          nativeSkillFile = path.join(doubaoDataRoot(), 'agent_mode', userId, 'workspace', '.skills', skill, 'SKILL.md');
+        if (pkg.source === 'native' || pkg.source === 'preview') {
+          nativeSelection = { source: pkg.source, snapshot: pkg.snapshot, version: pkg.version, hash: selected.packageHash };
         }
       }
       checkCancelled();
@@ -930,6 +948,19 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         waitMs=Math.round(performance.now()-waitingSince);
         checkCancelled();
         await configureTurn(turn,prepared.info,modelId,effort,mode,checkCancelled);
+      }
+      // Opening a session can refresh or remove embedded skills.
+      if (nativeSelection) {
+        const { pkg, selected } = await resolveTurnSkill(skillPackage, body);
+        if (pkg.source !== nativeSelection.source || pkg.snapshot !== nativeSelection.snapshot ||
+            pkg.version !== nativeSelection.version || selected.packageHash !== nativeSelection.hash) {
+          throw Error('所选技能已更新，请刷新后重新发送。');
+        }
+        const skillsDir = pkg.source === 'preview'
+          ? path.join(previewRoot, pkg.snapshot, 'skills')
+          : path.join(doubaoDataRoot(), 'agent_mode', userId, 'workspace', '.skills');
+        nativeSkillFile = path.join(skillsDir, skill, 'SKILL.md');
+        checkCancelled();
       }
       const {fileKey,pageId,nodes}=selection;
       const binding={chatId:chat.id,requestId,sessionId:turn.sessionId,fileKey,pageId,nodes:nodes.map(({id})=>({id}))};
@@ -1156,6 +1187,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         const fingerprint=createHash('sha256').update(JSON.stringify({
           prompt:body.prompt,selection,previews:body.selection.nodes.map(n=>n.previewDataUrl||''),attachments:body.attachments||[],
           model:body.model||'',effort:body.effort||'',permissionMode:body.permissionMode||'',skill:body.skill||'',
+          ...(body.expectedSkillSource?{expectedSkillSource:body.expectedSkillSource}:{}),
           expectedTeamVersion:body.expectedTeamVersion||'',...(body.expectedSkillHash?{expectedSkillHash:body.expectedSkillHash}:{}),
           ...(body.skill && body.minimumSkillVersion ? { minimumSkillVersion: body.minimumSkillVersion } : {}),
           ...(body.skill&&skillPackage?{skillPackage}:{}),

@@ -92,6 +92,8 @@
   let drafts = $state<Record<string, Draft>>({});
   let refreshing = $state(false);
   let teamRefreshPending = false;
+  let lastNativeRefresh = 0;
+  let nativeSettleTimer: ReturnType<typeof setTimeout> | undefined;
   let teamInstallPending = false;
   let checkingKnowledge = $state(false), knowledgeNotice = $state('');
   let knowledgeRevision = 0;
@@ -217,8 +219,10 @@
   }
 
   function teamGuidance(team: any) {
+    if (team?.packages?.[0]?.source === 'preview') return '本地联调 · ' + team.packages[0].version;
     switch (team?.status) {
       case 'outdated': return team.message;
+      case 'missing': return '请在豆包工作「插件 · 技能」中启用团队插件，新建工作任务后刷新。';
       case 'ambiguous': return '请在豆包工作的插件管理中只保留一个团队插件版本，再点「刷新」。';
       case 'incompatible': return '请在豆包工作中更新团队插件，再点「刷新」。';
       case 'version_mismatch': return '请在豆包工作中更新团队插件并新建对话，再点「刷新」。';
@@ -655,7 +659,9 @@
           registerTarget();
           registerChatView();
           synchronizeEvents(ws);
-          if (hasUnloadedTeamSkills(next)) void refreshConnection(true);
+          if (hasUnloadedTeamSkills(next) || (next.team?.nativeUpdates && next.team?.packages?.[0]?.source !== 'preview')) {
+            void refreshConnection(true);
+          }
         } else if (!connected) {
           // Events are replayed after the new endpoint's business protocol is verified.
           return;
@@ -729,7 +735,7 @@
 
   function shouldRefreshTeamOnReturn() {
     return !disposed && teamConfig && connected && !document.hidden && !minimized && capabilities?.teamSkillProtocol === 1
-      && (teamInstallPending || ['missing', 'outdated'].includes(capabilities.team?.status) || capabilities.team?.issue === 'account_unavailable'
+      && (teamInstallPending || capabilities.team?.nativeUpdates || ['missing', 'outdated'].includes(capabilities.team?.status) || capabilities.team?.issue === 'account_unavailable'
         || hasUnloadedTeamSkills(capabilities));
   }
 
@@ -1063,6 +1069,9 @@
       throw Error(connectorAhead ? '关闭并重新打开插件后即可使用新版设计同桌。' : '更新本机连接器后即可继续使用设计同桌。');
     }
     if (!next.connected) throw Error('未能连接豆包工作。请确认已登录，再重启连接程序。');
+    if (teamConfig?.enterpriseOnly && !next.team?.nativeUpdates && next.team?.issue !== 'account_unavailable') {
+      next = { ...next, team: { status: 'missing', packages: [] }, teamUpdateProtocol: undefined };
+    }
     capabilities = teamConfig?.minimumSkillVersion
       ? { ...next, team: applySkillMinimum(next.team, teamConfig.minimumSkillVersion) } : next;
     void readKnowledge(true);
@@ -1076,9 +1085,15 @@
     refreshing = true;
     if (!automatic) error = '';
     try {
+      if (capabilities?.team?.nativeUpdates) lastNativeRefresh = Date.now();
       const next = await api('/refresh', {}, automatic ? AbortSignal.timeout(15000) : undefined, capabilities?.teamSkillProtocol === 1);
       if (!current()) return;
       validateCapabilities(next);
+      if (next.team?.nativeUpdates) {
+        // The CLI can finish installing after the opening session responds.
+        clearTimeout(nativeSettleTimer);
+        nativeSettleTimer = setTimeout(() => { if (current() && connected) void syncInstalled(); }, 12000);
+      }
       if (automatic) return;
       if (!selectedModel) changeModel(capabilities.preferred?.model);
       else if (!selectedModel.efforts?.includes(effort)) changeModel(model);
@@ -1289,6 +1304,7 @@
     const text = currentDraft.prompt, files = [...currentDraft.attachments];
     const choice = { model, effort, skill, permissionMode: currentDraft.permissionMode ?? savedPermissionMode,
       minimumSkillVersion: skill ? teamConfig?.minimumSkillVersion : undefined,
+      expectedSkillSource: skill && capabilities?.team?.nativeUpdates ? capabilities.team.packages[0]?.source : undefined,
       expectedTeamVersion: skill ? teamVersion : undefined,
       expectedSkillHash: skill ? selectedSkill?.packageHash : undefined };
     sending = true;
@@ -1474,7 +1490,15 @@
       if (!document.hidden && connection !== 'initial') void checkReleases();
       if (connected) void syncInstalled();
     }, updateInterval);
-    const knowledgeTimer = setInterval(() => { if(connected)void readKnowledge(true); }, 60 * 1000);
+    const knowledgeTimer = setInterval(() => {
+      if (!connected || document.hidden || minimized) return;
+      if (!team?.nativeUpdates) return void readKnowledge(true);
+      // Local snapshots change when the CLI syncs. Only occasionally start an
+      // empty discovery session to pick up new releases while the panel is idle.
+      if (!busy && !sending && team.packages?.[0]?.source !== 'preview' && Date.now() - lastNativeRefresh >= 15 * 60 * 1000) {
+        void refreshConnection(true);
+      } else void syncInstalled();
+    }, 60 * 1000);
     const progressTimer = setInterval(() => {
       if (connected && knowledge && (knowledgeUpdating || knowledgeNotice)) void readKnowledge();
       if (token && (updating || verifyingUpdate || offlineWithoutCatalog || connection === 'incompatible' || connection === 'offline' && awaitingService)) {
@@ -1491,6 +1515,7 @@
     socket?.close();
     if (reconnect !== null) clearTimeout(reconnect);
     if (teamReturnTimer !== undefined) clearTimeout(teamReturnTimer);
+    clearTimeout(nativeSettleTimer);
     window.removeEventListener('message', native);
     for (const pending of snapshots.values()) clearTimeout(pending.timer);
   });
@@ -1839,7 +1864,8 @@
   {/if}
   <div id="view-chat" class="vd-body" class:vd-hidden={view !== 'chat'} inert={drawer}>
     <div id="messages-area" class="vd-messages vd-scroll" role="log" aria-label="对话" bind:this={messagesElement} onscroll={trackScroll}>
-      <DoubaoWelcome visible={welcome} bind:canvas={welcomeCanvas} {skills} {skill} {favorites} {favorite} {choose} preview={previewSkill} {expand} />
+      <DoubaoWelcome visible={welcome} bind:canvas={welcomeCanvas} {skills} {skill} {favorites} {favorite} {choose} preview={previewSkill} {expand}
+        notice={teamStatusMessage} refresh={() => refreshFrom('技能列表')} pending={refreshBusy || refreshing} />
       {#if !welcome}
         <DoubaoMessages {messages} {chatId} {token} {state} {executionOpen} {interactionTurnActive} {stopping} {synchronized}
           {sendingPermission} {permission} {answerQuestion} {openNode} {replyStatusLabel} {toast} {skills} {permissionOptionLabel}
@@ -1962,8 +1988,8 @@
       </div>
       <DoubaoSkillList {skills} {skill} {favorites} {favorite} {choose} {query} {tier} bind:otherExpanded notice={teamStatusMessage} />
       <div class="vd-skills-foot">
-        <span>技能由豆包工作同步</span>
-        {#if team?.status === 'missing' && teamConfig && !knowledge}
+        <span>{team?.packages?.[0]?.source === 'preview' ? '仅限开发环境' : '技能由豆包工作同步'}{team?.nativeUpdates && teamVersion ? ' · ' + teamVersion : ''}</span>
+        {#if team?.status === 'missing' && teamConfig && !teamConfig.enterpriseOnly && !knowledge}
           <a href={teamConfig.installUrl} target="_blank" rel="noopener noreferrer" onclick={() => teamInstallPending = true}>安装团队技能</a>
         {/if}
       </div>

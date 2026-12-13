@@ -35,6 +35,7 @@ async function localSetup(file, team) {
   const source = zip.file('team-source/team.json');
   if (source) {
     const bundled = parseTeamConfig(JSON.parse(await source.async('string')));
+    if (bundled?.enterpriseOnly && !zip.file('team-source/native-skills.json')) throw Error('企业版缺少技能校验清单。');
     if (!team || !bundled || bundled.skillPackage !== team.skillPackage || bundled.installUrl !== team.installUrl) {
       throw Error('团队安装包需要与 --team-config 一致的技能包和安装入口。');
     }
@@ -46,9 +47,10 @@ async function localSetup(file, team) {
   const windows = process.platform === 'win32';
   const home = '$HOME/Library/Application Support/Vizzie Deskmate Dev/' + port;
   return {
+    native: !!zip.file('team-source/native-skills.json'),
     instructions: '仅限本机开发。请先校验本地安装包 "' + archive + '" 的 SHA-256 为 ' + hash +
-      '。校验失败请停止。解压到新的临时目录，进入解压目录后在独立的' + (windows ? ' PowerShell ' : ' Bash ') +
-      '进程中执行以下完整命令。保留所有隔离变量，不修改正式服务，勿改用其他安装包。',
+      '。校验失败请停止。校验通过后在一次工具调用中解压到新临时目录并进入该目录，在独立的' + (windows ? ' PowerShell ' : ' Bash ') +
+      '进程中执行以下完整命令。安装器会检查依赖、版本、端口和登录状态，无需重复检查。保留所有隔离变量，不修改正式服务，勿改用其他安装包。',
     command: windows
       ? "$env:VIZZIE_INSTALL_ROOT=Join-Path $env:LOCALAPPDATA 'Vizzie Deskmate Dev\\" + port +
         "'; $env:VIZZIE_DOUBAO_DATA=Join-Path $env:VIZZIE_INSTALL_ROOT 'data'; $env:VIZZIE_DOUBAO_PORT='" + port +

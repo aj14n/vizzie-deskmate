@@ -39,7 +39,7 @@ function view(overrides = {}) {
     capabilities: { models: [], preferred: { model: 'sol', effort: 'medium' } },
     viewGeneration: 0, openingChat: '', executionOpen: {}, eventCache: new Map(), save: () => {},
     selection: null, fileIndex: undefined,
-    inventoryRevision: 0, readingInventory: 0, refreshing: false, teamRefreshPending: false, teamInstallPending: false,
+    lastNativeRefresh: 0, nativeSettleTimer: undefined, inventoryRevision: 0, readingInventory: 0, refreshing: false, teamRefreshPending: false, teamInstallPending: false,
     teamReturnTimer: undefined, teamConfig: null, knowledge: null, knowledgeRevision: 0, checkingKnowledge: false, knowledgeNotice: '', knowledgeUpdating: false, teamVersion: '',
     updateRevision: 0, updateRead: undefined, updateNotice: '', statusUnavailableSince: 0,
     repairFor: undefined, copiedFor: undefined, actionBusy: false, actionIssue: '', helperFailed: false, copyMessage: '', copiedUpdateHelp: '已复制，发给豆包工作 Agent 修复',
@@ -1192,7 +1192,8 @@ test('unusable team states have actionable guidance without exposing connector d
   assert.match(panel.teamGuidance({ status: 'unavailable' }), /启用团队插件/);
   assert.equal(panel.teamGuidance({ status: 'unavailable', issue: 'account_unavailable', message: 'private fixture' }),
     '暂时无法确认豆包账号。请确认已登录豆包工作，再点「刷新」。');
-  for (const status of ['missing', 'ready', 'unconfigured']) assert.equal(panel.teamGuidance({ status }), '');
+  assert.match(panel.teamGuidance({ status: 'missing' }), /启用团队插件.*新建工作任务.*刷新/);
+  for (const status of ['ready', 'unconfigured']) assert.equal(panel.teamGuidance({ status }), '');
 });
 
 test('a confirmed account switch discards visible and cached state and ignores older reads', async () => {
@@ -1609,4 +1610,26 @@ test('the ready scene only hands off to chat while still synchronized', () => {
   context.finishSetup();
   finish();
   assert.deepEqual(shown, ['chat']);
+});
+
+test('enterprise panels refuse managed copies and reload a healthy native catalog on return', async t => {
+  t.mock.timers.enable({ apis:['setTimeout'] });
+  const released = version => {
+    const caps = teamCapabilities('ready', [exampleSkill]);
+    caps.team.nativeUpdates = true;
+    Object.assign(caps.team.packages[0], { version, source:'native' });
+    return caps;
+  };
+  const { context:panel } = view({
+    teamConfig: { skillPackage: exampleTeamConfig.skillPackage, enterpriseOnly:true }, minimized:false,
+    api: async route => { assert.equal(route,'/capabilities'); return released('0.3.5'); },
+  });
+  panel.validateCapabilities({ ...teamCapabilities('ready', [exampleSkill]), teamUpdateProtocol:1 });
+  assert.equal(panel.capabilities.team.status,'missing');
+  assert.equal(panel.capabilities.teamUpdateProtocol,undefined);
+  panel.validateCapabilities(released('0.3.4'));
+  panel.refreshTeamOnReturn();
+  t.mock.timers.tick(50);
+  await settled();
+  assert.equal(panel.capabilities.team.packages[0].version,'0.3.5');
 });

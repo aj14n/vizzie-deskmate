@@ -491,6 +491,9 @@ button.vd-layer-ref:hover { background: color-mix(in srgb, var(--vd-accent) 20%,
 .vd-welcome-hero p {font-size:11px;color:var(--vd-muted);margin:0}
 .vd-welcome-hero kbd {font:11px Menlo,monospace;color:var(--vd-accent)}
 .vd-welcome-sec-head {display:flex;align-items:center;justify-content:space-between;padding:0 19px 4px;font-size:11px;color:var(--vd-muted)}
+.vd-welcome-recovery { display:flex; align-items:center; gap:14px; padding:12px 10px; font-size:12px; line-height:1.6; }
+.vd-welcome-recovery button { flex:none; border:0; border-radius:8px; padding:7px 10px; background:var(--vd-accent); color:#151515; font-size:12px; font-weight:600; }
+.vd-welcome-recovery button:disabled { opacity:.6; }
 .vd-welcome-link {background:none;border:none;color:inherit;font-size:11px;display:flex;gap:5px;align-items:center}
 .vd-welcome-link span {font:15px Arial;transition:transform .18s}
 .vd-welcome-link:hover {color:var(--vd-accent)}

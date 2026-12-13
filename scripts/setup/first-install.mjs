@@ -68,7 +68,7 @@ function discoveredKnowledge(capabilities, skillPackage, minimumVersion) {
   const team = applySkillMinimum(capabilities.team, minimumVersion);
   const pkg = team?.packages?.[0];
   if (capabilities.teamSkillProtocol !== 1 || team?.packages?.length !== 1 || pkg.name !== skillPackage) return;
-  const source = pkg.source === 'managed' ? 'managed' : 'native';
+  const source = pkg.source === 'preview' ? 'preview' : pkg.source === 'managed' ? 'managed' : 'native';
   if (team.status === 'outdated') {
     return { ...failure('outdated'), source, version: pkg.version, minimumVersion: team.minimumSkillVersion };
   }
@@ -133,7 +133,7 @@ async function prepareKnowledge(connector, { source, skillPackage, minimumVersio
   let team, configured, invalidConfig;
   try {
     team = await readTeamSource(source, required);
-    const stored = JSON.parse(await readOptional(path.join(connector.installation.data, 'team-provider.json')));
+    const stored = team?.enterpriseOnly ? null : JSON.parse(await readOptional(path.join(connector.installation.data, 'team-provider.json')));
     configured = parseTeamConfig(stored?.team);
     if (stored && !configured) invalidConfig = true;
   } catch { invalidConfig = true; }
@@ -147,16 +147,21 @@ async function prepareKnowledge(connector, { source, skillPackage, minimumVersio
   // list outside the generic connector so an update retains the team's scope.
   if (team && !invalidConfig && team.skillPackage === name) {
     const native = await readOptional(path.join(source, 'native-skills.json'));
+    if (team.enterpriseOnly && native === null) return failure('configuration');
     if (native !== null) {
       try {
         const catalog = JSON.parse(native);
         validateNativeCatalog(catalog, name);
+        if (team.enterpriseOnly && !catalog.updates) return failure('configuration');
         const minimum = stricterMinimum(catalog.minimumSkillVersion, teamMinimum);
         const contents = minimum === catalog.minimumSkillVersion ? native : JSON.stringify({ ...catalog, minimumSkillVersion: minimum });
         minimumVersion = stricterMinimum(minimumVersion, minimum);
         const target = path.join(connector.installation.data, 'native-skills.json');
         const old = await readOptional(target);
-        if (old && JSON.parse(old).name !== name) return failure('configuration');
+        if (old) {
+          const previous = JSON.parse(old);
+          if (previous.name !== name || (previous.updates && !catalog.updates)) return failure('configuration');
+        }
         if (old !== contents) {
           const temporary = target + '.' + randomUUID();
           try {
@@ -165,11 +170,12 @@ async function prepareKnowledge(connector, { source, skillPackage, minimumVersio
           } finally { await fs.rm(temporary, { force: true }); }
         }
       } catch { return failure('configuration'); }
-      // session/new may advertise commands just before the ZIPs finish unpacking.
-      const deadline = Date.now() + 8000;
+      // The CLI can persist its enterprise install records ~10s after session/new.
+      const deadline = Date.now() + 15000;
       let caps, result;
       do {
         caps = await requestConnector(connector.installation.port, connector.token, '/capabilities', { skillPackage: name });
+        if (team.enterpriseOnly && !caps.team?.nativeUpdates && !caps.team?.issue) return failure('configuration');
         result = discoveredKnowledge(caps, name, minimumVersion);
         if (result || caps.team?.issue) break;
         await new Promise(resolve => setTimeout(resolve, 400));
@@ -177,6 +183,13 @@ async function prepareKnowledge(connector, { source, skillPackage, minimumVersio
       return result || failure(caps.team?.issue || caps.team?.status || 'unavailable');
     }
   }
+  if (team?.enterpriseOnly || await readOptional(path.join(connector.installation.data, 'native-skills.json')) !== null) {
+    if (invalidConfig || team?.enterpriseOnly) return failure('configuration');
+    const caps = await connectorKnowledge(connector, name);
+    return discoveredKnowledge(caps, name, minimumVersion) || failure('unavailable');
+  }
+  // Local development must never install a fallback into the user's global skill directory.
+  if (connector.installation.port === 4332) return failure('configuration');
   let capabilities = await connectorKnowledge(connector, name);
   if (capabilities.team?.issue) return failure(capabilities.team.issue);
   const discovered = discoveredKnowledge(capabilities, name, minimumVersion);

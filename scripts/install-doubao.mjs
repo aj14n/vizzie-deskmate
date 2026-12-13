@@ -74,6 +74,17 @@ async function removeUnpublishedCandidate() {
   await fs.rm(privateCandidate,{recursive:true,force:true}).catch(() => {});
 }
 
+export async function ensureCliRuntime(runtime, install) {
+  const root = runtime.appRoot();
+  if (await fs.lstat(path.join(root, 'current')).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+  })) {
+    runtime.checkCurrent(root);
+    return;
+  }
+  await install();
+}
+
 async function main() {
   if(!['setup','install','update','repair','status','uninstall','restart'].includes(action))throw Error('Unknown installation action.');
   if (Number(process.versions.node.split('.')[0]) < 20) throw Error('请先安装 Node.js 20 或更新版本。');
@@ -161,10 +172,13 @@ async function main() {
     if(reusable)throw Error('已安装的豆包 CLI 缺失，请执行 repair；当前发行目录未改动。');
     const cliRoot = path.join(destination, 'scripts', 'agent-runtime');
     npm(['ci', '--omit=dev', '--ignore-scripts'], cliRoot);
-    // Run only the verified provider installer's own setup. It checks the platform archive digest.
-    execFileSync(process.execPath, [path.join(cliRoot, 'node_modules/@bytedance/doubao-cli/scripts/install.cjs')], {
+    // GUI apps may not inherit the user's shell PATH. The official npm launcher
+    // can still validate and use an already-running, per-user native runtime.
+    const scripts = path.join(cliRoot, 'node_modules/@bytedance/doubao-cli/scripts');
+    const { default: runtime } = await import(pathToFileURL(path.join(scripts, 'runtime.cjs')).href);
+    await ensureCliRuntime(runtime, () => execFileSync(process.execPath, [path.join(scripts, 'install.cjs')], {
       cwd: cliRoot, stdio: 'pipe', windowsHide: true,
-    });
+    }));
     binary=process.platform==='win32'?path.join(cliRoot,'node_modules/.bin/doubao.cmd'):path.join(cliRoot,'node_modules/.bin/doubao');
   }
   if(!path.isAbsolute(binary))throw Error('豆包 CLI 路径无效。');

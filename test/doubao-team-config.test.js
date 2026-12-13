@@ -41,3 +41,10 @@ test('prepared team distributions can provide a trusted setup URL and minimum kn
     assert.equal(parseTeamConfig({ ...prepared, minimumSkillVersion }), null);
   }
 });
+
+test('a team may require enterprise-only skills without allowing a silent opt out', () => {
+  const team = { skillPackage:'demo', enterpriseOnly:true };
+  assert.deepEqual(parseTeamConfig(team),team);
+  assert.equal(parseTeamConfig({ ...team, installUrl:'https://example.test/plugin' }), null);
+  assert.equal(parseTeamConfig({ ...team, enterpriseOnly:false }), null);
+});
