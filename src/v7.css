@@ -218,7 +218,23 @@ body { --cv-blue: #3B9BFF; color-scheme: dark; }
 .vd-drawer-item-main { flex: 1; min-width: 0; text-align: left; padding: 7px 4px 7px 8px; display: flex; flex-direction: column; gap: 3px; }
 .vd-drawer-item-title { font-size: 12px; font-weight: 500; color: var(--vd-ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .vd-drawer-item.is-active .vd-drawer-item-title { color: var(--vd-ink); font-weight: 600; }
-.vd-drawer-item-meta { display: inline-flex; align-items: center; gap: 6px; font: 500 10px/1.2 var(--font-mono); color: var(--vd-faint); white-space: nowrap; overflow: hidden; }
+.vd-drawer-item-meta { display: inline-flex; align-items: center; gap: 6px; font: 500 10px/1.2 var(--font-mono); color: var(--vd-faint); white-space: nowrap; }
+.vd-work-ring { flex: none; display: grid; place-content: center; width: 14px; height: 12px; color: var(--vd-signal-strong); }
+.vd-work-ring circle {
+  fill: none; stroke: currentColor; stroke-width: 3.5; stroke-linecap: round;
+  transform-origin: center; stroke-dasharray: 12 13; stroke-dashoffset: 6;
+}
+.vd-history-drawer.is-open .vd-work-ring circle {
+  animation: vd-arcs 1s linear infinite, vd-orbit 1s cubic-bezier(.34,.09,.33,.88) infinite;
+}
+/* Each dash and gap share a quarter turn. Offset by half a dash to keep each arc centered. */
+@keyframes vd-orbit { to { transform: rotate(270deg); } }
+@keyframes vd-arcs {
+  0%, 95%, 100% { stroke-dasharray: .1 24.9; stroke-dashoffset: .05; }
+  12% { stroke-dasharray: 7 18; stroke-dashoffset: 3.5; }
+  26% { stroke-dasharray: 15 10; stroke-dashoffset: 7.5; animation-timing-function: cubic-bezier(.35,0,.35,1); }
+  63% { stroke-dasharray: 3 22; stroke-dashoffset: 1.5; }
+}
 .vd-drawer-rename { width: 24px; height: 24px; border-radius: 7px; display: grid; place-items: center; flex: none; color: var(--vd-muted); opacity: 0; transition: opacity .15s, background-color .15s; }
 .vd-drawer-item:hover .vd-drawer-rename, .vd-drawer-rename:focus-visible { opacity: 1; }
 .vd-drawer-rename:hover { background: var(--vd-press); color: var(--vd-ink); }
