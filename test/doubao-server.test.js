@@ -25,6 +25,17 @@ import { DoubaoStore } from '../bridge/doubao-store.js';
 import { acquireMaintenance } from '../scripts/doubao-service.js';
 import { releaseFeed } from '../src/doubao-updates.js';
 
+test('the service starts through a directory alias and checks its own pairing data', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-alias-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const alias = path.join(root, 'alias');
+  await fs.symlink(fileURLToPath(new URL('../bridge/', import.meta.url)), alias, 'junction');
+  await fs.writeFile(path.join(root, 'pairing-token'), 'invalid');
+  await assert.rejects(exec(process.execPath, [path.join(alias, 'doubao-server.js')], {
+    env: { ...process.env, VIZZIE_DOUBAO_DATA: root, VIZZIE_DOUBAO_BIN: path.join(root, 'unused') }, timeout: 10000
+  }), /本地配对数据损坏/);
+});
+
 const models=[{id:'sol',name:'Example Model',efforts:['medium','high'],default_effort:'high'}];
 const selection={fileKey:'fileA',pageId:'1:2',pageName:'验收页',nodes:[]};
 const body=()=>({requestId:randomUUID(),prompt:'创建验收卡 https://example.test/doc',selection,model:'sol',effort:'medium'});

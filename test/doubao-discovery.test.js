@@ -161,6 +161,13 @@ test('a signed enterprise update follows the installed release without trusting 
       publicKey:publicKey.export({ format:'der', type:'spki' }).subarray(-32).toString('hex') } };
   const discover = () => discoverTeamPackage('123', [{ name:'check',description:'personal' }], root, 'demo', policy);
   const records = ['check','old','added'].map((name,i) => ({ name, id:String(i+1), skill_source_type:'ENTERPRISE',status:'READY' }));
+  assert.equal((await discover()).status,'missing');
+  for (const [status, issue] of [['DISABLED','disabled'],['PERMISSION_DENIED','permission'],['DOWNLOADING','syncing']]) {
+    await recordInstall(root,workspace,[{ ...records[0],status }]);
+    const result = await discover();
+    assert.equal(result.issue,issue);
+    assert.deepEqual(result.packages,[]);
+  }
   const file = name => path.join(dir,name,'SKILL.md');
   for (const [name,text] of [['check','v4'],['old','old'],['added','pending']]) {
     await fs.mkdir(path.join(dir,name),{recursive:true});
@@ -185,6 +192,7 @@ test('a signed enterprise update follows the installed release without trusting 
   assert.deepEqual(update.packages[0].skills.map(s=>s.name),['added','check']);
   await recordInstall(root,workspace,[{ ...records[0],id:'999' },...records.slice(1)]);
   assert.equal((await discover()).status,'unavailable');
+  assert.equal((await discover()).issue,'source_conflict');
   await recordInstall(root,workspace,records);
   await fs.writeFile(index,(await fs.readFile(index,'utf8')).replace('0.3.5','0.3.6'));
   assert.equal((await discover()).status,'version_mismatch');

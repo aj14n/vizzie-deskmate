@@ -66,29 +66,53 @@ async function enterpriseInstalls(root, workspace) {
     const { saman } = JSON.parse(await fs.readFile(file, 'utf8'));
     const records = saman?.user_agent_workspace?.remote_skill_install_info_v2?.[workspace]?.skills;
     return Array.isArray(records) ? records : [];
-  } catch {
+  } catch (error) {
     // Never infer activation from leftover files when the registry is unreadable.
+    if (accessDenied(error)) throw error;
     return [];
+  }
+}
+
+const accessDenied = error => error.code === 'EACCES' || error.code === 'EPERM';
+
+function installIssue(matches, id) {
+  if (!matches.length) return 'unknown';
+  const [record] = matches;
+  if (matches.length !== 1 || record.skill_source_type !== 'ENTERPRISE' || (id && record.id !== id)) return 'source_conflict';
+  switch (record.status) {
+    case 'READY': return;
+    case 'DISABLED': return 'disabled';
+    case 'PERMISSION_DENIED':
+    case 'ACCESS_DENIED': return 'permission';
+    case 'INSTALLING':
+    case 'DOWNLOADING': return 'syncing';
+    default: return 'unknown';
   }
 }
 
 async function discoverNativeSkills(root, workspace, baseline, previewRoot) {
   const preview = await localPreview(previewRoot, baseline.name);
   const directory = preview ? path.join(previewRoot, preview.snapshot, 'skills') : path.join(workspace, '.skills');
-  if (!(await fs.lstat(directory).catch(() => null))?.isDirectory()) return null;
-  if (await fs.realpath(directory) !== path.join(await fs.realpath(preview ? previewRoot : root),
-      path.relative(preview ? previewRoot : root, directory))) return null;
+  const stat = await fs.lstat(directory).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  if (stat && (!stat.isDirectory() || await fs.realpath(directory) !== path.join(await fs.realpath(preview ? previewRoot : root),
+      path.relative(preview ? previewRoot : root, directory)))) return null;
   const installs = preview ? [] : await enterpriseInstalls(root, workspace);
-  const catalog = preview ? preview.catalog : await nativeRelease(directory, baseline);
+  const catalog = preview ? preview.catalog : stat ? await nativeRelease(directory, baseline) : baseline;
   const skills = [];
   for (const [name, packageHash] of Object.entries(catalog.skills)) {
+    const issue = preview ? undefined : installIssue(installs.filter(entry => entry?.name === name), baseline.updates?.ids[name]);
+    // The registry can distinguish a disabled or blocked install even before files arrive.
+    if (baseline.updates && issue && issue !== 'unknown') return { issue };
+    if (!stat) continue;
     const folder = path.join(directory, name);
     const excluded = !preview && catalog !== baseline && name === baseline.updates.anchor ? releaseIndex : undefined;
-    const runtimeHash = await skillDigest(folder, true, excluded).catch(() => null);
-    const matches = installs.filter(entry => entry?.name === name);
-    const id = baseline.updates?.ids[name];
-    const available = !!preview || (matches.length === 1 && matches[0].skill_source_type === 'ENTERPRISE'
-      && matches[0].status === 'READY' && (!id || matches[0].id === id));
+    const runtimeHash = await skillDigest(folder, true, excluded).catch(error => {
+      if (accessDenied(error)) throw error;
+      return null;
+    });
+    const available = !issue;
     const verified = runtimeHash === packageHash;
     const text = verified ? await fs.readFile(path.join(folder, 'SKILL.md'), 'utf8').catch(() => '') : '';
     const visuals = text ? await skillVisuals(folder, name, text) : {};
@@ -146,9 +170,11 @@ export async function discoverTeamPackage(userId, commands, root = doubaoDataRoo
     let pkg;
     try {
       pkg = await discoverNativeSkills(root, workspace, nativeCatalog, previewRoot);
-    } catch {
+    } catch (error) {
+      if (accessDenied(error)) return { status: 'unavailable', issue: 'local_access', packages: [], message: '无法读取本机技能目录，请检查读取权限。' };
       return { status: 'version_mismatch', packages: [], message: '技能发布信息无法核验，请等待同步完成再刷新。' };
     }
+    if (pkg?.issue) return { status: 'unavailable', issue: pkg.issue, packages: [], message: '请在豆包工作中检查团队插件状态，再刷新连接。' };
     // A release is one set. Never combine an old entry with new dependencies.
     if (pkg && nativeCatalog.updates && pkg.skills.some(skill => !skill.verified || !skill.available)) {
       return { status: pkg.skills.some(skill => !skill.available) ? 'unavailable' : 'version_mismatch',

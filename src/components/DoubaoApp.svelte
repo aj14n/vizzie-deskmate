@@ -215,20 +215,30 @@
   }
 
   function hasUnloadedTeamSkills(next: any) {
-    return !!teamConfig && next.teamSkillProtocol === 1 && teamSkills(next.team).some(skill => !skill.available);
+    if (!teamConfig || next.teamSkillProtocol !== 1) return false;
+    if (next.team?.nativeUpdates && ['missing', 'unavailable', 'outdated', 'version_mismatch'].includes(next.team.status)) return true;
+    return teamSkills(next.team).some(skill => !skill.available);
   }
 
   function teamGuidance(team: any) {
+    if (teamConfig && connection === 'reconnecting') return '连接中断，重连后会自动加载团队技能。';
     if (team?.packages?.[0]?.source === 'preview') return '本地联调 · ' + team.packages[0].version;
     switch (team?.status) {
       case 'outdated': return team.message;
-      case 'missing': return '请在豆包工作「插件 · 技能」中启用团队插件，新建工作任务后刷新。';
+      case 'missing': return '请在豆包工作「插件 · 技能」中启用团队插件，新建工作任务后刷新。找不到插件时，请联系管理员确认权限。';
       case 'ambiguous': return '请在豆包工作的插件管理中只保留一个团队插件版本，再点「刷新」。';
       case 'incompatible': return '请在豆包工作中更新团队插件，再点「刷新」。';
       case 'version_mismatch': return '请在豆包工作中更新团队插件并新建对话，再点「刷新」。';
-      case 'unavailable': return team.issue === 'account_unavailable'
-        ? '暂时无法确认豆包账号。请确认已登录豆包工作，再点「刷新」。'
-        : '请在豆包工作中启用团队插件并新建对话，再点「刷新」。';
+      case 'unavailable':
+        switch (team.issue) {
+          case 'account_unavailable': return '暂时无法确认豆包账号。请确认已登录豆包工作，再点「刷新」。';
+          case 'permission': return '当前账号没有团队插件权限，请联系管理员开通后刷新。';
+          case 'local_access': return '请检查本机连接器对豆包工作技能目录的读取权限，再点「刷新」。';
+          case 'disabled': return '团队插件已停用，请在豆包工作「插件 · 技能」中启用后刷新。';
+          case 'syncing': return '豆包工作正在同步团队技能，请稍后刷新。';
+          case 'source_conflict': return '技能来源与团队插件不符，请联系管理员核对后刷新。';
+          default: return '请在豆包工作中启用团队插件并新建对话，再点「刷新」。';
+        }
       default: return '';
     }
   }
@@ -1179,7 +1189,7 @@
     setupHint = '';
     if (!pending || token) return;
     const remind = setTimeout(() => {
-      setupHint = '若豆包工作已提示完成，请检查 Figma 的本地网络权限和本机连接器。';
+      setupHint = '请查看豆包工作进度。准备失败时，在原对话中重试。已完成仍未连接时，请检查 Figma 本地网络权限。';
     }, 60000);
     let timer: ReturnType<typeof setTimeout>;
     let controller: AbortController;
@@ -1883,7 +1893,7 @@
         </button>
         <span id="page-context" class="vd-page-label" title={pageTitle}>{@html icon('page')}<span class="vd-page-label-text">{pageTitle}</span></span>
       </div>
-      {#if selectionOverflow || (skill && !selectedSkill)}
+      {#if selectionOverflow || (synchronized && skill && !selectedSkill)}
         <div class="vd-notice" role="alert">{selectionOverflow ? '最多可附带 12 个图层，请缩小选区。' : '所选技能不可用，请删除标签或选择其他技能。'}</div>
       {/if}
       <div class="vd-composer">

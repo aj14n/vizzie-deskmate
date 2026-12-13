@@ -177,7 +177,7 @@ async function prepareKnowledge(connector, { source, skillPackage, minimumVersio
         caps = await requestConnector(connector.installation.port, connector.token, '/capabilities', { skillPackage: name });
         if (team.enterpriseOnly && !caps.team?.nativeUpdates && !caps.team?.issue) return failure('configuration');
         result = discoveredKnowledge(caps, name, minimumVersion);
-        if (result || caps.team?.issue) break;
+        if (result || (caps.team?.issue && caps.team.issue !== 'syncing')) break;
         await new Promise(resolve => setTimeout(resolve, 400));
       } while (Date.now() < deadline);
       return result || failure(caps.team?.issue || caps.team?.status || 'unavailable');

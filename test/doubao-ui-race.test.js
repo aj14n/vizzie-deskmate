@@ -1184,6 +1184,25 @@ test('nearby return events reload the native catalog once for newly installed te
   assert.equal(panel.teamInstallPending, false);
 });
 
+test('returning after enabling an empty enterprise catalog refreshes the native session', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const empty = teamCapabilities('unavailable');
+  Object.assign(empty.team, {nativeUpdates:true,issue:'disabled'});
+  const { context: panel } = view({
+    teamConfig: exampleTeamConfig, minimized: false, capabilities: empty,
+    async api(route) {
+      if (route === '/capabilities') return empty;
+      assert.equal(route, '/refresh');
+      return teamCapabilities('ready', [exampleSkill]);
+    },
+  });
+  panel.refreshTeamOnReturn();
+  t.mock.timers.tick(50);
+  await settled();
+  assert.equal(panel.capabilities.team.status,'ready');
+  assert.equal(panel.capabilities.team.packages[0].skills[0].name, exampleSkill.name);
+});
+
 test('unusable team states have actionable guidance without exposing connector diagnostics', () => {
   const { context: panel } = view();
   assert.match(panel.teamGuidance({ status: 'ambiguous' }), /只保留一个团队插件版本/);
@@ -1193,7 +1212,14 @@ test('unusable team states have actionable guidance without exposing connector d
   assert.equal(panel.teamGuidance({ status: 'unavailable', issue: 'account_unavailable', message: 'private fixture' }),
     '暂时无法确认豆包账号。请确认已登录豆包工作，再点「刷新」。');
   assert.match(panel.teamGuidance({ status: 'missing' }), /启用团队插件.*新建工作任务.*刷新/);
+  for (const [issue, action] of [['permission',/管理员/],['syncing',/正在同步/],['disabled',/启用/],
+      ['local_access',/读取权限/],['source_conflict',/来源/]]) {
+    assert.match(panel.teamGuidance({status:'unavailable', issue, message:'private fixture'}),action);
+  }
   for (const status of ['ready', 'unconfigured']) assert.equal(panel.teamGuidance({ status }), '');
+  panel.teamConfig = exampleTeamConfig;
+  panel.connection = 'reconnecting';
+  assert.match(panel.teamGuidance(undefined), /重连后会自动加载/);
 });
 
 test('a confirmed account switch discards visible and cached state and ignores older reads', async () => {
@@ -1558,6 +1584,25 @@ test('copying starts automatic setup without a second user action', async t => {
   await settled();
   assert.deepEqual(grants, ['b'.repeat(64)]);
   assert.equal(context.setup, undefined);
+});
+
+test('a slow install explains retry in the same conversation while polling continues', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let grant, paired;
+  const { context } = view({
+    setup: { verifier:'a'.repeat(64), expiresAt:Date.now()+1800000 }, token:'', base:'http://localhost:4322',
+    validSetup:()=>true, claimSetup:async()=>grant,
+  });
+  context.pair = async value => { paired = value; };
+  t.after(context.watchSetup());
+  await settled();
+  t.mock.timers.tick(60000);
+  await settled();
+  assert.match(context.setupHint,/原对话.*重试/);
+  grant='b'.repeat(64);
+  t.mock.timers.tick(2000);
+  await settled();
+  assert.equal(paired,grant);
 });
 
 test('a delayed setup check cannot connect a replacement request', async t => {

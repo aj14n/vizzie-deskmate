@@ -21,7 +21,7 @@
   const rows = $derived([...liked, ...team, ...(expanded ? other : [])]);
   const groups = $derived([
     { key:'liked', label:'常用收藏', glyph:'heart-fill', items:liked, offset:0, show:liked.length },
-    { key:'team', label:'团队设计技能', glyph:'skill', items:team, offset:liked.length, show:team.length || (!search && tier === 'all') },
+    { key:'team', label:'团队设计技能', glyph:'skill', items:team, offset:liked.length, show:team.length || (!notice && !search && tier === 'all') },
     { key:'other', label:'豆包其他技能', glyph:'chev-right', items:other, offset:liked.length+team.length, show:other.length }
   ].filter(g => g.show));
 
@@ -77,6 +77,6 @@
       {/if}
     </section>
   {:else}
-    <div class="vd-empty">没有找到匹配的技能，试试换个关键词</div>
+    {#if !notice || skills.length}<div class="vd-empty">没有找到匹配的技能，试试换个关键词</div>{/if}
   {/each}
 </div>

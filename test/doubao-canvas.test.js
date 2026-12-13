@@ -15,6 +15,7 @@ function runtime(limits){
   const nodes = new Map();
   let creations=0,fontWait=async()=>{},storageRead=async key=>storage.get(key);
   function create(type){
+    if(limits?.readOnly)throw Error('Document is read-only');
     const n={
       id:'4:'+(20 + ++creations),type,name:type,x:0,y:0,width:100,height:100,children:[],fills:[],
       fontName:{family:'Inter',style:'Regular'},fontSize:12,characters:'',resize(w,h){this.width=w;this.height=h;},
@@ -485,6 +486,17 @@ test('foreign pages, native-object access and script input cannot cross structur
   await assert.rejects(executeOperations(r.host,binding,[{op:'run_figma_code',code:"globalThis.figma.getNodeById('other').name='changed'"}],()=>false),/不支持/);
   assert.equal(r.foreign.name,'untouched');
   r.setPage({id:'9:0',type:'PAGE'});await r.host.ui.onmessage(r.message([{op:'create',type:'FRAME'}]));assert.match(r.sent.at(-1).error,/页面已改变/);assert.equal(r.creations(),0);
+});
+test('a read-only canvas explains how to recover and requires a new write after access changes',async()=>{
+  const limits={readOnly:true},r=runtime(limits);
+  const write=r.message([{op:'create',type:'FRAME'}]);
+  await r.host.ui.onmessage(write);
+  assert.match(r.sent.at(-1).error,/编辑权限.*已完成 0 项/);
+  limits.readOnly=false;
+  await r.host.ui.onmessage(write);
+  assert.equal(r.creations(),0);
+  await r.host.ui.onmessage(r.message(write.operations));
+  assert.equal(r.creations(),1);
 });
 test('revocation stops queued operations and mutations after awaited font loading',async()=>{
   const r=runtime();let release; r.setFontWait(()=>new Promise(resolve=>release=resolve));
