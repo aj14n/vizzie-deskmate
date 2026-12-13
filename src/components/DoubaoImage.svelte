@@ -5,6 +5,7 @@
 </script>
 
 <script lang="ts">
+  import { CONNECTOR_PORT } from '../doubao-plugin-config.js';
   import { icon } from '../v7-icons.js';
   import { requestPlacement } from '../doubao-placement.js';
 
@@ -39,7 +40,7 @@
     let objectUrl: string;
     url = error = dimensions = '';
     blob = undefined;
-    void fetch(`http://localhost:4322/chats/${chatId}/assets/${asset.id}`, {
+    void fetch(`http://localhost:${CONNECTOR_PORT}/chats/${chatId}/assets/${asset.id}`, {
       headers: { Authorization: 'Bearer ' + token },
       signal: abort.signal,
     }).then(async response => {

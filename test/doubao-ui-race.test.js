@@ -6,12 +6,13 @@ import ts from 'typescript';
 import { updateFeedback, updateIssue } from '../src/components/connector-update-feedback.js';
 import { hasNewerRelease, parseConnectorCatalog, releaseFeed } from '../src/doubao-updates.js';
 import { readUpdateInteractions } from '../src/doubao-update-interactions.js';
+import { applySkillMinimum } from '../src/doubao-team-config.js';
 import { doubaoReplies, latestTurnOutcome } from '../bridge/doubao-reply.js';
 
 const source = fs.readFileSync(new URL('../src/components/DoubaoApp.svelte', import.meta.url), 'utf8').match(/<script lang="ts">([\s\S]*?)<\/script>/)[1];
 const ast = ts.createSourceFile('DoubaoApp.ts', source, ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS);
 const tested = [
-  'cancel', 'submit', 'openChat', 'registerChatView', 'changePermissionMode', 'teamSkills', 'skillReady', 'checkReleases', 'pair',
+  'cancel', 'submit', 'openChat', 'registerChatView', 'changePermissionMode', 'teamSkills', 'skillReady', 'checkReleases', 'pair', 'watchSetup', 'saveSetup', 'finishSetup',
   'canvasStatusLabel', 'permissionOptionLabel', 'togglePanel', 'applyPanelState', 'native', 'permission', 'connectEvents', 'receive', 'rememberEvents',
   'boundRecovery', 'recoverUpdate', 'copyUpdateHelp',
   'setLocalIssue', 'clearVerifiedRecovery', 'decodeUpdate', 'noteUpdateDelay', 'readConnectorUpdate', 'updateConnector', 'useMigrationHelper', 'validateCapabilities', 'recordInstalled',
@@ -32,20 +33,20 @@ function view(overrides = {}) {
   let finish, sent;
   const requestSent = new Promise(resolve => sent = resolve);
   const context = vm.createContext({
-    chatId: 'A', view: 'chat',
+    CONNECTOR_PORT: 4322, chatId: 'A', view: 'chat',
     drafts: { A: { prompt: 'task', attachments: [] }, B: { prompt: '', attachments: [] } },
     model: 'sol', effort: 'medium', skill: '', savedPermissionMode: 'ask_always',
     capabilities: { models: [], preferred: { model: 'sol', effort: 'medium' } },
     viewGeneration: 0, openingChat: '', executionOpen: {}, eventCache: new Map(), save: () => {},
     selection: null, fileIndex: undefined,
-    inventoryRevision: 0, readingInventory: 0, refreshing: false, teamRefreshPending: false, teamInstallPending: false,
+    lastNativeRefresh: 0, nativeSettleTimer: undefined, inventoryRevision: 0, readingInventory: 0, refreshing: false, teamRefreshPending: false, teamInstallPending: false,
     teamReturnTimer: undefined, teamConfig: null, knowledge: null, knowledgeRevision: 0, checkingKnowledge: false, knowledgeNotice: '', knowledgeUpdating: false, teamVersion: '',
     updateRevision: 0, updateRead: undefined, updateNotice: '', statusUnavailableSince: 0,
     repairFor: undefined, copiedFor: undefined, actionBusy: false, actionIssue: '', helperFailed: false, copyMessage: '', copiedUpdateHelp: '已复制，发给豆包工作 Agent 修复',
     storageOpened: false, catalogMessage: '', connectorAhead: false,
     updateFeedback, updateIssue, document: { hidden: false },
     reviewedCatalog: true, recoveryVersion: '0.2.15', releases: { connector: { version: '0.2.15' } },
-    releaseFeed, parseConnectorCatalog, checkingReleases: false, releaseError: false,
+    releaseFeed, parseConnectorCatalog, applySkillMinimum, checkingReleases: false, releaseError: false,
     catalogRequest: undefined, catalogPairing: undefined, checkedAt: 0, updateInterval: 1800000, updateRetryInterval: 60000,
     submittingUpdate: false, awaitingUpdateReceipt: false, updating: false, verifyingUpdate: false, offlineWithoutCatalog: false, updater: 'unknown', downloadingHelper: false,
     connectorUpdate: { phase: 'idle' }, installed: { connector: '' }, migrationHint: '', migrationTarget: '', hasNewerRelease, executorProtocol: 4,
@@ -365,7 +366,7 @@ test('unmount aborts a pending paired release check without applying an error or
 test('a late connector release result cannot update a different pairing', async () => {
   let complete, fallbackSignal, attempt = 0;
   const { context } = view({
-    tokenDraft: 'replacement', connecting: false,
+    connecting: false,
     async connect() { assert.equal(fallbackSignal.aborted, true); },
     fetchCatalog: async () => { if (++attempt === 1) throw rateLimited(); return {}; },
     api: (route, body, signal) => {
@@ -375,7 +376,7 @@ test('a late connector release result cannot update a different pairing', async 
   });
   const pending = context.checkReleases();
   await settled();
-  await context.pair();
+  await context.pair('replacement');
   complete(releaseCatalog);
   await pending;
   assert.equal(context.releases.connector, undefined);
@@ -1048,7 +1049,7 @@ test('only the chat that finishes opening as the current view is reported to the
 test('canvas navigation is reconstructed from bound receipts and deduplicated per turn', () => {
   const fileKey = 'file-a', pageId = '1:1', requestId = 'turn-a';
   const binding = { fileKey, pageId, requestId };
-  const target = { fileKey, nodeId: '3:1', name: '头像框成品' };
+  const target = { fileKey, nodeId: '3:1', name: '示例徽章成品' };
   let seq = 0;
   const event = (kind, data, turn = requestId) => ({ seq: ++seq, requestId: turn, kind, data });
   const start = (callId, writes) => event('canvas_started', { callId, binding, writes });
@@ -1103,6 +1104,26 @@ const teamCapabilities = (status, skills = []) => ({
   ...liveCapabilities(),
   teamSkillProtocol: 1,
   team: { status, packages: skills.length ? [{ version: '0.2.3', skills }] : [] },
+});
+
+test('the panel hides outdated team skills until a refresh meets the minimum skill version', () => {
+  const { context: panel } = view({ teamConfig: { ...exampleTeamConfig, minimumSkillVersion: '0.3.10' } });
+  for (const status of ['ready', 'partial']) {
+    for (const version of ['0.3.9', undefined, '0.03.12', '0.3.10', '0.4.0']) {
+      const caps = teamCapabilities(status, [exampleSkill]);
+      caps.team.packages[0].version = version;
+      panel.validateCapabilities(caps);
+      const team = panel.capabilities.team;
+      if (version === '0.3.10' || version === '0.4.0') {
+        assert.equal(panel.teamSkills(team)[0].name, exampleSkill.name);
+        assert.equal(panel.teamGuidance(team), '');
+      } else {
+        assert.equal(panel.teamSkills(team).length, 0);
+        assert.match(panel.teamGuidance(team), /0\.3\.10/);
+        assert.equal(panel.connected, true);
+      }
+    }
+  }
 });
 
 test('the panel negotiates team scope without sending it to unsupported connectors', async () => {
@@ -1163,6 +1184,25 @@ test('nearby return events reload the native catalog once for newly installed te
   assert.equal(panel.teamInstallPending, false);
 });
 
+test('returning after enabling an empty enterprise catalog refreshes the native session', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const empty = teamCapabilities('unavailable');
+  Object.assign(empty.team, {nativeUpdates:true,issue:'disabled'});
+  const { context: panel } = view({
+    teamConfig: exampleTeamConfig, minimized: false, capabilities: empty,
+    async api(route) {
+      if (route === '/capabilities') return empty;
+      assert.equal(route, '/refresh');
+      return teamCapabilities('ready', [exampleSkill]);
+    },
+  });
+  panel.refreshTeamOnReturn();
+  t.mock.timers.tick(50);
+  await settled();
+  assert.equal(panel.capabilities.team.status,'ready');
+  assert.equal(panel.capabilities.team.packages[0].skills[0].name, exampleSkill.name);
+});
+
 test('unusable team states have actionable guidance without exposing connector diagnostics', () => {
   const { context: panel } = view();
   assert.match(panel.teamGuidance({ status: 'ambiguous' }), /只保留一个团队插件版本/);
@@ -1171,7 +1211,15 @@ test('unusable team states have actionable guidance without exposing connector d
   assert.match(panel.teamGuidance({ status: 'unavailable' }), /启用团队插件/);
   assert.equal(panel.teamGuidance({ status: 'unavailable', issue: 'account_unavailable', message: 'private fixture' }),
     '暂时无法确认豆包账号。请确认已登录豆包工作，再点「刷新」。');
-  for (const status of ['missing', 'ready', 'unconfigured']) assert.equal(panel.teamGuidance({ status }), '');
+  assert.match(panel.teamGuidance({ status: 'missing' }), /启用团队插件.*新建工作任务.*刷新/);
+  for (const [issue, action] of [['permission',/管理员/],['syncing',/正在同步/],['disabled',/启用/],
+      ['local_access',/读取权限/],['source_conflict',/来源/]]) {
+    assert.match(panel.teamGuidance({status:'unavailable', issue, message:'private fixture'}),action);
+  }
+  for (const status of ['ready', 'unconfigured']) assert.equal(panel.teamGuidance({ status }), '');
+  panel.teamConfig = exampleTeamConfig;
+  panel.connection = 'reconnecting';
+  assert.match(panel.teamGuidance(undefined), /重连后会自动加载/);
 });
 
 test('a confirmed account switch discards visible and cached state and ignores older reads', async () => {
@@ -1254,6 +1302,7 @@ test('the result of an automatic catalog refresh cannot overwrite the next conne
 test('submitting a selected skill carries its version and digest through the snapshot', async () => {
   const requests = [];
   const { context } = view({
+    teamConfig: { ...exampleTeamConfig, minimumSkillVersion: '0.2.2' },
     skill: 'a', teamVersion: '0.2.3', selectedSkill: { packageHash: 'hash-a' },
     capabilities: teamCapabilities('ready', [exampleSkill]),
     api: async (route, body, signal, scoped) => requests.push({ route, body, scoped }),
@@ -1264,11 +1313,13 @@ test('submitting a selected skill carries its version and digest through the sna
   assert.equal(scoped, true);
   assert.equal(body.skill, 'a');
   assert.equal(body.expectedTeamVersion, '0.2.3');
+  assert.equal(body.minimumSkillVersion, '0.2.2');
   assert.equal(body.expectedSkillHash, 'hash-a');
   context.skill = '';
   context.drafts.A.prompt = 'regular turn';
   await context.submit();
   assert.equal(requests[1].scoped, false);
+  assert.equal(requests[1].body.minimumSkillVersion, undefined);
 });
 
 test('collapse leaves the native message relay live and expansion opens the same pending approval', async () => {
@@ -1501,4 +1552,129 @@ test('favorites survive a host restart independently of connection changes', asy
   await figma.ui.onmessage({ type: 'save-favorites', names: [] });
   await figma.ui.onmessage({ type: 'init', requestId: 'reload2' });
   assert.equal(sent.at(-1).favorites.length, 0);
+});
+
+test('native storage resumes pending setup and removes its verifier after automatic connection', async () => {
+  const { figma, sent } = nativeHost();
+  figma.currentPage.selection = [];
+  const setup = { verifier: 'a'.repeat(64), expiresAt: Date.now() + 60000 };
+  await figma.ui.onmessage({ type: 'save-config', token: '', setup });
+  await figma.ui.onmessage({ type: 'init', requestId: 'waiting' });
+  assert.equal(sent.at(-1).config.setup.verifier, setup.verifier);
+  assert.equal(sent.at(-1).config.setup.expiresAt, setup.expiresAt);
+  const token = 'b'.repeat(64);
+  await figma.ui.onmessage({ type: 'save-config', token });
+  await figma.ui.onmessage({ type: 'init', requestId: 'connected' });
+  assert.equal(sent.at(-1).config.token, token);
+  assert.equal(sent.at(-1).config.setup, undefined);
+});
+
+
+test('copying starts automatic setup without a second user action', async t => {
+  const pending = { verifier: 'a'.repeat(64), expiresAt: Date.now() + 60000 };
+  const grants = [], saved = [];
+  const { context } = view({
+    token: '', base: 'http://localhost:4322', validSetup: () => true,
+    claimSetup: async () => 'b'.repeat(64), sendNative: data => saved.push(data),
+  });
+  context.pair = async value => grants.push(value);
+  context.saveSetup(pending);
+  assert.deepEqual(saved.at(-1).setup, pending);
+  t.after(context.watchSetup());
+  await settled();
+  assert.deepEqual(grants, ['b'.repeat(64)]);
+  assert.equal(context.setup, undefined);
+});
+
+test('a slow install explains retry in the same conversation while polling continues', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let grant, paired;
+  const { context } = view({
+    setup: { verifier:'a'.repeat(64), expiresAt:Date.now()+1800000 }, token:'', base:'http://localhost:4322',
+    validSetup:()=>true, claimSetup:async()=>grant,
+  });
+  context.pair = async value => { paired = value; };
+  t.after(context.watchSetup());
+  await settled();
+  t.mock.timers.tick(60000);
+  await settled();
+  assert.match(context.setupHint,/原对话.*重试/);
+  grant='b'.repeat(64);
+  t.mock.timers.tick(2000);
+  await settled();
+  assert.equal(paired,grant);
+});
+
+test('a delayed setup check cannot connect a replacement request', async t => {
+  let resolve;
+  const { context } = view({
+    setup: { verifier: 'a'.repeat(64), expiresAt: Date.now() + 60000 }, token: '', base: 'http://localhost:4322',
+    validSetup: () => true, claimSetup: () => new Promise(done => { resolve = done; }),
+  });
+  context.pair = () => assert.fail('stale authorization');
+  t.after(context.watchSetup());
+  context.setup = { verifier: 'b'.repeat(64) };
+  resolve('c'.repeat(64));
+  await settled();
+  assert.equal(context.setup.verifier, 'b'.repeat(64));
+});
+
+test('expired requests stop polling and a fresh copy clears the timeout', async t => {
+  const { context } = view({
+    setup: { expiresAt: 1 }, token: '', validSetup: () => false,
+    claimSetup: () => assert.fail('expired request'), sendNative() {},
+  });
+  t.after(context.watchSetup());
+  assert.equal(context.setup, undefined);
+  assert.equal(context.setupExpired, true);
+  context.saveSetup({ verifier: 'b'.repeat(64), expiresAt: Date.now() + 60000 });
+  assert.equal(context.setupExpired, false);
+});
+
+test('the ready scene only hands off to chat while still synchronized', () => {
+  const shown = [];
+  let finish, reduced = false;
+  const { context } = view({
+    setupReady: false, minimized: false, matchMedia: () => ({ matches: reduced }),
+    document: { startViewTransition: fn => { shown.push('transition'); fn(); } },
+    setTimeout: fn => { finish = fn; }, showView: target => shown.push(target),
+  });
+  context.finishSetup();
+  assert.equal(finish, undefined);
+  context.setupReady = true;
+  context.finishSetup();
+  context.setupReady = false;
+  finish();
+  assert.deepEqual(shown, []);
+  context.setupReady = true;
+  context.finishSetup();
+  finish();
+  assert.deepEqual(shown, ['transition', 'chat']);
+  reduced = true;
+  shown.length = 0;
+  context.finishSetup();
+  finish();
+  assert.deepEqual(shown, ['chat']);
+});
+
+test('enterprise panels refuse managed copies and reload a healthy native catalog on return', async t => {
+  t.mock.timers.enable({ apis:['setTimeout'] });
+  const released = version => {
+    const caps = teamCapabilities('ready', [exampleSkill]);
+    caps.team.nativeUpdates = true;
+    Object.assign(caps.team.packages[0], { version, source:'native' });
+    return caps;
+  };
+  const { context:panel } = view({
+    teamConfig: { skillPackage: exampleTeamConfig.skillPackage, enterpriseOnly:true }, minimized:false,
+    api: async route => { assert.equal(route,'/capabilities'); return released('0.3.5'); },
+  });
+  panel.validateCapabilities({ ...teamCapabilities('ready', [exampleSkill]), teamUpdateProtocol:1 });
+  assert.equal(panel.capabilities.team.status,'missing');
+  assert.equal(panel.capabilities.teamUpdateProtocol,undefined);
+  panel.validateCapabilities(released('0.3.4'));
+  panel.refreshTeamOnReturn();
+  t.mock.timers.tick(50);
+  await settled();
+  assert.equal(panel.capabilities.team.packages[0].version,'0.3.5');
 });

@@ -15,8 +15,8 @@ async function fixture(t){
 async function archive(version='0.3.0',extra={}){
   const zip=new JSZip();
   zip.file('plugin.json',JSON.stringify({name:'example-team',version}));
-  zip.file('skills/vizzie-check-card/SKILL.md','---\nname: vizzie-check-card\ndescription: Verify a card\nmetadata:\n  display_name: 验收卡\n---\nRead ../../framework/rules.json.');
-  zip.file('skills/vizzie-check-card/references/rules.json',JSON.stringify({packageVersion:version}));
+  zip.file('skills/sample-badge/SKILL.md','---\nname: sample-badge\ndescription: Create a badge\nmetadata:\n  display_name: 示例徽章\n---\nRead ../../framework/rules.json.');
+  zip.file('skills/sample-badge/references/rules.json',JSON.stringify({packageVersion:version}));
   zip.file('framework/rules.json',JSON.stringify({version}));
   for(const [name,bytes]of Object.entries(extra))zip.file(name,bytes);
   return zip.generateAsync({type:'nodebuffer',compression:'DEFLATE'});
@@ -28,7 +28,7 @@ test('installs the whole package, binds local skill discovery and retains shared
   manager.start('0.3.0');await manager.wait();assert.equal(manager.status().phase,'done');
   const current=await installedTeamPackage(paths);assert.equal(current.version,'0.3.0');
   assert.equal(JSON.parse(await fs.readFile(path.join(base,'chat/.agents/skills/example-team/framework/rules.json'))).version,'0.3.0');
-  const found=await discoverManagedTeam(paths,[{name:'vizzie-check-card'}]);
+  const found=await discoverManagedTeam(paths,[{name:'sample-badge'}]);
   assert.equal(found.status,'ready');assert.equal(found.packages[0].source,'managed');
   assert.equal((await discoverManagedTeam(paths,[])).status,'unavailable');
 });

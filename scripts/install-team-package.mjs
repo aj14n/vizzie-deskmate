@@ -1,7 +1,9 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { parseTeamConfig } from '../src/doubao-team-config.js';
+import { hasNewerRelease } from '../src/doubao-updates.js';
 
 // A team distribution places this trusted, executable directory beside Install.command.
 // Public connector releases never include it. Preserve it across connector upgrades.
@@ -45,29 +47,49 @@ export async function configureTeamSource(root, source) {
   return true;
 }
 
-export async function installTeamKnowledge(root, port, { login = true, timeout = 180000 } = {}) {
+export async function requestConnector(port, token, route, { skillPackage, body, timeout = 5000 } = {}) {
+  const response = await fetch(`http://127.0.0.1:${port}${route}`, {
+    method: body ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(timeout),
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json',
+      ...(skillPackage ? { 'X-Vizzie-Skill-Package': skillPackage } : {}) },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+  const result = await response.json();
+  if (!response.ok) throw Object.assign(Error('本机连接器操作未完成。'), {
+    issue: result?.issue === 'account_changed' ? 'account_changed' : response.status === 401 ? 'pairing' : 'connector',
+  });
+  return result;
+}
+
+export async function installTeamKnowledge(root, port, { login = true, timeout = 180000, minimumVersion } = {}) {
   const config = JSON.parse(await fs.readFile(path.join(root, 'team-provider.json'), 'utf8').catch(error => {
     if (error.code !== 'ENOENT') throw error; return 'null';
   }));
   if (!config) return { phase: 'unconfigured' };
   const token = (await fs.readFile(path.join(root, 'pairing-token'), 'utf8')).trim();
-  const request = async (route, body) => {
-    const response = await fetch(`http://127.0.0.1:${port}${route}`, {
-      method: body ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(timeout),
-      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json', 'X-Vizzie-Skill-Package': config.team.skillPackage },
-      ...(body ? { body: JSON.stringify(body) } : {}),
-    });
-    if (!response.ok) throw Error('知识包安装接口暂不可用。');
-    return response.json();
-  };
+  const deadline = Date.now() + timeout;
+  const request = (route, body) => requestConnector(port, token, route, {
+    body, skillPackage: config.team.skillPackage, timeout: Math.max(1, deadline - Date.now()),
+  });
+  const updating = state => ['downloading', 'waiting', 'activating', 'authenticating'].includes(state.phase);
   try {
-    const check = await request('/team-plugin/check', { login });
-    if (check.checkIssue) return { phase: 'failed', issue: check.checkIssue };
-    let state = await request('/team-plugin/update', { version: check.latestVersion, login });
-    const until = Date.now() + timeout;
-    while (['downloading', 'waiting', 'activating', 'authenticating'].includes(state.phase) && Date.now() < until) {
-      await new Promise(resolve => setTimeout(resolve, 500)); state = await request('/team-plugin/update');
+    let state = await request('/team-plugin/check', { login });
+    if (!updating(state)) {
+      if (state.checkIssue) return { phase: 'failed', issue: state.checkIssue };
+      if (hasNewerRelease(state.latestVersion, minimumVersion)) {
+        return { phase: 'failed', issue: 'outdated', latestVersion: state.latestVersion, minimumVersion };
+      }
+      state = await request('/team-plugin/update', { version: state.latestVersion, login });
+    }
+    while (updating(state)) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return { phase: 'pending', issue: 'timeout' };
+      await delay(Math.min(500, remaining));
+      if (Date.now() >= deadline) return { phase: 'pending', issue: 'timeout' };
+      state = await request('/team-plugin/update');
     }
     return { phase: state.phase, version: state.installedVersion, issue: state.issue };
-  } catch { return { phase: 'failed', issue: 'network' }; }
+  } catch (error) {
+    return { phase: 'failed', issue: error.name === 'TimeoutError' ? 'timeout' : error.issue || 'network' };
+  }
 }

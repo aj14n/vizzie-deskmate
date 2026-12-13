@@ -336,7 +336,12 @@ export async function executeOperations(host:PluginAPI,binding:Binding,operation
       check();results.push({nodeId:n.id,asset});
     }
     else throw Error('不支持的画布操作 '+op.op);
-  }} catch(error) {throw Error((error instanceof Error?error.message:String(error))+' 已完成 '+results.length+' 项操作；本批已创建节点 '+JSON.stringify(created)+'。请先回读，未执行剩余操作。');}
+  }} catch(error) {
+    const detail=error instanceof Error?error.message:String(error);
+    const reason=/\bread[- ]?only\b|只读/i.test(detail)
+      ? '当前内容只读，请确认文件编辑权限。' : detail;
+    throw Error(reason+' 已完成 '+results.length+' 项操作。本批已创建节点 '+JSON.stringify(created)+'。请先回读，未执行剩余操作。');
+  }
   const outputs = Array.from(deliverables.values())
     .filter(node => !node.removed)
     .map(node => ({ fileKey:binding.fileKey, nodeId:node.id, name:node.name.slice(0,300) }));

@@ -1,3 +1,5 @@
+import { localPreview, nativeRelease, releaseIndex } from './doubao-native-release.js';
+import { validateNativeCatalog } from '../src/doubao-team-config.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import fs from 'node:fs/promises';
@@ -35,23 +37,95 @@ export function compatibleTeamVersion(version){
   const m=/^(\d+)\.(\d+)\.(\d+)$/.exec(version||'');if(!m)return false;
   const [major,minor,patch]=m.slice(1).map(Number);return major===0&&(minor>2||minor===2&&patch>=2);
 }
-async function skillDigest(directory){
+async function skillDigest(directory, flat = false, excluded){
+  const files = [];
   const hash=createHash('sha256');let bytes=0,count=0;
   async function walk(dir,prefix=''){
     for(const entry of (await fs.readdir(dir,{withFileTypes:true})).sort((a,b)=>a.name.localeCompare(b.name))){
       if(entry.name==='__pycache__'||entry.name==='.DS_Store')continue;
       const relative=prefix+entry.name,file=path.join(dir,entry.name);
+      if (relative === excluded && entry.isFile()) continue;
       if(entry.isDirectory())await walk(file,relative+'/');
-      else if(entry.isFile()){const stat=await fs.stat(file);bytes+=stat.size;if(++count>1024||stat.size>2*1024*1024||bytes>16*1024*1024)throw Error('包内容超过核验上限');hash.update(relative+'\0');hash.update(createHash('sha256').update(await fs.readFile(file)).digest());}
+      else if(entry.isFile()){const stat=await fs.stat(file);bytes+=stat.size;if(++count>1024||stat.size>2*1024*1024||bytes>16*1024*1024)throw Error('包内容超过核验上限');files.push([relative, createHash('sha256').update(await fs.readFile(file)).digest()]);}
       else throw Error('无法核验链接文件');
     }
   }
-  await walk(directory);return hash.digest('hex');
+  if (!(await fs.lstat(directory)).isDirectory()) throw Error('技能目录无效。');
+  await walk(directory);
+  if (flat) files.sort(([a], [b]) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+  for (const [relative, digest] of files) hash.update(relative+'\0').update(digest);
+  return hash.digest('hex');
 }
-export async function discoverTeamPackage(userId, commands, root = doubaoDataRoot(), packageName) {
-  if (!packageName) return { status: 'unconfigured', packages: [], message: '' };
-  if (!/^\d+$/.test(userId)) throw Error('豆包账号标识无效。');
-  const directory = path.join(root, 'agent_mode', userId, 'workspace', 'plugins');
+// ACP lists user-facing slash commands. Embedded plugin skills can have none,
+// and a same-name command can belong to an unrelated personal installation.
+async function enterpriseInstalls(root, workspace) {
+  const file = path.join(root, 'sandbox_envs_dir', '.state', 'Preferences');
+  try {
+    const stat = await fs.lstat(file);
+    if (!stat.isFile() || stat.size > 8 * 1024 * 1024) return [];
+    const { saman } = JSON.parse(await fs.readFile(file, 'utf8'));
+    const records = saman?.user_agent_workspace?.remote_skill_install_info_v2?.[workspace]?.skills;
+    return Array.isArray(records) ? records : [];
+  } catch (error) {
+    // Never infer activation from leftover files when the registry is unreadable.
+    if (accessDenied(error)) throw error;
+    return [];
+  }
+}
+
+const accessDenied = error => error.code === 'EACCES' || error.code === 'EPERM';
+
+function installIssue(matches, id) {
+  if (!matches.length) return 'unknown';
+  const [record] = matches;
+  if (matches.length !== 1 || record.skill_source_type !== 'ENTERPRISE' || (id && record.id !== id)) return 'source_conflict';
+  switch (record.status) {
+    case 'READY': return;
+    case 'DISABLED': return 'disabled';
+    case 'PERMISSION_DENIED':
+    case 'ACCESS_DENIED': return 'permission';
+    case 'INSTALLING':
+    case 'DOWNLOADING': return 'syncing';
+    default: return 'unknown';
+  }
+}
+
+async function discoverNativeSkills(root, workspace, baseline, previewRoot) {
+  const preview = await localPreview(previewRoot, baseline.name);
+  const directory = preview ? path.join(previewRoot, preview.snapshot, 'skills') : path.join(workspace, '.skills');
+  const stat = await fs.lstat(directory).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  if (stat && (!stat.isDirectory() || await fs.realpath(directory) !== path.join(await fs.realpath(preview ? previewRoot : root),
+      path.relative(preview ? previewRoot : root, directory)))) return null;
+  const installs = preview ? [] : await enterpriseInstalls(root, workspace);
+  const catalog = preview ? preview.catalog : stat ? await nativeRelease(directory, baseline) : baseline;
+  const skills = [];
+  for (const [name, packageHash] of Object.entries(catalog.skills)) {
+    const issue = preview ? undefined : installIssue(installs.filter(entry => entry?.name === name), baseline.updates?.ids[name]);
+    // The registry can distinguish a disabled or blocked install even before files arrive.
+    if (baseline.updates && issue && issue !== 'unknown') return { issue };
+    if (!stat) continue;
+    const folder = path.join(directory, name);
+    const excluded = !preview && catalog !== baseline && name === baseline.updates.anchor ? releaseIndex : undefined;
+    const runtimeHash = await skillDigest(folder, true, excluded).catch(error => {
+      if (accessDenied(error)) throw error;
+      return null;
+    });
+    const available = !issue;
+    const verified = runtimeHash === packageHash;
+    const text = verified ? await fs.readFile(path.join(folder, 'SKILL.md'), 'utf8').catch(() => '') : '';
+    const visuals = text ? await skillVisuals(folder, name, text) : {};
+    skills.push({ name, ...visuals, available, verified: !!text, packageHash, runtimeHash,
+      ...(!text ? { reason: '技能尚未同步，请在豆包工作中新建任务，再刷新连接。' }
+        : !available ? { reason: '尚未确认企业技能已就绪，请在豆包工作中确认插件已启用，再刷新连接。' } : {}) });
+  }
+  if (skills.every(skill => !skill.runtimeHash)) return null;
+  return { name: catalog.name, version: catalog.version, skills,
+    ...(preview ? { source: 'preview', snapshot: preview.snapshot } : { source: 'native' }) };
+}
+
+async function discoverLegacyPlugins(directory, commands, packageName) {
   const installed = [];
   for (const entry of await fs.readdir(directory, { withFileTypes: true }).catch(() => [])) {
     if (!entry.isDirectory()) continue;
@@ -81,6 +155,34 @@ export async function discoverTeamPackage(userId, commands, root = doubaoDataRoo
         hash: text ? createHash('sha256').update(text).digest('hex') : undefined });
     }
     installed.push({ name: manifest.name, version: manifest.version, skills });
+  }
+  return installed;
+}
+
+export async function discoverTeamPackage(userId, commands, root = doubaoDataRoot(), packageName, nativeCatalog, previewRoot) {
+  if (!packageName) return { status: 'unconfigured', packages: [], message: '' };
+  if (!/^\d+$/.test(userId)) throw Error('豆包账号标识无效。');
+  const workspace = path.join(root, 'agent_mode', userId, 'workspace');
+  let installed;
+  if (nativeCatalog?.name === packageName) {
+    // A missing or unsynced native skill must never select a same-name cached plugin.
+    validateNativeCatalog(nativeCatalog, packageName);
+    let pkg;
+    try {
+      pkg = await discoverNativeSkills(root, workspace, nativeCatalog, previewRoot);
+    } catch (error) {
+      if (accessDenied(error)) return { status: 'unavailable', issue: 'local_access', packages: [], message: '无法读取本机技能目录，请检查读取权限。' };
+      return { status: 'version_mismatch', packages: [], message: '技能发布信息无法核验，请等待同步完成再刷新。' };
+    }
+    if (pkg?.issue) return { status: 'unavailable', issue: pkg.issue, packages: [], message: '请在豆包工作中检查团队插件状态，再刷新连接。' };
+    // A release is one set. Never combine an old entry with new dependencies.
+    if (pkg && nativeCatalog.updates && pkg.skills.some(skill => !skill.verified || !skill.available)) {
+      return { status: pkg.skills.some(skill => !skill.available) ? 'unavailable' : 'version_mismatch',
+        packages: [], message: '企业技能尚未全部同步，请稍后刷新。' };
+    }
+    installed = pkg ? [pkg] : [];
+  } else {
+    installed = await discoverLegacyPlugins(path.join(workspace, 'plugins'), commands, packageName);
   }
   if (!installed.length) return { status: 'missing', message: '未找到已选择的技能包。请在豆包工作中安装或启用它，再刷新连接。', packages: [] };
   if (installed.length > 1) return { status: 'ambiguous', message: '发现多个团队插件版本，请在豆包工作的插件管理中只保留一个版本。', packages: installed };

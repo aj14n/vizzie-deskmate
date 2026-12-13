@@ -491,6 +491,9 @@ button.vd-layer-ref:hover { background: color-mix(in srgb, var(--vd-accent) 20%,
 .vd-welcome-hero p {font-size:11px;color:var(--vd-muted);margin:0}
 .vd-welcome-hero kbd {font:11px Menlo,monospace;color:var(--vd-accent)}
 .vd-welcome-sec-head {display:flex;align-items:center;justify-content:space-between;padding:0 19px 4px;font-size:11px;color:var(--vd-muted)}
+.vd-welcome-recovery { display:flex; align-items:center; gap:14px; padding:12px 10px; font-size:12px; line-height:1.6; }
+.vd-welcome-recovery button { flex:none; border:0; border-radius:8px; padding:7px 10px; background:var(--vd-accent); color:#151515; font-size:12px; font-weight:600; }
+.vd-welcome-recovery button:disabled { opacity:.6; }
 .vd-welcome-link {background:none;border:none;color:inherit;font-size:11px;display:flex;gap:5px;align-items:center}
 .vd-welcome-link span {font:15px Arial;transition:transform .18s}
 .vd-welcome-link:hover {color:var(--vd-accent)}
@@ -796,24 +799,6 @@ button.vd-resource-row:hover { background: var(--vd-hover); }
 .vd-step-item.is-active { color: var(--vd-warning); }
 .vd-step-item.is-done { color: var(--vd-success); }
 .vd-step-dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; flex: none; }
-.vd-pair-drawer { border-top: 1px solid var(--vd-line); padding: 11px 12px 12px; display: flex; flex-direction: column; gap: 10px; animation: vd-rise .4s var(--ease-out) both; }
-.vd-pair-desc { margin: 0; font-size: 11px; line-height: 1.55; color: var(--vd-muted); }
-.vd-pair-steps { display: flex; flex-direction: column; gap: 7px; padding: 9px 10px; border-radius: 10px; background: var(--vd-hover); }
-.vd-pair-step { display: flex; align-items: flex-start; gap: 8px; font-size: 11px; line-height: 1.5; color: var(--vd-muted); }
-.vd-pair-step code { font: 500 10.5px/1 var(--font-mono); padding: 1px 4px; border-radius: 4px; background: var(--vd-press); color: var(--vd-ink); }
-.vd-step-num { width: 17px; height: 17px; border-radius: 50%; flex: none; margin-top: 1px; display: inline-grid; place-items: center; background: var(--vd-signal); color: var(--vd-signal-ink); font: 700 9.5px/1 var(--font-mono); }
-.vd-pair-inline { display: flex; align-items: center; gap: 6px; }
-.vd-pair-inline input { flex: 1; min-width: 0; height: 32px; padding: 0 10px; border-radius: 9px; border: 0; outline: none; background: var(--vd-paper); box-shadow: inset 0 0 0 1px var(--vd-line-strong); color: var(--vd-ink); font: 500 12px/1 var(--font-mono); transition: box-shadow .2s; }
-.vd-pair-inline input:focus { box-shadow: inset 0 0 0 1px var(--vd-signal-line), 0 0 0 3px var(--vd-signal-wash); }
-.vd-pair-inline input::placeholder { font-family: var(--font-ui); color: var(--vd-faint); }
-.vd-pair-submit { height: 32px; padding: 0 13px; border-radius: 9px; border: 0; flex: none; background: var(--vd-action); color: var(--vd-action-ink); font-size: 12px; font-weight: 600; transition: opacity .15s, transform .25s var(--ease-spring); }
-.vd-pair-submit:hover:not(:disabled) { opacity: .9; }
-.vd-pair-submit:active:not(:disabled) { transform: scale(.95); }
-.vd-pair-submit:disabled { background: var(--vd-hover); color: var(--vd-faint); cursor: not-allowed; }
-.vd-pair-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--vd-faint); }
-
-.vd-auth-strip { border-top: 1px solid var(--vd-line); padding: 11px 12px 12px; display: flex; flex-direction: column; gap: 9px; background: color-mix(in srgb, var(--vd-hover) 55%, transparent); }
-.vd-auth-hint { margin: 0; font-size: 11.5px; line-height: 1.55; color: var(--vd-muted); }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
@@ -842,3 +827,11 @@ body { overflow: hidden; background: #0f0f11; }
 #selection-list {overflow-y:auto;min-height:0}
 .vd-frame .vd-segments > button:disabled {color:var(--vd-faint)}
 #run-effort-menu {max-height:calc(100% - 12px);overflow-y:auto}
+
+/* Carry the butterfly from setup into the welcome screen. */
+.vd-setup.ready .flight, .vd-welcome .flight { view-transition-name: vd-flight; }
+::view-transition-group(vd-flight) { animation-duration: .42s; animation-timing-function: var(--ease-soft); }
+::view-transition-old(vd-flight) { animation:none; opacity:0; }
+::view-transition-new(vd-flight) { animation:none; }
+::view-transition-old(root) { animation:vd-fade-in .16s reverse both; }
+::view-transition-new(root) { animation:vd-fade-in .25s .17s both; }

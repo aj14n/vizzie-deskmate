@@ -30,12 +30,15 @@ export function repairInstruction({currentVersion, targetVersion, issue, phase} 
     '当前版本：'+versionText(currentVersion)+'。当时推荐的版本：'+versionText(targetVersion)+'。发生在「'+step+'」，情况是「'+detail+'」。',
     '请先核对当前运行的连接器、安装记录、版本和服务状态。如果已经可用，帮我恢复插件连接；需要安装时，按正式推荐版本和发行校验值执行更新或修复。',
     '请从设计同桌的正式发布页核对版本和安装包：' + updateLinks.releases + '。等正在运行的设计任务完成，再切换服务。保留已有配对、登录、会话和作品。',
-    '需要我本人登录豆包或确认系统操作时，告诉我下一步。请将配对码、登录凭据和会话资料留在本机。完成后核对实际版本与插件连接。',
+    '需要我本人登录豆包或确认系统操作时，告诉我下一步。请将连接凭据和会话资料留在本机。完成后核对实际版本与插件连接。',
   ].join('\n');
 }
 
 export async function copyRepairInstruction(details) {
-  const text = repairInstruction(details);
+  return copyInstruction(repairInstruction(details), '请再点一次「复制修复指令」。');
+}
+
+export async function copyInstruction(text, failureMessage = '复制失败，请再试一次。') {
   try {
     if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(text); return; }
   } catch { /* Embedded Figma panels may require the document clipboard path. */ }
@@ -48,7 +51,7 @@ export async function copyRepairInstruction(details) {
   document.body.appendChild(field);
   try {
     field.select();
-    if (!document.execCommand('copy')) throw Error('请再点一次「复制修复指令」。');
+    if (!document.execCommand('copy')) throw Error(failureMessage);
   } finally { field.remove(); previous?.focus?.({preventScroll:true}); }
 }
 

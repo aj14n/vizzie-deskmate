@@ -1,5 +1,7 @@
 export const DEFAULT_PLUGIN_ID = 'YOUR_FIGMA_PLUGIN_ID';
 export const PLUGIN_ID = DEFAULT_PLUGIN_ID;
+export const CONNECTOR_PORT = 4322;
+export const DEV_SETUP = null;
 
 export function resolvePluginId(env = process.env) {
   const value = typeof env?.VIZZIE_PLUGIN_ID === 'string' ? env.VIZZIE_PLUGIN_ID.trim() : '';

@@ -66,3 +66,169 @@ test('no configured skill package ignores legacy service selection', async t => 
   const result = await discoverTeamPackage('123', [], '/unused');
   assert.deepEqual(result, { status: 'unconfigured', packages: [], message: '' });
 });
+
+async function recordInstall(root, workspace, skills) {
+  const dir = path.join(root, 'sandbox_envs_dir', '.state');
+  await fs.mkdir(dir, { recursive: true });
+  await fs.writeFile(path.join(dir, 'Preferences'), JSON.stringify({
+    saman: { user_agent_workspace: { remote_skill_install_info_v2: { [workspace]: { skills } } } },
+  }));
+}
+
+test('enterprise skills use the active workspace install and exact hashes independently of slash commands', async t => {
+  const { createHash } = await import('node:crypto');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-native-'));
+  t.after(() => fs.rm(root, {recursive:true,force:true}));
+  const dir = path.join(root,'agent_mode/123/workspace/.skills');
+  const commands = [{name:'example',description:'Personal copy'}, {name:'unrelated'}];
+  const catalog = {name:'team',version:'0.3.4',skills:{}};
+  const discover = (list=commands,team='team',index=catalog) => discoverTeamPackage('123',list,root,team,index);
+  const text = '---\nname: example\nmetadata:\n  display_name: Example\n---\n';
+  const sha = value => createHash('sha256').update(value).digest();
+  catalog.skills.example = createHash('sha256').update('SKILL.md\0').update(sha(text))
+    .update('refs/data.txt\0').update(sha('abc')).digest('hex');
+  assert.equal((await discover()).status, 'missing');
+  for (const {name} of commands) {
+    await fs.mkdir(path.join(dir,name,'refs'),{recursive:true});
+    await fs.writeFile(path.join(dir,name,'SKILL.md'),text);
+    await fs.writeFile(path.join(dir,name,'refs/data.txt'),'abc');
+  }
+  const workspace = path.dirname(dir);
+  const entry = { name: 'example', skill_source_type: 'ENTERPRISE', status: 'READY' };
+  assert.equal((await discover()).status, 'unavailable');
+  await recordInstall(root, path.join(root,'agent_mode/456/workspace'), [entry]);
+  assert.equal((await discover()).status, 'unavailable');
+  for (const skills of [[], [{...entry, status:'DISABLED'}], [{...entry, status:'DOWNLOADING'}],
+    [{...entry, skill_source_type:'STORE'}], [entry, entry]]) {
+    await recordInstall(root, workspace, skills);
+    assert.equal((await discover()).status, 'unavailable');
+  }
+  await recordInstall(root, workspace, [entry]);
+  const result = await discover([]);
+  assert.equal(result.status, 'ready');
+  assert.equal(result.packages[0].source,'native');
+  assert.deepEqual(result.packages[0].skills.map(s=>s.displayName), ['Example']);
+  assert.equal((await discover()).packages[0].skills[0].description, '');
+  assert.equal((await discover(commands,'another')).status,'missing');
+  assert.equal((await discover(commands,'team',null)).status,'missing');
+  await fs.writeFile(path.join(dir,'example/refs/data.txt'),'changed');
+  assert.equal((await discover()).status,'version_mismatch');
+  await assert.rejects(discover(commands,'team',{...catalog,skills:{'../elsewhere':catalog.skills.example}}),/清单/);
+});
+
+test('a matching native catalog never falls back to a ready legacy plugin with the same name', async t => {
+  const { createHash } = await import('node:crypto');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-coexist-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const workspace = path.join(root, 'agent_mode/123/workspace');
+  const legacy = path.join(workspace, 'plugins/old');
+  const cached = path.join(legacy, 'skills/check');
+  await fs.mkdir(cached, { recursive: true });
+  await fs.writeFile(path.join(legacy, 'plugin.json'), JSON.stringify({ name: 'team', version: '0.3.1' }));
+  await fs.writeFile(path.join(cached, 'SKILL.md'), 'old');
+  await fs.cp(cached, path.join(workspace, '.user_skills/check'), { recursive: true });
+  const discover = catalog => discoverTeamPackage('123', [{ name: 'check' }], root, 'team', catalog);
+  const digest = createHash('sha256').update('SKILL.md\0').update(createHash('sha256').update('new').digest()).digest('hex');
+  const catalog = { name: 'team', version: '0.3.2', skills: { check: digest } };
+  assert.equal((await discover()).status, 'ready');
+  assert.equal((await discover({ ...catalog, name: 'other' })).status, 'ready');
+  assert.equal((await discover(catalog)).status, 'missing');
+  await assert.rejects(discover({ ...catalog, skills: {} }), /清单/);
+  const flat = path.join(workspace, '.skills/check');
+  await recordInstall(root, workspace, [{ name: 'check', skill_source_type: 'ENTERPRISE', status: 'READY' }]);
+  await fs.mkdir(flat, { recursive: true });
+  await fs.writeFile(path.join(flat, 'SKILL.md'), 'old');
+  assert.equal((await discover(catalog)).status, 'version_mismatch');
+  await fs.writeFile(path.join(flat, 'SKILL.md'), 'new');
+  const result = await discover(catalog);
+  assert.equal(result.status, 'ready');
+  assert.equal(result.packages[0].source, 'native');
+  assert.equal(result.packages[0].version, catalog.version);
+  assert.equal(result.packages[0].skills[0].packageHash, digest);
+});
+
+test('a signed enterprise update follows the installed release without trusting personal skills or mixed versions', async t => {
+  const { generateKeyPairSync, sign, createHash } = await import('node:crypto');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-signed-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const workspace = path.join(root, 'agent_mode/123/workspace');
+  const dir = path.join(workspace, '.skills');
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const digest = text => createHash('sha256').update('SKILL.md\0')
+    .update(createHash('sha256').update(text).digest()).digest('hex');
+  const policy = { name:'demo', version:'0.3.4', skills:{ check:digest('v4'), old:digest('old') },
+    updates:{ anchor:'check', ids:{ check:'1', old:'2' },
+      publicKey:publicKey.export({ format:'der', type:'spki' }).subarray(-32).toString('hex') } };
+  const discover = () => discoverTeamPackage('123', [{ name:'check',description:'personal' }], root, 'demo', policy);
+  const records = ['check','old','added'].map((name,i) => ({ name, id:String(i+1), skill_source_type:'ENTERPRISE',status:'READY' }));
+  assert.equal((await discover()).status,'missing');
+  for (const [status, issue] of [['DISABLED','disabled'],['PERMISSION_DENIED','permission'],['DOWNLOADING','syncing']]) {
+    await recordInstall(root,workspace,[{ ...records[0],status }]);
+    const result = await discover();
+    assert.equal(result.issue,issue);
+    assert.deepEqual(result.packages,[]);
+  }
+  const file = name => path.join(dir,name,'SKILL.md');
+  for (const [name,text] of [['check','v4'],['old','old'],['added','pending']]) {
+    await fs.mkdir(path.join(dir,name),{recursive:true});
+    await fs.writeFile(file(name),text);
+  }
+  await recordInstall(root,workspace,records);
+  assert.equal((await discover()).packages[0].version, '0.3.4');
+  await fs.mkdir(path.join(dir,'check/vd'));
+  const index = path.join(dir,'check/vd/release.json');
+  const publish = async catalog => {
+    const signature = sign(null, Buffer.from(JSON.stringify(catalog)), privateKey).toString('hex');
+    await fs.writeFile(index,JSON.stringify({ catalog, signature }));
+  };
+  const next = { name:'demo', skills:{ added:digest('new'), check:digest('v5') }, version:'0.3.5' };
+  await publish(next);
+  await fs.writeFile(file('check'),'v5');
+  assert.equal((await discover()).status, 'version_mismatch');
+  await fs.writeFile(file('added'),'new');
+  const update = await discover();
+  assert.equal(update.status,'ready');
+  assert.equal(update.packages[0].version,'0.3.5');
+  assert.deepEqual(update.packages[0].skills.map(s=>s.name),['added','check']);
+  await recordInstall(root,workspace,[{ ...records[0],id:'999' },...records.slice(1)]);
+  assert.equal((await discover()).status,'unavailable');
+  assert.equal((await discover()).issue,'source_conflict');
+  await recordInstall(root,workspace,records);
+  await fs.writeFile(index,(await fs.readFile(index,'utf8')).replace('0.3.5','0.3.6'));
+  assert.equal((await discover()).status,'version_mismatch');
+  await publish({ ...next, name:'other' });
+  assert.equal((await discover()).status,'version_mismatch');
+  await publish({ ...next, version:'0.3.3' });
+  assert.equal((await discover()).status,'version_mismatch');
+  await publish({ ...next, version:'0.3.6' });
+  assert.equal((await discover()).packages[0].version,'0.3.6');
+  await fs.writeFile(file('added'),'changed');
+  assert.equal((await discover()).status,'version_mismatch');
+});
+
+test('a local snapshot is explicit, isolated and does not supply enterprise files or slash commands', async t => {
+  const { previewDirectory } = await import('../bridge/doubao-native-release.js');
+  const base = process.platform === 'win32' ? process.env.LOCALAPPDATA : path.join(os.homedir(),'Library','Application Support');
+  const data = path.join(base,'Vizzie Deskmate Dev','4332','data');
+  assert.equal(previewDirectory(data,4322),undefined);
+  assert.equal(previewDirectory(path.join(base,'Vizzie Deskmate','data'),4332),undefined);
+  assert.equal(previewDirectory(data,4332),path.join(data,'skill-preview'));
+  const { createHash } = await import('node:crypto');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-preview-'));
+  t.after(() => fs.rm(root,{recursive:true,force:true}));
+  const dir = path.join(root,'preview');
+  const snap = path.join(dir,'local-test/skills/check');
+  await fs.mkdir(snap,{recursive:true});
+  await fs.writeFile(path.join(snap,'SKILL.md'),'local');
+  const hash = createHash('sha256').update('SKILL.md\0').update(createHash('sha256').update('local').digest()).digest('hex');
+  const catalog = { name:'example', version:'0.3.6', skills:{check:hash} };
+  const active = path.join(dir,'active.json');
+  const discover = preview => discoverTeamPackage('123',[],root,'example',catalog,preview);
+  await fs.writeFile(active,JSON.stringify({catalog,snapshot:'local-test'}));
+  assert.equal((await discover()).status,'missing');
+  assert.equal((await discover(dir)).packages[0].source,'preview');
+  await fs.writeFile(active,JSON.stringify({catalog,snapshot:'../invalid'}));
+  assert.equal((await discover(dir)).status,'version_mismatch');
+  await fs.rm(active);
+  assert.equal((await discover(dir)).status,'missing');
+});

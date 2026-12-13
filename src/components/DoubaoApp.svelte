@@ -16,14 +16,15 @@
   import DoubaoUpdateInteractions from './DoubaoUpdateInteractions.svelte';
   import { doubaoReplies, latestTurnOutcome } from '../../bridge/doubao-reply.js';
   import { copyRepairInstruction, hasUpdateDestination, openUpdateDestination } from '../doubao-update-help.js';
-  import { updateLinks } from '../doubao-update-links.js';
+  import DoubaoSetup from './DoubaoSetup.svelte';
+  import { claimSetup, validSetup } from '../doubao-onboarding.js';
   import { updateFeedback, updateIssue } from './connector-update-feedback.js';
   import { downloadMigrationHelper } from '../doubao-migration.js';
   import { fetchCatalog, hasNewerRelease, parseConnectorCatalog, releaseFeed } from '../doubao-updates.js';
-  import { readTeamConfig } from '../doubao-team-config.js';
-  import { PLUGIN_ID } from '../doubao-plugin-config.js';
+  import { applySkillMinimum, readTeamConfig } from '../doubao-team-config.js';
+  import { PLUGIN_ID, CONNECTOR_PORT } from '../doubao-plugin-config.js';
 
-  type View = 'chat' | 'skills' | 'settings';
+  type View = 'setup' | 'chat' | 'skills' | 'settings';
   type Popover = 'selection' | 'run' | 'skills';
   type Connection = 'initial' | 'unpaired' | 'connecting' | 'online' | 'offline' | 'reconnecting' | 'incompatible';
   type Synchronization = 'syncing' | 'retrying' | 'synced';
@@ -35,7 +36,7 @@
   type TeamSkill = { name: string; displayName?: string; available: boolean; verified: boolean; packageHash?: string };
 
   const pluginName = 'Vizzie Deskmate Local 设计同桌';
-  const base = 'http://localhost:4322';
+  const base = `http://localhost:${CONNECTOR_PORT}`;
   const teamConfig = readTeamConfig(document);
   const syncReadTimeout = 5000;
   const activeStates = ['connecting', 'running', 'waiting_permission', 'waiting_input', 'cancelling', 'finishing'];
@@ -47,6 +48,7 @@
   const replyLabels: Record<string, string> = {
     done: '已结束', cancelled: '已停止', not_sent: '消息未发送',
     missing_reply: '未收到最终回复', unknown: '本轮结果未知',
+    incomplete: '回复未完成', refused: '豆包未接受这项请求',
   };
   function canvasStatusLabel(canvas?: string | null) {
     return canvas === 'verified' || canvas === 'mixed' ? '画布已修改' : '';
@@ -71,7 +73,13 @@
     LINE: '直线', STAR: '星形', POLYGON: '多边形', BOOLEAN_OPERATION: '布尔图形', TEXT_PATH: '路径文字', SLICE: '切片',
   };
 
-  let token = $state(''), tokenDraft = $state(''), chatId = $state('');
+  let token = $state(''), chatId = $state('');
+  type Setup = { verifier: string; expiresAt: number };
+  let setup = $state.raw<Setup | undefined>();
+  let setupHint = $state('');
+  let setupExpired = $state(false);
+  let syncDelayed = $state(false);
+  let setupCanvas = $state<HTMLCanvasElement>();
   let view = $state<View>('chat'), popover = $state<Popover | null>(null);
   let connection = $state<Connection>('initial'), error = $state('');
   let synchronization = $state<Synchronization>('syncing');
@@ -84,6 +92,8 @@
   let drafts = $state<Record<string, Draft>>({});
   let refreshing = $state(false);
   let teamRefreshPending = false;
+  let lastNativeRefresh = 0;
+  let nativeSettleTimer: ReturnType<typeof setTimeout> | undefined;
   let teamInstallPending = false;
   let checkingKnowledge = $state(false), knowledgeNotice = $state('');
   let knowledgeRevision = 0;
@@ -176,7 +186,7 @@
   const connecting = $derived(connection === 'connecting' || connection === 'initial');
   const connectionLabel = $derived(connection === 'incompatible' ? '版本不兼容' : connected
     ? synchronization === 'synced' ? '已连接' : '正在同步'
-    : connection === 'reconnecting' ? '正在重连' : connecting ? '正在连接' : connection === 'unpaired' ? '未配对' : '未连接');
+    : connection === 'reconnecting' ? '正在重连' : connecting ? '正在连接' : setup ? '等待连接' : '未连接');
   const selectedModel = $derived(capabilities?.models?.find((m: any) => m.id === model));
   const team = $derived(connected && teamConfig && capabilities?.teamSkillProtocol === 1 ? capabilities.team : undefined);
   const teamStatusMessage = $derived(teamGuidance(team));
@@ -205,17 +215,30 @@
   }
 
   function hasUnloadedTeamSkills(next: any) {
-    return !!teamConfig && next.teamSkillProtocol === 1 && teamSkills(next.team).some(skill => !skill.available);
+    if (!teamConfig || next.teamSkillProtocol !== 1) return false;
+    if (next.team?.nativeUpdates && ['missing', 'unavailable', 'outdated', 'version_mismatch'].includes(next.team.status)) return true;
+    return teamSkills(next.team).some(skill => !skill.available);
   }
 
   function teamGuidance(team: any) {
+    if (teamConfig && connection === 'reconnecting') return '连接中断，重连后会自动加载团队技能。';
+    if (team?.packages?.[0]?.source === 'preview') return '本地联调 · ' + team.packages[0].version;
     switch (team?.status) {
+      case 'outdated': return team.message;
+      case 'missing': return '请在豆包工作「插件 · 技能」中启用团队插件，新建工作任务后刷新。找不到插件时，请联系管理员确认权限。';
       case 'ambiguous': return '请在豆包工作的插件管理中只保留一个团队插件版本，再点「刷新」。';
       case 'incompatible': return '请在豆包工作中更新团队插件，再点「刷新」。';
       case 'version_mismatch': return '请在豆包工作中更新团队插件并新建对话，再点「刷新」。';
-      case 'unavailable': return team.issue === 'account_unavailable'
-        ? '暂时无法确认豆包账号。请确认已登录豆包工作，再点「刷新」。'
-        : '请在豆包工作中启用团队插件并新建对话，再点「刷新」。';
+      case 'unavailable':
+        switch (team.issue) {
+          case 'account_unavailable': return '暂时无法确认豆包账号。请确认已登录豆包工作，再点「刷新」。';
+          case 'permission': return '当前账号没有团队插件权限，请联系管理员开通后刷新。';
+          case 'local_access': return '请检查本机连接器对豆包工作技能目录的读取权限，再点「刷新」。';
+          case 'disabled': return '团队插件已停用，请在豆包工作「插件 · 技能」中启用后刷新。';
+          case 'syncing': return '豆包工作正在同步团队技能，请稍后刷新。';
+          case 'source_conflict': return '技能来源与团队插件不符，请联系管理员核对后刷新。';
+          default: return '请在豆包工作中启用团队插件并新建对话，再点「刷新」。';
+        }
       default: return '';
     }
   }
@@ -299,7 +322,7 @@
     } catch {
       throw Object.assign(Error(connectionError), { network: true });
     }
-    if (response.status === 401) throw Object.assign(Error('配对码无效。请在连接设置中填写安装助手提供的配对码。'), { status: 401 });
+    if (response.status === 401) throw Object.assign(Error('连接授权已失效，请重新发送准备指令。'), { status: 401 });
     let result;
     try {
       result = await response.json();
@@ -453,8 +476,8 @@
     view = next;
     drawer = false;
     preview = null;
-    if (next === 'settings' && previous !== next) {
-      if (!token) void detectConnector();
+    if ((next === 'settings' || next === 'setup') && previous !== next) {
+      if (next === 'settings' && !token) void detectConnector();
       void checkReleases();
       if (connected) void syncInstalled();
       void readConnectorUpdate();
@@ -464,7 +487,8 @@
     if (view !== next) return;
     if (next === 'chat' && previous !== 'chat' && !awayFromLatest) void scrollToLatest();
     if (!focus) return;
-    if (next === 'skills') searchInput?.focus();
+    if (next === 'setup') panel.querySelector<HTMLButtonElement>('.vd-setup button')?.focus();
+    else if (next === 'skills') searchInput?.focus();
     else if (next === 'settings') viewHeading?.focus();
     else if (previous !== 'chat') promptInput?.focus();
   }
@@ -519,7 +543,7 @@
 
   async function createChat() {
     const generation = socketGeneration, pairing = token;
-    const chat = await api('/chats', {});
+    const chat = await api('/chats', {}, AbortSignal.timeout(syncReadTimeout));
     if (disposed || generation !== socketGeneration || pairing !== token) return false;
     mergeHistory([chat]);
     return openChat(chat.id);
@@ -611,7 +635,7 @@
     const pairing = token;
     receiptLookup = undefined;
     socket?.close();
-    const ws = new WebSocket('ws://localhost:4322/events');
+    const ws = new WebSocket(`ws://localhost:${CONNECTOR_PORT}/events`);
     socket = ws;
     const isCurrent = () => !disposed && ws === socket && generation === socketGeneration && pairing === token;
     ws.onopen = () => { if (isCurrent()) ws.send(JSON.stringify({ type: 'hello', token: pairing })); };
@@ -645,7 +669,9 @@
           registerTarget();
           registerChatView();
           synchronizeEvents(ws);
-          if (hasUnloadedTeamSkills(next)) void refreshConnection(true);
+          if (hasUnloadedTeamSkills(next) || (next.team?.nativeUpdates && next.team?.packages?.[0]?.source !== 'preview')) {
+            void refreshConnection(true);
+          }
         } else if (!connected) {
           // Events are replayed after the new endpoint's business protocol is verified.
           return;
@@ -719,7 +745,7 @@
 
   function shouldRefreshTeamOnReturn() {
     return !disposed && teamConfig && connected && !document.hidden && !minimized && capabilities?.teamSkillProtocol === 1
-      && (teamInstallPending || capabilities.team?.status === 'missing' || capabilities.team?.issue === 'account_unavailable'
+      && (teamInstallPending || capabilities.team?.nativeUpdates || ['missing', 'outdated'].includes(capabilities.team?.status) || capabilities.team?.issue === 'account_unavailable'
         || hasUnloadedTeamSkills(capabilities));
   }
 
@@ -1053,7 +1079,11 @@
       throw Error(connectorAhead ? '关闭并重新打开插件后即可使用新版设计同桌。' : '更新本机连接器后即可继续使用设计同桌。');
     }
     if (!next.connected) throw Error('未能连接豆包工作。请确认已登录，再重启连接程序。');
-    capabilities = next;
+    if (teamConfig?.enterpriseOnly && !next.team?.nativeUpdates && next.team?.issue !== 'account_unavailable') {
+      next = { ...next, team: { status: 'missing', packages: [] }, teamUpdateProtocol: undefined };
+    }
+    capabilities = teamConfig?.minimumSkillVersion
+      ? { ...next, team: applySkillMinimum(next.team, teamConfig.minimumSkillVersion) } : next;
     void readKnowledge(true);
   }
 
@@ -1065,9 +1095,15 @@
     refreshing = true;
     if (!automatic) error = '';
     try {
+      if (capabilities?.team?.nativeUpdates) lastNativeRefresh = Date.now();
       const next = await api('/refresh', {}, automatic ? AbortSignal.timeout(15000) : undefined, capabilities?.teamSkillProtocol === 1);
       if (!current()) return;
       validateCapabilities(next);
+      if (next.team?.nativeUpdates) {
+        // The CLI can finish installing after the opening session responds.
+        clearTimeout(nativeSettleTimer);
+        nativeSettleTimer = setTimeout(() => { if (current() && connected) void syncInstalled(); }, 12000);
+      }
       if (automatic) return;
       if (!selectedModel) changeModel(capabilities.preferred?.model);
       else if (!selectedModel.efforts?.includes(effort)) changeModel(model);
@@ -1121,7 +1157,7 @@
       else await createChat();
       if (!current()) return;
       connectEvents();
-      if (returnToChat) await showView('chat', false);
+      if (returnToChat && view !== 'setup') await showView('chat', false);
       if (view === 'chat') await scrollToLatest();
     } catch (e: any) {
       if (disposed || pairing !== token || generation !== socketGeneration && connection !== 'incompatible') return;
@@ -1140,15 +1176,88 @@
     else if (!connected) await connect();
   }
 
-  async function pair() {
-    const value = tokenDraft.trim();
-    if (!value || connecting) return;
-    if (value === token && (connected || connection === 'reconnecting')) {
-      if (!connected) await retryConnection();
-      await showView('chat');
+  function saveSetup(next: Setup) {
+    setup = next;
+    setupExpired = false;
+    error = '';
+    sendNative({ type: 'save-config', token: '', setup: next });
+  }
+
+  $effect(watchSetup);
+  function watchSetup() {
+    const pending = setup;
+    setupHint = '';
+    if (!pending || token) return;
+    const remind = setTimeout(() => {
+      setupHint = '请查看豆包工作进度。准备失败时，在原对话中重试。已完成仍未连接时，请检查 Figma 本地网络权限。';
+    }, 60000);
+    let timer: ReturnType<typeof setTimeout>;
+    let controller: AbortController;
+    async function poll() {
+      if (!validSetup(pending)) {
+        setup = undefined;
+        setupExpired = true;
+        save();
+        return;
+      }
+      controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), Math.min(syncReadTimeout, pending.expiresAt - Date.now()));
+      const authorized = await claimSetup(base, pending, controller.signal).catch(() => undefined);
+      clearTimeout(timeout);
+      if (disposed || pending !== setup || token) return;
+      if (authorized && validSetup(pending)) {
+        setup = undefined;
+        await pair(authorized);
+      } else {
+        timer = setTimeout(poll, Math.min(2000, Math.max(0, pending.expiresAt - Date.now())));
+      }
+    }
+    void poll();
+    return () => {
+      clearTimeout(remind);
+      clearTimeout(timer);
+      controller?.abort();
+    };
+  }
+
+  // A grant alone does not mean the conversation is usable.
+  const setupReady = $derived(view === 'setup' && !!token && synchronized && !!draft && !!selectedModel);
+  $effect(() => {
+    if (view !== 'setup' || !token || setupReady) {
+      syncDelayed = false;
       return;
     }
-    const previous = token;
+    if (syncDelayed) return;
+    const timer = setTimeout(() => syncDelayed = true, 25000);
+    return () => clearTimeout(timer);
+  });
+
+  function retrySetupSync() {
+    syncDelayed = false;
+    if (connected && socket && selectedModel) synchronizeEvents(socket);
+    else if (connecting && socket && draft) connectEvents();
+    else void connect();
+  }
+
+  $effect(finishSetup);
+  function finishSetup() {
+    if (!setupReady) return;
+    const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const openHome = () => {
+      if (!disposed && setupReady) return showView('chat', false);
+    };
+    const timer = setTimeout(() => {
+      if (disposed || !setupReady) return;
+      if (!reduced && !minimized && document.startViewTransition) {
+        document.startViewTransition(openHome);
+      } else {
+        void openHome();
+      }
+    }, reduced ? 450 : 1350);
+    return () => clearTimeout(timer);
+  }
+
+  async function pair(value: string) {
     if (value !== token) {
       ++updateRevision;
       updateRead = undefined;
@@ -1176,9 +1285,8 @@
       installed = { connector: '' };
     }
     token = value;
+    save();
     await connect(true);
-    if (connection === 'offline') token = previous;
-    else if (connection === 'incompatible') save();
     void checkReleases();
   }
 
@@ -1205,6 +1313,8 @@
     const endpoint = socketGeneration, pairing = token;
     const text = currentDraft.prompt, files = [...currentDraft.attachments];
     const choice = { model, effort, skill, permissionMode: currentDraft.permissionMode ?? savedPermissionMode,
+      minimumSkillVersion: skill ? teamConfig?.minimumSkillVersion : undefined,
+      expectedSkillSource: skill && capabilities?.team?.nativeUpdates ? capabilities.team.packages[0]?.source : undefined,
       expectedTeamVersion: skill ? teamVersion : undefined,
       expectedSkillHash: skill ? selectedSkill?.packageHash : undefined };
     sending = true;
@@ -1325,6 +1435,9 @@
       popover = null;
       trigger?.focus();
       e.preventDefault();
+    } else if (view === 'settings' && !token) {
+      void showView('setup');
+      e.preventDefault();
     } else if (view !== 'chat' && draft) {
       void showView('chat');
       e.preventDefault();
@@ -1342,13 +1455,17 @@
       executorProtocol = m.protocol || 0;
       executorReceiptLookup = m.receiptLookup === 1 ? 1 : 0;
       token = m.config.token || '';
-      tokenDraft = token;
       chatId = m.config.chatId || '';
       if (token) {
         void connect();
         void checkReleases();
       }
-      else { connection = 'unpaired'; void showView('settings', false); }
+      else {
+        connection = 'unpaired';
+        if (validSetup(m.config.setup)) setup = m.config.setup;
+        else if (m.config.setup) { setupExpired = true; save(); }
+        void showView('setup', false);
+      }
     } else if (!nativeSender || event.source !== nativeSender.source || event.origin !== nativeSender.origin) return;
     if (m.type === 'placement-result') { receivePlacement(m); return; }
     if (m.type === 'selection') {
@@ -1383,7 +1500,15 @@
       if (!document.hidden && connection !== 'initial') void checkReleases();
       if (connected) void syncInstalled();
     }, updateInterval);
-    const knowledgeTimer = setInterval(() => { if(connected)void readKnowledge(true); }, 60 * 1000);
+    const knowledgeTimer = setInterval(() => {
+      if (!connected || document.hidden || minimized) return;
+      if (!team?.nativeUpdates) return void readKnowledge(true);
+      // Local snapshots change when the CLI syncs. Only occasionally start an
+      // empty discovery session to pick up new releases while the panel is idle.
+      if (!busy && !sending && team.packages?.[0]?.source !== 'preview' && Date.now() - lastNativeRefresh >= 15 * 60 * 1000) {
+        void refreshConnection(true);
+      } else void syncInstalled();
+    }, 60 * 1000);
     const progressTimer = setInterval(() => {
       if (connected && knowledge && (knowledgeUpdating || knowledgeNotice)) void readKnowledge();
       if (token && (updating || verifyingUpdate || offlineWithoutCatalog || connection === 'incompatible' || connection === 'offline' && awaitingService)) {
@@ -1400,15 +1525,17 @@
     socket?.close();
     if (reconnect !== null) clearTimeout(reconnect);
     if (teamReturnTimer !== undefined) clearTimeout(teamReturnTimer);
+    clearTimeout(nativeSettleTimer);
     window.removeEventListener('message', native);
     for (const pending of snapshots.values()) clearTimeout(pending.timer);
   });
 
   $effect(() => {
-    if (!welcomeCanvas) return;
-    const motion = createMotion(panel, welcomeCanvas, miniCanvas);
+    const sky = setupCanvas || welcomeCanvas;
+    if (!sky) return;
+    const motion = createMotion(panel, sky, miniCanvas);
     $effect(() => {
-      const shown = welcome && view === 'chat';
+      const shown = view === 'setup' || (welcome && view === 'chat');
       motion.update({
         welcome: shown, home: shown && !drawer && !popover && !minimized,
         mini: minimized, status: miniState, skill: skills.find(item => item.name === preview) || selectedSkill || null,
@@ -1521,7 +1648,8 @@
     socket?.close();
     socket = null;
     detectedVersion = installed.connector;
-    token = tokenDraft = chatId = error = '';
+    token = chatId = error = '';
+    setupExpired = false;
     capabilities = null;
     chats = [];
     events = [];
@@ -1533,6 +1661,7 @@
     connection = 'unpaired';
     synchronization = 'syncing';
     save();
+    void showView('setup');
   }
 
   function closeDrawer() {
@@ -1669,17 +1798,9 @@
   {/if}
 {/snippet}
 
-{#snippet pairing()}
-  <form class="vd-auth-strip" onsubmit={e => { e.preventDefault(); void pair(); }}>
-    <p class="vd-auth-hint">在安装助手里点「复制配对码」，然后粘贴到这里。</p>
-    <div class="vd-pair-inline">
-      <input id="pairing" type="password" aria-label="配对码" autocomplete="off" spellcheck="false" bind:value={tokenDraft} placeholder="粘贴配对码" />
-      <button type="submit" class="vd-pair-submit" disabled={connecting || !tokenDraft.trim()}>{connecting ? '正在连接' : '连接'}</button>
-    </div>
-    {#if !token}
-      <a href={releases.connector?.url || updateLinks.guide} target="_blank" rel="noopener noreferrer">{releases.connector ? '下载本机连接器' : '查看安装指南'} ↗</a>
-    {/if}
-  </form>
+{#snippet setupAction()}
+  <button type="button" class="vd-action is-compact" disabled={connecting || busy || sending || updating}
+    onclick={() => token ? disconnect() : showView('setup')}>{token ? '重新准备' : '返回引导'}</button>
 {/snippet}
 
 {#snippet refresh(id: string, label: string)}
@@ -1734,12 +1855,12 @@
     <div class="vd-header-actions">
       <span class="vd-header-sep" aria-hidden="true"></span>
       <span id="conn-status" class="vd-conn">
-        <span class="vd-status-dot" class:is-online={!pending && connected} class:is-waiting={pending} aria-hidden="true"></span>
+        <span class="vd-status-dot" class:is-online={!pending && connected} class:is-waiting={pending} class:is-running={!!setup} aria-hidden="true"></span>
         <span id="conn-label">{updating ? '正在更新' : connectionLabel}</span>
       </span>
       <button id="settings-btn" type="button" class="vd-icon-btn" class:has-update={hasUpdate || knowledgeAttention} class:is-active={view==='settings'}
         aria-label="连接设置" title={hasUpdate || knowledgeAttention ? '连接设置，有更新状态' : '连接设置'}
-        aria-pressed={view === 'settings'} disabled={connection==='initial'} onclick={() => showView(view === 'settings' && draft ? 'chat' : 'settings')}>
+        aria-pressed={view === 'settings'} disabled={connection==='initial'} onclick={() => showView(view === 'settings' && (draft || !token) ? (token ? 'chat' : 'setup') : 'settings')}>
         {@html icon('settings')}
       </button>
       <button id="minimize-btn" type="button" class="vd-icon-btn" title="收起" aria-label="收起" bind:this={minimizeButton}
@@ -1753,7 +1874,8 @@
   {/if}
   <div id="view-chat" class="vd-body" class:vd-hidden={view !== 'chat'} inert={drawer}>
     <div id="messages-area" class="vd-messages vd-scroll" role="log" aria-label="对话" bind:this={messagesElement} onscroll={trackScroll}>
-      <DoubaoWelcome visible={welcome} bind:canvas={welcomeCanvas} {skills} {skill} {favorites} {favorite} {choose} preview={previewSkill} {expand} />
+      <DoubaoWelcome visible={welcome} bind:canvas={welcomeCanvas} {skills} {skill} {favorites} {favorite} {choose} preview={previewSkill} {expand}
+        notice={teamStatusMessage} refresh={() => refreshFrom('技能列表')} pending={refreshBusy || refreshing} />
       {#if !welcome}
         <DoubaoMessages {messages} {chatId} {token} {state} {executionOpen} {interactionTurnActive} {stopping} {synchronized}
           {sendingPermission} {permission} {answerQuestion} {openNode} {replyStatusLabel} {toast} {skills} {permissionOptionLabel}
@@ -1771,7 +1893,7 @@
         </button>
         <span id="page-context" class="vd-page-label" title={pageTitle}>{@html icon('page')}<span class="vd-page-label-text">{pageTitle}</span></span>
       </div>
-      {#if selectionOverflow || (skill && !selectedSkill)}
+      {#if selectionOverflow || (synchronized && skill && !selectedSkill)}
         <div class="vd-notice" role="alert">{selectionOverflow ? '最多可附带 12 个图层，请缩小选区。' : '所选技能不可用，请删除标签或选择其他技能。'}</div>
       {/if}
       <div class="vd-composer">
@@ -1852,7 +1974,10 @@
     </div>
   </div>
 
-  {#if view === 'skills'}
+  {#if view === 'setup'}
+    <DoubaoSetup bind:canvas={setupCanvas} team={teamConfig} connector={releases.connector} {setup} {saveSetup}
+      connecting={!!token} ready={setupReady} expired={setupExpired} {setupHint} {syncDelayed} {retrySetupSync} />
+  {:else if view === 'skills'}
     <div id="view-skills" class="vd-skills-page">
       <div class="vd-skills-head">
         <div class="vd-page-heading">
@@ -1873,8 +1998,8 @@
       </div>
       <DoubaoSkillList {skills} {skill} {favorites} {favorite} {choose} {query} {tier} bind:otherExpanded notice={teamStatusMessage} />
       <div class="vd-skills-foot">
-        <span>技能由豆包工作同步</span>
-        {#if team?.status === 'missing' && teamConfig && !knowledge}
+        <span>{team?.packages?.[0]?.source === 'preview' ? '仅限开发环境' : '技能由豆包工作同步'}{team?.nativeUpdates && teamVersion ? ' · ' + teamVersion : ''}</span>
+        {#if team?.status === 'missing' && teamConfig && !teamConfig.enterpriseOnly && !knowledge}
           <a href={teamConfig.installUrl} target="_blank" rel="noopener noreferrer" onclick={() => teamInstallPending = true}>安装团队技能</a>
         {/if}
       </div>
@@ -1893,7 +2018,7 @@
       <div class="vd-settings-body vd-scroll">
         <DoubaoTopology {connected} {pending} detected={!!(detectedVersion || installed.connector || connected)} label={topoLabel}
           version={installed.connector || detectedVersion} availableVersion={availableUpdate?.version}
-          updating={updating || verifyingUpdate} update={updateConnector} {disconnect} {pairing} {recovery}
+          updating={updating || verifyingUpdate} update={updateConnector} {disconnect} {setupAction} {recovery}
           latest={!!releases.connector && !hasUpdate && !releaseError} phase={connectorUpdate.phase}
           updateDisabled={!token || downloadingHelper || !!feedback || !!migrationTarget || connectorAhead || !!assistantFallback}
           disconnectDisabled={busy || sending || updating || !!openingChat || creatingChat} />

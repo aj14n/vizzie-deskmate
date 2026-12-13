@@ -2,82 +2,51 @@
 
 # Vizzie Deskmate
 
-**English** · [中文版](#chinese)
+**English** · [中文](#chinese) · [使用指南](docs/guide.md)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-macOS%20arm64%20%7C%20Windows%20x64-lightgrey.svg)](#quick-start-en)
-[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20-339933.svg)](https://nodejs.org/en/download)
+Ask Doubao Work about a selection in Figma Desktop, edit native layers, or export a frame without leaving your design file.
 
-A Figma Desktop plugin and local connector that bridges your active Figma canvas with your local **Doubao Work** agent—enabling selection inspection, permission-gated native canvas editing, and design exports.
+> **0.2.20 is a release candidate.** The setup flow below requires a compatible connector. If your organization hasn't supplied a verified package and [Releases](https://github.com/aj14n/vizzie-deskmate/releases) has no compatible build, use the [local development build](#dev-en).
 
-## Features
+## Start in Figma
 
-- **Canvas Context Reading** — Capture the current file, page, and up to 12 selected layers (metadata, text styles, and visual previews) for your local agent.
-- **Structured Canvas Editing** — Create, clone, style, reparent, update text ranges, manage components, and swap image fills via 1–100 validated structured operations (no arbitrary `eval`). All writes require user approval.
-- **Native Design Export** — Export layers as `PNG`, `JPG`, `SVG`, or `PDF` with custom scale/dimension constraints and chunked downloads up to 64 MB.
-- **Local-First Security** — Loopback-only (`localhost:4322`) bridge with pairing-code authentication, Figma target-page validation, and per-account session isolation.
-- **Managed Lifecycle** — Built-in connector update checks, task-safe restarts, and optional external team-skill configuration (kept outside this public repository).
+You'll need an Apple Silicon Mac or Windows x64 computer, [Figma Desktop](https://www.figma.com/downloads/), and a signed-in Doubao Work account on the same computer. The standard connector needs [Node.js](https://nodejs.org/en/download) 20+ with npm. A platform-specific setup package can include its own runtime.
 
-## Architecture
+Organization plugins are available to members granted access by their administrator. This repository provides source code. Team settings and skills are distributed separately.
 
-```text
-Figma Desktop Plugin (Svelte UI + Figma Sandbox)
-        │  HTTP / WebSocket (localhost:4322, pairing token)
-        ▼
-Local Connector (Node.js Bridge + MCP Server)
-        │  ACP / MCP
-        ▼
-Local Doubao Work Agent (@bytedance/doubao-cli)
-```
+1. Open **Vizzie Deskmate** in a Figma design file you can edit. Click **复制准备指令** (Copy setup instructions).
+2. Paste the instructions into a new Doubao Work conversation and send once. Complete any sign-in and system permission prompts. Keep the plugin open. It connects automatically.
 
-<a id="quick-start-en"></a>
+**Try a read-only request.** Select one rectangle and ask “What are the name, width and height of the selected layer? Leave the file unchanged.” Compare the result with the design panel. No team skill is required.
 
-## Quick Start
+New chats can default to **全部允许** (Allow all) when supported. For a first run, open **运行设置 → 权限管理** and select **始终询问** (Always ask) if available. Check the target file and page before approving an edit.
 
-### Prerequisites
+## What runs on your computer
 
-- **OS**: macOS (Apple Silicon / `arm64`) or Windows (`x64`)
-- **Apps**: [Figma Desktop](https://www.figma.com/downloads/) and a signed-in local Doubao Work account
-- **Runtime**: [Node.js 20+ (LTS)](https://nodejs.org/en/download)
+The plugin talks to a local connector on `localhost:4322` over HTTP and WebSocket. The connector uses ACP to run Doubao Work sessions and MCP to handle canvas operations. Requests can include selected text, layer metadata, previews and attachments. Doubao Work may process this data online. Use files you are allowed to share with the agent.
 
-### Installation
+Check **连接设置** for connector updates. Updates wait for active tasks. If activation fails, the installer attempts to restore the previous version. After reconnecting, check your chat and canvas before retrying. Figma plugin updates are distributed separately.
 
-1. Download and extract the latest `vizzie-deskmate-doubao-*.zip` from [GitHub Releases](https://github.com/aj14n/vizzie-deskmate/releases/latest).
-2. Run the setup helper in the extracted folder:
-   - **macOS**: double-click `Install.command`
-   - **Windows**: double-click `Install.cmd`
-3. Click **Copy Pairing Code** once setup finishes, then open **Vizzie Deskmate** in Figma Desktop, paste the code under **Connection Settings**, and click **Connect**.
+<a id="dev-en"></a>
 
-For detailed usage, exports, connector updates, and troubleshooting, see [docs/guide.md](docs/guide.md) (Chinese).
+## Build a local plugin
 
-## Development
+From the repository root, use Node.js 24 and npm. The release workflow uses Node.js 24.14.0.
 
-```bash
+```sh
 npm ci
-npm run build              # Build Figma plugin (public/code.js & public/index.html)
-npm test                   # Run unit tests (node --test)
-npm run check              # Build + test
-npm run package:connector  # Package connector release archive
+npm run check
+npm run package:connector
+npm run figma:dev
 ```
 
-To build with your own published or organization Figma Plugin ID without modifying `public/manifest.json`, set `VIZZIE_PLUGIN_ID=<your-plugin-id>` (and optionally `VIZZIE_ENABLE_PRIVATE_PLUGIN_API=1` if your organization plugin uses Figma private APIs).
+In Figma Desktop, choose **Plugins → Development → Import plugin from manifest** and select `output/figma-dev/manifest.json`. Run **VD Dev · 自动连接** and follow the two steps above. This build uses a separate plugin ID, port 4332 and data directory. The Doubao account and installed native skills can still be shared. Keep the generated panel and setup instructions private because they contain local paths.
 
-### Project Layout
+The connector requires a file key and page ID for canvas requests. The development manifest enables the private plugin API. Check that your Figma environment permits it. The generic manifest uses a placeholder ID. See the [development guide](docs/guide.md#vd-dev) for build options.
 
-```text
-src/       Figma plugin sandbox logic & Svelte 5 UI
-bridge/    Local HTTP/WebSocket bridge, ACP client & MCP tool server
-scripts/   Build, installer, service lifecycle & release packaging scripts
-public/    Figma plugin manifest and build outputs
-test/      Automated test suite
-docs/      User guide
-```
+## License and credits
 
-## Attribution & License
-
-Vizzie Deskmate reuses parts of the build and UI code from [FigCC](https://github.com/aj14n/FigCC/tree/49ea5c744ad8e104e139776cb9a51a4a2fc17eac), which is derived from [FigClaw](https://github.com/PavelLaptev/FigClaw) by Pavel Laptev. Early promotional assets referenced in `NOTICE.md` can be viewed in the upstream [FigClaw](https://github.com/PavelLaptev/FigClaw) repository.
-
-Licensed under the [MIT License](LICENSE). See [NOTICE.md](NOTICE.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full notices.
+[MIT](LICENSE). Adapted from [FigCC](https://github.com/aj14n/FigCC/tree/49ea5c744ad8e104e139776cb9a51a4a2fc17eac), based on [FigClaw](https://github.com/PavelLaptev/FigClaw) by Pavel Laptev. See [attribution](NOTICE.md) and [third-party notices](THIRD_PARTY_NOTICES.md).
 
 ---
 
@@ -85,79 +54,50 @@ Licensed under the [MIT License](LICENSE). See [NOTICE.md](NOTICE.md) and [THIRD
 
 # Vizzie Deskmate · 设计同桌
 
-[English](#english) · **中文版**
+[English](#english) · **中文** · [使用指南](docs/guide.md)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-macOS%20arm64%20%7C%20Windows%20x64-lightgrey.svg)](#quick-start-zh)
-[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20-339933.svg)](https://nodejs.org/en/download)
+在 Figma 桌面版选中图层，就能请豆包工作查看选区、修改原生图层或导出画板。
 
-连接 Figma 桌面版画布与本机 **豆包工作** Agent 的插件与本地连接器，支持读取选区上下文、授权后编辑原生画布以及导出设计资产。
+> **0.2.20 处于候选阶段。** 如果组织尚未提供可信准备包，[版本列表](https://github.com/aj14n/vizzie-deskmate/releases)中也没有兼容版本，可以先[本地构建](#dev-zh)。
 
-## 核心特性
+## 从 Figma 开始
 
-- **选区与画布读取** — 读取当前文件、页面及最多 12 个选中图层的属性、文本样式与视觉预览，直接交给本机 Agent 检查或分析。
-- **结构化画布编辑** — 通过 1–100 项结构化操作创建、复制、修改样式与排版、编辑文本区间、管理组件及替换图片填充（不执行任意 `eval`），所有写入均需用户确认。
-- **原生设计导出** — 支持导出 `PNG`、`JPG`、`SVG`、`PDF`，可指定位图倍率或尺寸，分块传输并下载最高 64 MB 的成品文件。
-- **本地安全隔离** — 仅监听本机回环地址（`localhost:4322`），支持配对码鉴权、目标文件/页面校验与多账号会话隔离。
-- **平滑更新与扩展** — 内置连接器更新检测与任务安全重启；支持通过外部配置接入团队技能包（不随公开仓库分发）。
+准备一台 Apple 芯片 Mac 或 Windows x64 电脑，在同一台电脑上安装 [Figma 桌面版](https://www.figma.com/downloads/)并登录豆包工作。标准连接器需要 [Node.js](https://nodejs.org/en/download) 20 或更高版本及 npm。平台专用准备包可以自带运行环境。
 
-## 工作原理
+组织版插件仅对管理员授权的成员可见。仓库提供插件和连接器源码，团队配置与知识包由组织单独分发。
 
-```text
-Figma 桌面版插件（Svelte UI + Figma 沙箱）
-        │  HTTP / WebSocket（localhost:4322，配对码鉴权）
-        ▼
-本机连接器（Node.js 桥接服务 + MCP Server）
-        │  ACP / MCP
-        ▼
-本机豆包工作 Agent（@bytedance/doubao-cli）
-```
+1. 在可编辑的 Figma 设计文件里打开「设计同桌」，点击 **复制准备指令**。
+2. 在豆包工作中新建对话，粘贴并发送一次。按提示完成登录或系统授权，保持插件打开。准备完成后会自动连接并进入首页。
 
-<a id="quick-start-zh"></a>
+**先试一个只读任务。** 选中一个矩形，输入「告诉我选中图层的名称、宽度和高度，保持文件不变。」对照 Figma 属性面板核对结果。这个示例无需团队技能。
 
-## 快速开始
+豆包工作支持时，新对话可能默认「全部允许」。首次试用建议在 **运行设置 → 权限管理** 中选择「始终询问」。批准编辑前，检查文件和页面是否正确。
 
-### 环境要求
+## 数据与更新
 
-- **系统**：Apple 芯片 Mac（`arm64`）或 Windows（`x64`）
-- **应用**：[Figma 桌面版](https://www.figma.com/downloads/) 与已登录的本机豆包工作账号
-- **运行环境**：[Node.js 20 或更新的 LTS 版本](https://nodejs.org/en/download)
+插件通过 `localhost:4322` 与本机连接器通信。连接器通过 ACP 管理豆包工作会话，通过 MCP 处理画布操作。请求可能包含选区文字、图层属性、预览和附件。豆包工作可能在线处理这些内容，请只使用允许交给 Agent 的文件。
 
-### 安装与配对
+在「连接设置」查看连接器更新。更新会等待进行中的任务结束。新版本启动失败时，安装程序会尝试恢复上一版。重连后先检查对话和画布结果，再决定是否重试。Figma 插件单独更新。
 
-1. 前往 [Releases 页面](https://github.com/aj14n/vizzie-deskmate/releases/latest) 下载最新的 `vizzie-deskmate-doubao-*.zip` 并完整解压。
-2. 在解压目录中运行安装助手：
-   - **macOS**：双击 `Install.command`
-   - **Windows**：双击 `Install.cmd`
-3. 安装完成后点击 **复制配对码**，在 Figma 桌面版打开 **Vizzie Deskmate 设计同桌**，进入「连接设置」粘贴配对码并点击 **连接**。
+<a id="dev-zh"></a>
 
-更多关于首次使用、设计导出、连接器更新与故障排查的说明，请查看 [安装、配对与使用指南](docs/guide.md)（[导出设计](docs/guide.md#导出设计) · [更新连接器](docs/guide.md#更新连接器)）。
+## 本地构建
 
-## 本地开发
+在仓库根目录使用 Node.js 24 和 npm。发布工作流使用 Node.js 24.14.0。
 
-```bash
+```sh
 npm ci
-npm run build              # 构建 Figma 插件（生成 public/code.js 与 public/index.html）
-npm test                   # 运行单元测试（node --test）
-npm run check              # 执行构建与全部测试
-npm run package:connector  # 打包本地连接器发行归档
+npm run check
+npm run package:connector
+npm run figma:dev
 ```
 
-如需绑定你自己的已发布或组织版 Figma 插件 ID 而无需修改 `public/manifest.json`，可在构建时传入 `VIZZIE_PLUGIN_ID=<your-plugin-id>`（若组织插件需启用 Figma 私有 API，可一并设置 `VIZZIE_ENABLE_PRIVATE_PLUGIN_API=1`）。
+在 Figma 桌面版选择 **Plugins → Development → Import plugin from manifest**，导入 `output/figma-dev/manifest.json`。运行「VD Dev · 自动连接」，按上面的两步完成准备。
 
-### 目录结构
+开发版使用独立的插件 ID、4332 端口和数据目录，仍可能共用豆包账号与已安装的原生技能。开发面板和准备指令含本机路径，请勿对外分发。画布请求需要文件标识和页面 ID，使用前请确认 Figma 环境允许开发版启用私有插件 API。通用清单中的插件 ID 是占位符。
 
-```text
-src/       Figma 插件沙箱代码与 Svelte 5 界面
-bridge/    本机 HTTP/WebSocket 桥接服务、ACP 客户端与 MCP 工具服务
-scripts/   构建、安装助手、后台服务管理与发布打包脚本
-public/    Figma 插件 manifest 与构建产物
-test/      自动化测试套件
-docs/      使用与排查文档
-```
+[导出设计](docs/guide.md#导出设计) · [更新与回滚](docs/guide.md#更新连接器) · [故障排查](docs/guide.md#遇到问题) · [开发版配置](docs/guide.md#vd-dev)
 
-## 来源与许可证
+## 许可证与署名
 
-Vizzie Deskmate 沿用了 [FigCC](https://github.com/aj14n/FigCC/tree/49ea5c744ad8e104e139776cb9a51a4a2fc17eac) 的部分构建和界面代码，FigCC 源自 Pavel Laptev 创建的 [FigClaw](https://github.com/PavelLaptev/FigClaw)。`NOTICE.md` 中提及的早期宣传图可在上游 [FigClaw](https://github.com/PavelLaptev/FigClaw) 仓库查看。
-
-本项目基于 [MIT 许可证](LICENSE) 开源，详见 [上游署名](NOTICE.md) 与 [第三方声明](THIRD_PARTY_NOTICES.md)。
+本项目采用 [MIT 许可证](LICENSE)，沿用了 [FigCC](https://github.com/aj14n/FigCC/tree/49ea5c744ad8e104e139776cb9a51a4a2fc17eac) 的部分构建和界面代码。FigCC 源自 Pavel Laptev 创建的 [FigClaw](https://github.com/PavelLaptev/FigClaw)。详见[上游署名](NOTICE.md)和[第三方声明](THIRD_PARTY_NOTICES.md)。

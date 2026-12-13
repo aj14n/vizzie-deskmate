@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import ts from 'typescript';
 import {randomUUID} from 'node:crypto';
 import {executeOperations} from '../src/doubao-operations.ts';
-import {canvasTools} from '../bridge/doubao-mcp.js';
+import {validateTurn} from '../bridge/doubao-server.js';
+import {canvasTools,figmaContext} from '../bridge/doubao-mcp.js';
 import * as contract from '../bridge/doubao-operation-contract.js';
 
 function runtime(limits){
@@ -14,6 +15,7 @@ function runtime(limits){
   const nodes = new Map();
   let creations=0,fontWait=async()=>{},storageRead=async key=>storage.get(key);
   function create(type){
+    if(limits?.readOnly)throw Error('Document is read-only');
     const n={
       id:'4:'+(20 + ++creations),type,name:type,x:0,y:0,width:100,height:100,children:[],fills:[],
       fontName:{family:'Inter',style:'Regular'},fontSize:12,characters:'',resize(w,h){this.width=w;this.height=h;},
@@ -36,7 +38,8 @@ function runtime(limits){
     for(const child of source.children)n.appendChild(copy(child));
     return n;
   }
-  const host={fileKey:'file-a',root:{id:'0:0',children:[page,other]},get currentPage(){return page;},mixed:Symbol('mixed'),showUI(){},on(){},ui:{postMessage:m=>{
+  const viewport = { center: { x: -100, y: 350 }, bounds: { x: -500, y: 50, width: 800, height: 600 }, zoom: 2 };
+  const host={viewport,fileKey:'file-a',root:{id:'0:0',children:[page,other]},get currentPage(){return page;},mixed:Symbol('mixed'),showUI(){},on(){},ui:{postMessage:m=>{
     sent.push(m);
     if(m.type==='canvas_export_chunk'&&limits?.ackExports!==false)queueMicrotask(()=>host.ui.onmessage({type:'canvas_export_ack',key:m.key,digest:m.digest,
       ...(m.offset+Buffer.from(m.data,'base64').length===m.total?{asset:{id:'a'.repeat(64),path:'/fixture/export.png',bytes:m.total,mimeType:contract.EXPORT_FORMATS[m.format][0]}}:{})}));
@@ -484,6 +487,17 @@ test('foreign pages, native-object access and script input cannot cross structur
   assert.equal(r.foreign.name,'untouched');
   r.setPage({id:'9:0',type:'PAGE'});await r.host.ui.onmessage(r.message([{op:'create',type:'FRAME'}]));assert.match(r.sent.at(-1).error,/页面已改变/);assert.equal(r.creations(),0);
 });
+test('a read-only canvas explains how to recover and requires a new write after access changes',async()=>{
+  const limits={readOnly:true},r=runtime(limits);
+  const write=r.message([{op:'create',type:'FRAME'}]);
+  await r.host.ui.onmessage(write);
+  assert.match(r.sent.at(-1).error,/编辑权限.*已完成 0 项/);
+  limits.readOnly=false;
+  await r.host.ui.onmessage(write);
+  assert.equal(r.creations(),0);
+  await r.host.ui.onmessage(r.message(write.operations));
+  assert.equal(r.creations(),1);
+});
 test('revocation stops queued operations and mutations after awaited font loading',async()=>{
   const r=runtime();let release; r.setFontWait(()=>new Promise(resolve=>release=resolve));
   const first=r.host.ui.onmessage(r.message([{op:'create',type:'TEXT',props:{fontName:{family:'Inter',style:'Regular'},characters:'must not be set'}}]));
@@ -532,6 +546,25 @@ test('a preview export failure reports that the message was not sent', async () 
   assert.equal(type,'error');
   assert.equal(requestId,'capture');
   assert.equal(error,'无法预览所选图层，消息未发送。请调整选区后重试。');
+});
+
+test('send-time viewport reaches MCP with or without selected layers and rejects malformed bounds', async () => {
+  const r = runtime();
+  const viewport = r.host.viewport;
+  await r.host.ui.onmessage({ type: 'snapshot', requestId: 'capture' });
+  const body = { requestId: randomUUID(), prompt: 'design', selection: r.sent.at(-1).selection };
+  const selection = validateTurn(body);
+  assert.deepEqual(figmaContext(selection).viewport, viewport);
+  body.selection.nodes = [{ id: '1:2', type: 'TEXT', name: 'Button' }];
+  body.selection.total = 1;
+  assert.deepEqual(figmaContext(validateTurn(body), [], '1:2').viewport, viewport);
+  for (const invalid of [null, {}, { ...viewport, zoom: 0 }, { ...viewport, bounds: { ...viewport.bounds, width: -1 } },
+    { ...viewport, center: { x: Infinity, y: 0 } }]) {
+    body.selection.viewport = invalid;
+    assert.throws(() => validateTurn(body), /视口/);
+  }
+  delete body.selection.viewport;
+  assert.ok(!('viewport' in figmaContext(validateTurn(body))));
 });
 
 test('a selected page deep link produces an empty layer snapshot bound to that page', async () => {

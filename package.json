@@ -12,14 +12,17 @@
     "build": "node scripts/build.js",
     "build:doubao": "npm run build",
     "bridge:doubao": "node bridge/doubao-server.js",
+    "figma:dev": "node scripts/build.js --dev",
     "figma:prepare": "node scripts/figma-prepare.mjs",
     "check": "npm run build && npm run test",
     "test": "node --test test/*.test.js",
+    "package:prepared": "npm run build && node scripts/package-prepared.mjs",
     "package:connector": "npm run build && node scripts/package-doubao.mjs",
     "release:prepare": "node scripts/prepare-release.mjs"
   },
   "devDependencies": {
     "@figma/plugin-typings": "^1.110.0",
+    "@noble/hashes": "1.8.0",
     "@rollup/plugin-commonjs": "^25.0.8",
     "@rollup/plugin-image": "^3.0.3",
     "@rollup/plugin-node-resolve": "^15.3.1",

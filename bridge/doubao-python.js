@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
 import { constants } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,10 +11,16 @@ const exec = promisify(execFile);
 const windows = process.platform === 'win32';
 const environmentExecutable = windows ? ['Scripts', 'python.exe'] : ['bin', 'python'];
 const supportedMinors = [14, 13, 12];
-const distribution = {
+const pythonDistributions = {
   'darwin-arm64': { target: 'aarch64-apple-darwin', size: 25660261, sha256: '2b0c3a141c5af9ea19383ecfc42fd52158e9ef74cfdaf5a18050534436bf27b1' },
   'win32-x64': { target: 'x86_64-pc-windows-msvc', size: 48616498, sha256: 'f8d22ea1ca7274e0f48910911c0082b5b0562b1dd254d1aafa56887a2b4eee10' },
-}[process.platform + '-' + process.arch];
+};
+export function pythonDistribution(platform) {
+  if (!Object.hasOwn(pythonDistributions, platform)) return null;
+  const distribution = pythonDistributions[platform];
+  const filename = 'cpython-3.13.18%2B20261201-' + distribution.target + '-install_only.tar.gz';
+  return { ...distribution, url: 'https://github.com/astral-sh/python-build-standalone/releases/download/20261201/' + filename };
+}
 
 const pythonRoot = root => path.join(root, 'python');
 const pythonEnvironments = root => path.join(pythonRoot(root), 'environments');
@@ -63,18 +70,22 @@ async function compatiblePython(candidates) {
   return null;
 }
 
-async function downloadPython(directory) {
+async function extractPython(directory, preparedArchive) {
+  const distribution = pythonDistribution(process.platform + '-' + process.arch);
   if (!distribution) throw Error('没有可用的 Python 3.12–3.14，也没有适用于当前平台的内置下载配置。');
-  const name = `cpython-3.13.18%2B20261201-${distribution.target}-install_only.tar.gz`;
   const archive = path.join(directory, 'python.tar.gz');
-  const url = 'https://github.com/astral-sh/python-build-standalone/releases/download/20261201/' + name;
-  const response = await fetch(url, { signal: AbortSignal.timeout(180000) });
-  if (!response.ok || !response.body || !response.url.startsWith('https://')) throw Error('无法下载本机 Python，请检查到 GitHub 的连接后重试安装。');
+  let body;
+  if (preparedArchive) body = createReadStream(preparedArchive);
+  else {
+    const response = await fetch(distribution.url, { signal: AbortSignal.timeout(180000) });
+    if (!response.ok || !response.body || !response.url.startsWith('https://')) throw Error('无法下载本机 Python，请检查到 GitHub 的连接后重试安装。');
+    body = response.body;
+  }
   const hash = createHash('sha256');
   const bytes = await fs.open(archive, 'wx', 0o600);
   let length = 0;
   try {
-    for await (const chunk of response.body) {
+    for await (const chunk of body) {
       length += chunk.byteLength;
       if (length > distribution.size) throw Error('本机 Python 下载大小与发行记录不一致。');
       hash.update(chunk);
@@ -95,7 +106,7 @@ async function verifyPackages(binary, versions) {
   return exec(binary, ['-I', '-c', check, ...versions], { timeout: 10000, windowsHide: true }).then(() => true, () => false);
 }
 
-export async function stagePythonRuntime(root, requirementsFile, { candidates = pythonCandidates() } = {}) {
+export async function stagePythonRuntime(root, requirementsFile, { candidates = pythonCandidates(), prepared } = {}) {
   if (!path.isAbsolute(root)) throw Error('Python 环境目录必须是绝对路径。');
   const requirements = await fs.readFile(requirementsFile, 'utf8');
   const versions = ['Pillow', 'numpy'].map(name => requirements.match(new RegExp('^' + name + '==(\\d+\\.\\d+\\.\\d+)', 'mi'))?.[1]);
@@ -115,22 +126,24 @@ export async function stagePythonRuntime(root, requirementsFile, { candidates = 
   };
   const createVenv = python => exec(python, ['-I', '-m', 'venv', venv], { timeout: 60000, windowsHide: true });
   try {
-    const system = await compatiblePython(candidates);
+    const system = prepared ? null : await compatiblePython(candidates);
     let created = false;
     if (system) {
       created = await createVenv(system).then(() => true, () => false);
       if (!created) await fs.rm(venv, { recursive: true, force: true });
     }
-    if (!created) await createVenv(await downloadPython(directory));
+    if (!created) await createVenv(await extractPython(directory, prepared?.pythonArchive));
+    const index = prepared ? ['--no-index', '--find-links', prepared.wheelhouse] : ['--index-url', 'https://pypi.org/simple'];
     await exec(binary, ['-I', '-m', 'pip', '--isolated', 'install', '--no-input', '--disable-pip-version-check',
-      '--index-url', 'https://pypi.org/simple', '--require-hashes', '--only-binary=:all:', '--no-deps', '-r', requirementsFile,
+      ...index, '--require-hashes', '--only-binary=:all:', '--no-deps', '-r', requirementsFile,
     ], { timeout: 180000, windowsHide: true, env: { ...process.env, PIP_CONFIG_FILE: os.devNull } });
     if (!await verifyPackages(binary, versions)) throw Error('新环境无法导入发行包声明的 Pillow 与 NumPy。');
     await fs.writeFile(temporaryMarker, JSON.stringify({ environment: path.basename(directory), requirementsHash }), { mode: 0o600, flag: 'wx' });
     return { binary, activate:() => fs.rename(temporaryMarker, path.join(pythonRoot(root), 'current.json')), discard };
   } catch (error) {
     await discard().catch(() => {});
-    throw Error('无法准备团队图像脚本的本机 Python 环境。请检查 PyPI 与 GitHub 的连接后重试安装。', { cause: error });
+    throw Error(prepared ? '无法从准备包启用图像环境。请重新获取适用本机的安装包。'
+      : '无法准备团队图像脚本的本机 Python 环境。请检查 PyPI 与 GitHub 的连接后重试安装。', { cause: error });
   }
 }
 

@@ -19,6 +19,7 @@ export class DoubaoStore {
       // Never resubmit a task after an ambiguous disconnect/restart.
       if (['running', 'cancelling', 'connecting', 'waiting_permission', 'waiting_input', 'finishing'].includes(chat.state)) {
         chat.state = 'interrupted'; chat.error = '本地连接已重启。请核对豆包原会话后继续，不会自动重发任务。';
+        if (validId(chat.requestId) && chat.requests?.[chat.requestId]) chat.requests[chat.requestId].state = chat.state;
       }
       this.chats.set(chat.id, chat);
     }

@@ -1,14 +1,15 @@
 <script>
+  import { CONNECTOR_PORT } from '../doubao-plugin-config.js';
   import { icon } from '../v7-icons.js';
 
   let {
     connected, pending, detected, label, version, availableVersion, updating,
-    update, disconnect, pairing, recovery, updateDisabled, disconnectDisabled,
+    update, disconnect, setupAction, recovery, updateDisabled, disconnectDisabled,
     latest = false, phase = 'idle',
   } = $props();
 
   const hasUpdate = $derived(connected && !!availableVersion && !updating);
-  const address = $derived(connected ? 'localhost:4322' : detected ? 'localhost:4322 · 就绪' : '端口 4322 · 未启动');
+  const address = $derived(connected ? `localhost:${CONNECTOR_PORT}` : detected ? `localhost:${CONNECTOR_PORT} · 就绪` : `端口 ${CONNECTOR_PORT} · 未启动`);
   const connectionDot = $derived(pending ? 'is-waiting' : connected ? 'is-online' : 'is-offline');
   const leftTag = $derived(connected || label === '正在连接豆包工作' ? '已授权' : detected ? '待授权' : '未连接');
   const steps = ['下载并校验', '安装更新', '重新连接'];
@@ -127,9 +128,9 @@
       {#if detected}
         {@render moduleLead('mod-shield', true, '本机连接器', version && formatVersion(version), true)}
       {:else}
-        {@render moduleLead('mod-spark', true, '安装本机连接器', '安装后，在安装助手里复制配对码。')}
+        {@render moduleLead('mod-spark', true, '准备设计环境', '使用豆包工作自动连接')}
       {/if}
+      {@render setupAction?.()}
     </div>
-    {@render pairing?.()}
   </div>
 {/if}

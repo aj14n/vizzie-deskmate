@@ -1,13 +1,15 @@
+import { doubaoDataRoot } from '../bridge/doubao-discovery.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash, randomBytes } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 import http from 'node:http';
 import net from 'node:net';
 import { WebSocket } from 'ws';
@@ -23,9 +25,20 @@ import { DoubaoStore } from '../bridge/doubao-store.js';
 import { acquireMaintenance } from '../scripts/doubao-service.js';
 import { releaseFeed } from '../src/doubao-updates.js';
 
+test('the service starts through a directory alias and checks its own pairing data', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-alias-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const alias = path.join(root, 'alias');
+  await fs.symlink(fileURLToPath(new URL('../bridge/', import.meta.url)), alias, 'junction');
+  await fs.writeFile(path.join(root, 'pairing-token'), 'invalid');
+  await assert.rejects(exec(process.execPath, [path.join(alias, 'doubao-server.js')], {
+    env: { ...process.env, VIZZIE_DOUBAO_DATA: root, VIZZIE_DOUBAO_BIN: path.join(root, 'unused') }, timeout: 10000
+  }), /本地配对数据损坏/);
+});
+
 const models=[{id:'sol',name:'Example Model',efforts:['medium','high'],default_effort:'high'}];
 const selection={fileKey:'fileA',pageId:'1:2',pageName:'验收页',nodes:[]};
-const body=()=>({requestId:randomUUID(),prompt:'创建验收卡 https://example.test/doc',selection,model:'sol',effort:'medium'});
+const body=()=>({requestId:randomUUID(),prompt:'创建示例徽章 https://example.test/doc',selection,model:'sol',effort:'medium'});
 const exec = promisify(execFile);
 const startupError = () => Object.assign(Error('Internal error: MCP server startup failed.'), { code: -32603 });
 const skillPackageHeader = 'X-Vizzie-Skill-Package';
@@ -171,6 +184,153 @@ test('two chats submit independently; duplicate requests do not replay; cancel i
   const sa=b.store.get(a.id).sessionId,sc=b.store.get(c.id).sessionId;assert.notEqual(sa,sc);assert.notEqual(b.store.get(a.id).cwd,b.store.get(c.id).cwd);
   await request(`/chats/${a.id}/cancel`,{});await until(()=>b.store.get(a.id).state==='cancelled');assert.equal(b.store.get(c.id).state,'running');fake.pending.get(sc)({stopReason:'end_turn'});await until(()=>b.store.get(c.id).state==='done');
   assert.equal(fake.prompts.length,2);assert.equal(fake.prompts[0].text,input.prompt);assert.deepEqual(fake.prompts[0].blocks,[]);
+});
+
+test('only active turn progress refreshes the idle deadline, which pauses while the user must respond', async t => {
+  const { b, request, fake } = await fixture(t, { promptIdleTimeoutMs: 250 });
+  const chat = b.store.create(), input = body();
+  const route = '/chats/' + chat.id;
+  await request(route + '/turn', input);
+  await until(() => fake.prompts.length === 1);
+  const { process, id: sessionId } = fake.prompts[0];
+  const progress = (sessionId, sessionUpdate) => process.emit('notification', {
+    method: 'session/update', params: { sessionId, update: { sessionUpdate } },
+  });
+  for (let i = 0; i < 4; i++) {
+    await delay(90);
+    progress(sessionId, 'agent_thought_chunk');
+    assert.equal(chat.state, 'running');
+  }
+  assert.ok(!chat.events.some(e => e.data.sessionUpdate === 'agent_thought_chunk'));
+  process.emit('request', { id: 100, method: 'session/request_permission', params: {
+    sessionId, toolCall: { title: 'Read the selection' }, options: [{ optionId: 'allow_once' }],
+  } });
+  const permission = chat.events.at(-1);
+  process.emit('request', { id: 101, method: 'elicitation/create', params: {
+    sessionId, mode: 'form', message: 'Question',
+    requestedSchema: { type: 'object', properties: {
+      name: { type: 'string', title: 'Name' },
+    } },
+  } });
+  const question = chat.events.at(-1);
+  assert.equal(question.kind, 'question');
+  await delay(310);
+  assert.equal(chat.state, 'waiting_input');
+  assert.equal((await request(route + '/answer', { id: question.data.id, action: 'decline' })).status, 200);
+  await delay(310);
+  assert.equal(chat.state, 'waiting_permission');
+  assert.equal((await request(route + '/permission', { id: permission.data.id, optionId: 'allow_once' })).status, 200);
+  assert.equal(chat.events.find(e => e.kind === 'permission_resolved').data.optionId, 'allow_once');
+  const noise = setInterval(() => {
+    progress('different-session', 'agent_message_chunk');
+    progress(sessionId, 'available_commands_update');
+  }, 40);
+  t.after(() => clearInterval(noise));
+  await until(() => chat.state === 'failed');
+  assert.match(chat.events.at(-1).data.error, /长时间未返回进度/);
+  assert.ok(process.closed);
+  assert.equal((await request(route + '/turn', input)).status, 200);
+  assert.equal(fake.prompts.length, 1);
+});
+
+test('repeated unacknowledged cancellations stop the task once without blocking its next turn', async t => {
+  const { b, request, fake } = await fixture(t, { cancelGraceMs: 150 });
+  const chat = b.store.create(), route = '/chats/' + chat.id;
+  await request(route + '/turn', body());
+  await until(() => fake.prompts.length === 1);
+  let cancels = 0;
+  const first = fake.prompts[0].process;
+  first.cancel = () => { cancels++; };
+  for (let i = 0; i < 2; i++) assert.equal((await request(route + '/cancel', {})).status, 202);
+  await until(() => chat.state === 'interrupted');
+  assert.equal(cancels, 1);
+  assert.match(chat.events.at(-1).data.error, /未确认停止/);
+  assert.ok(first.closed);
+  assert.equal((await request(route + '/turn', body())).status, 202);
+  await until(() => fake.prompts.length === 2);
+  assert.equal(chat.events.filter(e => e.kind === 'finished').length, 1);
+});
+
+test('a native disconnect interrupts an unresolved prompt and rejects late results without a replay', async t => {
+  const { b, request, fake } = await fixture(t);
+  const chat = b.store.create(), input = body(), route = '/chats/' + chat.id;
+  let finish;
+  fake.onPrompt = () => new Promise(resolve => { finish = resolve; });
+  await request(route + '/turn', input);
+  await until(() => !!finish);
+  fake.prompts[0].process.emit('disconnect', Error('Agent disconnected'));
+  await until(() => chat.state === 'interrupted');
+  finish({ stopReason: 'end_turn' });
+  assert.equal((await request(route + '/turn', input)).status, 200);
+  assert.equal(chat.state, 'interrupted');
+  assert.equal(fake.prompts.length, 1);
+  assert.equal(chat.events.filter(e => e.kind === 'finished').length, 1);
+});
+
+test('only an explicit native completion is reported as done', async t => {
+  const { b, request, fake } = await fixture(t);
+  const chat = b.store.create(), route = '/chats/' + chat.id;
+  for (const stopReason of ['max_tokens', 'max_turn_requests', 'refusal', undefined]) {
+    fake.onPrompt = async () => stopReason && { stopReason };
+    await request(route + '/turn', body());
+    await until(() => chat.state === 'failed');
+    assert.equal(chat.events.at(-1).data.stopReason, stopReason);
+    assert.ok(chat.events.at(-1).data.error);
+  }
+});
+
+test('an interrupted request retains its idempotency key and reports interruption after restart', async t => {
+  const first = await fixture(t);
+  const chat = first.b.store.create(), input = body(), route = '/chats/' + chat.id + '/turn';
+  await first.request(route, input);
+  await until(() => first.fake.prompts.length === 1);
+  const paused = structuredClone(chat);
+  await first.close();
+  first.b.store.save(paused);
+  const restarted = await fixture(t, { root: first.root });
+  const repeated = await restarted.request(route, input);
+  assert.equal(repeated.status, 200);
+  assert.equal((await repeated.json()).state, 'interrupted');
+  assert.equal(restarted.fake.prompts.length, 0);
+  assert.equal((await restarted.request(route, { ...input, prompt: 'different' })).status, 409);
+});
+
+test('concurrent authenticated reconnects share discovery recovery without replaying a cancelled task', async t => {
+  const { b, request, fake, url } = await fixture(t);
+  const first = b.client;
+  first.emit('disconnect', Error('Discovery exited'));
+  assert.equal((await (await fetch(url + '/health')).json()).connected, false);
+  assert.equal((await fetch(url + '/capabilities')).status, 401);
+  assert.equal(fake.registrations.length, 1);
+  let release;
+  fake.onRegister = () => new Promise(resolve => { release = resolve; });
+  const chat = b.store.create(), route = '/chats/' + chat.id;
+  await request(route + '/turn', body());
+  await until(() => !!release);
+  const reconnect = request('/capabilities');
+  await request(route + '/cancel', {});
+  await until(() => chat.state === 'cancelled');
+  release();
+  assert.equal((await (await reconnect).json()).connected, true);
+  assert.notEqual(b.client, first);
+  assert.equal(fake.registrations.length, 2);
+  assert.equal(fake.prompts.length, 0);
+});
+
+test('a failed discovery candidate backs off until a manual refresh recovers the bridge', async t => {
+  const { b, request, fake, url } = await fixture(t);
+  const previous = b.client;
+  previous.emit('disconnect', Error('Discovery failed'));
+  fake.onRegister = ({ process }) => process.emit('disconnect', Error('candidate exited before initialization'));
+  assert.equal((await request('/capabilities')).status, 400);
+  assert.equal((await (await request('/capabilities')).json()).connected, false);
+  assert.equal((await (await fetch(url + '/health')).json()).connected, false);
+  assert.equal(fake.registrations.length, 2);
+  assert.equal(b.client, previous);
+  assert.ok(fake.registrations.at(-1).process.closed);
+  fake.onRegister = undefined;
+  assert.equal((await (await request('/refresh', {})).json()).connected, true);
+  assert.notEqual(b.client, previous);
 });
 
 test('unselected design requests get the current-page delivery contract through session instructions', async t => {
@@ -931,7 +1091,7 @@ test('durable store isolates identities and marks interrupted tasks without resu
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'vd-store-'));try{const a=new DoubaoStore(root,'a');const c=a.create();c.state='running';a.event(c,'user',{text:'persist'});const reload=new DoubaoStore(root,'a');assert.equal(reload.get(c.id).state,'interrupted');assert.equal(reload.since(c.id,0).length,1);assert.equal(reload.since(c.id,1).length,0);assert.equal(new DoubaoStore(root,'b').list().length,0);}finally{await fs.rm(root,{recursive:true,force:true});}
 });
 
-test('turn validation preserves explicit target and prompt does not embed package answers',()=>{const b=body();const target=validateTurn(b);assert.equal(target.pageId,'1:2');assert.ok(makeTurnPrompt(b,'vizzie-check-card').startsWith('/vizzie-check-card\n'));assert.throws(()=>validateTurn({...b,selection:{...selection,fileKey:''}}));});
+test('turn validation preserves explicit target and prompt does not embed package answers',()=>{const b=body();const target=validateTurn(b);assert.equal(target.pageId,'1:2');assert.ok(makeTurnPrompt(b,'sample-badge').startsWith('/sample-badge\n'));assert.throws(()=>validateTurn({...b,selection:{...selection,fileKey:''}}));});
 
 test('maintenance refuses active native work and atomically rejects new turns until released',async t=>{
   const {b,fake,request}=await fixture(t);const chat=await(await request('/chats',{})).json();await request(`/chats/${chat.id}/turn`,body());await until(()=>fake.prompts.length===1);
@@ -1463,7 +1623,7 @@ test('malformed and oversized unpaired websocket frames cannot stop the bridge o
   async function sendBadFrame(frame){await new Promise((resolve,reject)=>{
     const socket=net.connect({host:'127.0.0.1',port:b.server.address().port});let upgraded=false;const timer=setTimeout(()=>{socket.destroy();reject(Error('Bad peer was not closed'));},3000);
     socket.on('error',()=>{});socket.on('close',()=>{clearTimeout(timer);resolve();});
-    socket.on('connect',()=>socket.write(`GET /events HTTP/1.1\r\nHost: 127.0.0.1:${b.server.address().port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\nSec-WebSocket-Version: 13\r\nOrigin: null\r\n\r\n`));
+    socket.on('connect',()=>socket.write(`GET /events HTTP/1.1\r\nHost: 127.0.0.1:${b.server.address().port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${randomBytes(16).toString('base64')}\r\nSec-WebSocket-Version: 13\r\nOrigin: null\r\n\r\n`));
     socket.on('data',bytes=>{if(!upgraded){assert.match(bytes.toString(),/101 Switching Protocols/);upgraded=true;socket.write(frame);}});
   });}
   await sendBadFrame(Buffer.from([0x81,0x00]));
@@ -1680,6 +1840,33 @@ test('a partial team package validates the selected skill again before each nati
   await submit('B','b',pkg.version);
   await submit('A','old',pkg.version,/刷新/);
   await submit('A','a','old',/刷新/);
+});
+
+test('skill turns enforce the minimum skill version independently of the selected digest and retry ID', async t => {
+  const pkg = { version: '0.3.9', skills: [{ name: 'check', available: true, verified: true, packageHash: 'hash' }] };
+  const { b, fake, request } = await fixture(t, {
+    discoverTeam: async () => ({ status: 'partial', packages: [pkg] }),
+  });
+  const { id } = await (await request('/chats', {})).json();
+  const send = input => request('/chats/' + id + '/turn', input, teamHeader('demo'));
+  const skill = { skill: 'check', expectedSkillHash: 'hash', minimumSkillVersion: '0.3.10' };
+  const input = { ...body(), ...skill, expectedTeamVersion: pkg.version };
+  assert.equal((await send(input)).status, 202);
+  const chat = b.store.get(id);
+  await until(() => chat.state === 'failed' || fake.prompts.length);
+  assert.equal(fake.prompts.length, 0);
+  assert.match(chat.events.findLast(e => e.kind === 'finished').data.error, /0\.3\.10/);
+  assert.equal((await send(input)).status, 200);
+  assert.equal((await send({ ...input, minimumSkillVersion: '0.3.9' })).status, 409);
+  assert.equal((await send({ ...body(), ...skill, minimumSkillVersion: 'invalid' })).status, 400);
+  for (const version of [undefined, '0.3.10', '0.4.0']) {
+    if (version) pkg.version = version;
+    assert.equal((await send({ ...body(), ...(version ? skill : {}) })).status, 202);
+    await until(() => fake.pending.has(chat.sessionId));
+    fake.pending.get(chat.sessionId)({ stopReason: 'end_turn' });
+    await until(() => chat.state === 'done');
+  }
+  assert.deepEqual(fake.prompts.map(p => p.text.startsWith('/check')), [false, true, true]);
 });
 
 test('fresh VD chats default to native Allow all and preserve subsequent user choices and legacy history', async t => {
@@ -2053,13 +2240,15 @@ test('first knowledge install restarts process-cached discovery without creating
   const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'vd-team-cold-')));
   t.after(()=>fs.rm(root,{recursive:true,force:true}));
   const zip=new JSZip();zip.file('plugin.json',JSON.stringify({name:'example-team',version:'0.3.0'}));
-  zip.file('skills/vizzie-check-card/SKILL.md','---\nname: vizzie-check-card\ndescription: Check\n---\nRead rules.');
-  const names=['vizzie-check-card',...Array.from({length:13},(_,i)=>`example-skill-${i+1}`)];
+  zip.file('skills/sample-badge/SKILL.md','---\nname: sample-badge\ndescription: Check\n---\nRead rules.');
+  const names=['sample-badge',...Array.from({length:13},(_,i)=>`example-skill-${i+1}`)];
   for(const name of names.slice(1))zip.file(`skills/${name}/SKILL.md`,`---\nname: ${name}\ndescription: Check\n---\nTest.`);
   const bytes=await zip.generateAsync({type:'nodebuffer'}),fake=new FakeACP(),clients=[];
-  const {b,request}=await fixture(t,{root,fake,acpFactory:options=>{
+  const {b,request}=await fixture(t,{root,fake,
+    discoverTeam: (user, commands, _, name, catalog) => discoverTeamPackage(user, commands, path.join(root, 'doubao'), name, catalog),
+    acpFactory:options=>{
     const client=fake.createClient(options);clients.push(client);let cached=[];
-    client.start=async()=>{if(await fs.access(path.join(options.cwd,'.agents/skills/example-team/skills/vizzie-check-card/SKILL.md')).then(()=>true,()=>false))cached=names.map(name=>({name,description:'Check'}));};
+    client.start=async()=>{if(await fs.access(path.join(options.cwd,'.agents/skills/example-team/skills/sample-badge/SKILL.md')).then(()=>true,()=>false))cached=names.map(name=>({name,description:'Check'}));};
     const create=client.create;
     client.create=async(...args)=>{const session=await create(...args);client.emit('notification',{method:'session/update',params:{sessionId:session.sessionId,update:{sessionUpdate:'available_commands_update',availableCommands:[]}}});setTimeout(()=>client.emit('notification',{method:'session/update',params:{sessionId:session.sessionId,update:{sessionUpdate:'available_commands_update',availableCommands:cached}}}),20);return session;};
     return client;
@@ -2080,6 +2269,16 @@ test('first knowledge install restarts process-cached discovery without creating
   assert.equal(result.phase,'done');assert.equal(clients.length,2);assert.equal(clients[0].closed,true);
   const caps=await b.capabilities('example-team');assert.equal(caps.team.status,'ready');assert.equal(caps.team.packages[0].skills.length,14);assert.equal(caps.team.packages[0].version,'0.3.0');
   assert.equal(b.store.list().length,0);assert.equal(fake.prompts.length,0);
+
+  // A newly installed native catalog must also supersede an existing managed package.
+  await fs.writeFile(path.join(root, 'native-skills.json'), JSON.stringify({
+    name: 'example-team', version: '0.3.2', skills: { 'sample-badge': 'a'.repeat(64) },
+  }));
+  const switched = await b.capabilities('example-team');
+  assert.equal(switched.team.status, 'missing');
+  assert.equal(switched.teamUpdateProtocol, undefined);
+  assert.equal((await scoped('/team-plugin/check',{})).status,404);
+  assert.equal((await scoped('/team-plugin/update',{version:'0.3.0'})).status,404);
 });
 
 test('skill-only and attachment-only turns work without effort options and still enforce team verification', async t => {
@@ -2125,4 +2324,83 @@ test('renaming a chat persists its title without changing its event cursor', asy
   assert.equal(row.title, '新的方案');
   assert.equal(row.renamed, true);
   assert.equal(row.seq, chat.seq);
+});
+
+test('Agent setup requires installer approval and the original plugin verifier, expires and is single-use', async t => {
+  const { request, root } = await fixture(t);
+  const verifier = randomBytes(32).toString('hex');
+  const challenge = createHash('sha256').update(verifier).digest('hex');
+  const approve = () => request('/setup/approve', { challenge });
+  const claim = secret => request('/setup/claim', {}, { Authorization: 'Setup ' + secret });
+  assert.equal((await request('/setup/approve', { challenge }, { Authorization: '' })).status, 401);
+  assert.equal((await request('/setup/approve', { challenge }, { Origin: 'null' })).status, 403);
+  assert.equal((await request('/setup/approve', { challenge: 'bad' })).status, 400);
+  assert.equal((await claim(verifier)).status, 202);
+  assert.deepEqual(await (await approve()).json(), { approved: true });
+  assert.equal((await claim(challenge)).status, 202);
+  const replies = await Promise.all([claim(verifier), claim(verifier)]);
+  assert.deepEqual(replies.map(r => r.status).sort(), [200, 202]);
+  const token = await fs.readFile(path.join(root, 'pairing-token'), 'utf8');
+  assert.deepEqual(await replies.find(r => r.status === 200).json(), { token });
+  await approve();
+  const later = Date.now() + 601000;
+  t.mock.method(Date, 'now', () => later);
+  assert.equal((await claim(verifier)).status, 202);
+});
+
+
+test('a verified flat skill resolves by native entry point even when a personal copy shares its slash command', async t => {
+  const { b, fake, request } = await fixture(t, {
+    discoverTeam: async () => ({ status: 'ready', packages: [{ source:'native', version:'0.3.4',
+      skills:[{ name:'check', available:true, verified:true, packageHash:'abc' }] }] }),
+  });
+  const { id } = await (await request('/chats', {})).json();
+  const input = { ...body(), prompt: 'Inspect the page', skill: 'check', expectedSkillHash:'abc' };
+  assert.equal((await request('/chats/' + id + '/turn', input, teamHeader('demo'))).status, 202);
+  await until(() => fake.prompts.length === 1);
+  const prompt = fake.prompts[0].text;
+  assert.ok(!prompt.startsWith('/check'));
+  assert.ok(prompt.includes(JSON.stringify(path.join(doubaoDataRoot(), 'agent_mode', '1234', 'workspace', '.skills', 'check', 'SKILL.md'))));
+  assert.ok(prompt.endsWith(input.prompt));
+  assert.ok(!prompt.includes('0.3.4'));
+  fake.pending.get(b.store.get(id).sessionId)({ stopReason:'end_turn' });
+  await until(() => b.store.get(id).state === 'done');
+});
+
+test('a native skill removed during session startup never reaches the agent', async t => {
+  let discoveries = 0;
+  const { b, fake, request } = await fixture(t, {
+    discoverTeam: async () => ++discoveries === 1
+      ? { status:'ready', packages:[{ source:'native', version:'0.3.4',
+          skills:[{ name:'check', available:true, verified:true, packageHash:'abc' }] }] }
+      : { status:'missing', packages:[], message:'Skill removed' },
+  });
+  const { id } = await (await request('/chats', {})).json();
+  const input = { ...body(), skill:'check' };
+  assert.equal((await request('/chats/' + id + '/turn', input, teamHeader('demo'))).status, 202);
+  await until(() => b.store.get(id).state === 'failed' || fake.prompts.length);
+  assert.equal(fake.prompts.length, 0);
+  assert.equal(b.store.get(id).events.findLast(e => e.kind === 'finished').data.error, 'Skill removed');
+});
+
+test('the installed minimum skill version applies even if a client omits or lowers its minimum', async t => {
+  const { root, b, fake, request } = await fixture(t, {
+    discoverTeam: async (user, commands, directory, name, catalog) => ({ status: 'ready', packages: [{
+      name, version: catalog.version, source: 'native', skills: [{ name: 'check', verified: true, available: true }],
+    }] }),
+  });
+  const catalog = { name: 'demo', version: '0.3.9', minimumSkillVersion: '0.3.10', skills: { check: 'a'.repeat(64) } };
+  await fs.writeFile(path.join(root, 'native-skills.json'), JSON.stringify(catalog));
+  assert.equal((await b.capabilities('demo')).team.status, 'outdated');
+  assert.equal((await b.capabilities('other')).team.status, 'ready');
+  for (const minimumSkillVersion of [undefined, '0.3.1', '0.3.11']) {
+    const { id } = await (await request('/chats', {})).json();
+    const input = { ...body(), skill: 'check', minimumSkillVersion };
+    assert.equal((await request('/chats/' + id + '/turn', input, teamHeader('demo'))).status, 202);
+    const chat = b.store.get(id);
+    await until(() => chat.state === 'failed' || fake.prompts.length);
+    assert.equal(fake.prompts.length, 0);
+    const error = chat.events.findLast(e => e.kind === 'finished').data.error;
+    assert.ok(error.includes(minimumSkillVersion === '0.3.11' ? '0.3.11' : '0.3.10'));
+  }
 });

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { CONNECTOR_PORT } from '../doubao-plugin-config.js';
   import { icon } from '../v7-icons.js';
 
   let { file, chatId, requestId, token, exported = false }: {
@@ -14,7 +15,7 @@
     error = '';
     try {
       const route = exported ? `assets/${file.id}` : `files/${requestId}/${file.id}`;
-      const response = await fetch(`http://localhost:4322/chats/${chatId}/${route}`, {
+      const response = await fetch(`http://localhost:${CONNECTOR_PORT}/chats/${chatId}/${route}`, {
         headers: { Authorization: 'Bearer ' + token },
       });
       if (response.status === 404) {

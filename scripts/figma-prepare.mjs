@@ -36,6 +36,7 @@ async function readRegularFile(file, privateFile = false) {
 }
 
 export function assertGenericPanel(panel) {
+  if (panel['index.html'].includes('name="vizzie-development"')) throw Error('通用制品不能包含开发面板。');
   if (teamConfigElement.test(panel['index.html'])) throw Error('通用制品不能包含团队配置。');
 }
 
@@ -72,14 +73,14 @@ export async function readExternalTeamConfig(filename) {
   } catch {
     throw Error('无法读取团队配置 JSON。');
   }
-  if (!config) throw Error('团队配置须包含有效的 skillPackage 与 HTTPS installUrl。');
+  if (!config) throw Error('团队配置须指定有效的 skillPackage，并选择 enterpriseOnly 或 HTTPS installUrl。');
   return { config, directory: path.join(path.dirname(resolved), 'figma-team-release') };
 }
 
-function teamPanel(panel, value) {
+export function teamPanel(panel, value) {
   assertGenericPanel(panel);
   const config = parseTeamConfig(value);
-  if (!config) throw Error('团队配置须包含有效的 skillPackage 与 HTTPS installUrl。');
+  if (!config) throw Error('团队配置须指定有效的 skillPackage，并选择 enterpriseOnly 或 HTTPS installUrl。');
   const html = panel['index.html'].toString('utf8');
   const headEnd = html.indexOf('</head>');
   if (headEnd < 0 || !html.includes(TEAM_CONFIG_SCRIPT_ID)) throw Error('所选提交的面板未支持团队配置。');

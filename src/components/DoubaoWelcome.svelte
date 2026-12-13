@@ -1,7 +1,7 @@
 <script lang="ts">
   import DoubaoSkillRow from './DoubaoSkillRow.svelte';
 
-  let { canvas = $bindable(), skills, skill, favorites, favorite, choose, preview, expand, visible } = $props();
+  let { canvas = $bindable(), skills, skill, favorites, favorite, choose, preview, expand, visible, notice, refresh, pending } = $props();
   const featured = $derived(skills.filter(s => s.scope === 'plugin' && s.visibility !== 'hidden')
     .sort((a, b) => Number(b.visibility === 'featured') - Number(a.visibility === 'featured') || a.order - b.order)
     .slice(0, 4));
@@ -22,7 +22,14 @@
       {#each featured as item (item.name)}
         <DoubaoSkillRow {item} selected={item.name === skill} liked={favorites.includes(item.name)} {choose} {favorite} {preview} />
       {:else}
-        <p class="vd-empty is-inline">暂无团队技能</p>
+        {#if notice}
+          <div class="vd-welcome-recovery">
+            <span>{notice}</span>
+            <button type="button" disabled={pending} onclick={refresh}>{pending ? '刷新中…' : '刷新技能'}</button>
+          </div>
+        {:else}
+          <p class="vd-empty is-inline">暂无团队技能</p>
+        {/if}
       {/each}
     </div>
   </div>

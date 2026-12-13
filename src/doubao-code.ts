@@ -41,6 +41,9 @@ async function selection(includePreview = false) {
   }
   const nodes = selected.slice(0, 12);
   return { fileName: figma.root?.name || '', fileKey: figma.fileKey || '', pageId: page.id, pageName: page.name,
+    ...(includePreview && figma.viewport?.center && { viewport: {
+      center: figma.viewport.center, bounds: figma.viewport.bounds, zoom: figma.viewport.zoom,
+    } }),
     total: selected.length,
     nodes: await Promise.all(nodes.map(async (node, index) => {
       let previewDataUrl: string | undefined;
@@ -240,8 +243,12 @@ figma.ui.onmessage = async (message: any) => {
       await figma.clientStorage.setAsync(FAVORITES, message.names);
     } else if (message.type === 'save-config') {
       const token = String(message.token || '').trim();
-      if (token && !/^[a-f0-9]{64}$/.test(token)) throw Error('配对码格式不正确。');
-      await figma.clientStorage.setAsync(DOUBAO_STORAGE, { token, chatId: String(message.chatId || '') });
+      if (token && !/^[a-f0-9]{64}$/.test(token)) throw Error('本机连接授权无效。');
+      const setup = message.setup;
+      if (setup && (token || !/^[a-f0-9]{64}$/.test(setup.verifier) || !Number.isSafeInteger(setup.expiresAt))) {
+        throw Error('准备请求无效。');
+      }
+      await figma.clientStorage.setAsync(DOUBAO_STORAGE, { token, chatId: String(message.chatId || ''), ...(setup ? { setup } : {}) });
       figma.ui.postMessage({ type: 'config-saved' });
     } else if (message.type === 'close-plugin') {
       figma.closePlugin();
