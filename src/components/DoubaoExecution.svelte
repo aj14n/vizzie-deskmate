@@ -26,9 +26,9 @@
     {@html icon('chev-right')}
   </button>
   {#if expanded}
-    <ol class="vd-exec-steps is-fresh">
-      {#each steps as step, index (step.id)}
-        <li style:--step-i={index}>
+    <ol class="vd-exec-steps vd-scroll" aria-label="处理过程">
+      {#each steps as step (step.id)}
+        <li>
           <div class="vd-exec-step-row">
             <DoubaoText text={step.text} {openNode} />
             {#if step.role === 'tool' && statusLabels[step.status] && (!done || !['pending', 'in_progress'].includes(step.status))}
