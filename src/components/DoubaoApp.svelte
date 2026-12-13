@@ -2109,9 +2109,16 @@
                 <span class="vd-drawer-item-title" title={chat.title}>{chat.title}</span>
                 <span class="vd-drawer-item-meta">
                   {#if stateLabels[chat.state] && chat.state !== 'done'}
-                    <span class="vd-status-dot" class:is-running={['connecting','running','finishing','cancelling'].includes(chat.state)}
+                    {@const working = ['connecting','running','finishing','cancelling'].includes(chat.state)}
+                    <span class={working ? 'vd-work-ring' : 'vd-status-dot'}
                       class:is-waiting={chat.state.startsWith('waiting_')} class:is-error={['failed','interrupted'].includes(chat.state)}
-                      class:is-stopped={chat.state==='cancelled'} role="img" title={stateLabels[chat.state]} aria-label={stateLabels[chat.state]}></span>
+                      class:is-stopped={chat.state==='cancelled'} role="img" title={stateLabels[chat.state]} aria-label={stateLabels[chat.state]}>
+                      {#if working}
+                        <svg width="12.6" height="12.6" viewBox="0 0 28 28" aria-hidden="true">
+                          <circle cx="14" cy="14" r="11" pathLength="100" />
+                        </svg>
+                      {/if}
+                    </span>
                   {/if}
                   <span>{historyTime(chat.updatedAt)}</span>
                 </span>
