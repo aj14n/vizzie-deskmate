@@ -2425,6 +2425,8 @@ test('only the paired panel can install a scoped enterprise policy, older panels
   const result = await (await request(route, config, headers)).json();
   assert.equal(result.team.nativeUpdates, true);
   assert.equal(result.teamConfigProtocol, 1);
+  const other = await request('/capabilities', undefined, { 'X-Vizzie-Skill-Package': 'other' });
+  assert.equal((await other.json()).team.status, 'missing');
   assert.ok(!JSON.stringify(result).includes(native.updates.publicKey));
   const stat = await fs.stat(file);
   assert.equal((await request(route, config, headers)).status, 200);

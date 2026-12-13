@@ -454,7 +454,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     const currentCommands = commands.get(discovery.sessionId) || [];
     const useNative = native?.name === skillPackage;
     if (useNative) enterpriseConfigured = true;
-    if (!useNative && nativeOnly()) return { managed: false, team: { status: 'missing', packages: [] } };
+    if (!useNative && (previewRoot || native?.configRevision || (!native && nativeOnly()))) return { managed: false, team: { status: 'missing', packages: [] } };
     const managed = !useNative && isManaged(skillPackage);
     const installed = managed ? await discoverManagedTeam(knowledge.paths, currentCommands) : null;
     const team = installed ?? await discoverTeam(userId, currentCommands, undefined, skillPackage, native, previewRoot);
