@@ -1707,7 +1707,8 @@ test('the paired panel syncs policy on negotiation, keeps chat available on conf
 test('attachment picker rejects empty and over-budget files before reading, allowing exactly 16 MiB', async () => {
   const errors = [], reads = [];
   const { context } = view({
-    addingFiles: false, fail: error => errors.push(error.message),
+    addingFiles: false, tick: async () => {}, draftAttachments: undefined,
+    fail: error => errors.push(error.message),
     FileReader: class {
       readAsDataURL(file) {
         reads.push(file.name);
@@ -1727,6 +1728,24 @@ test('attachment picker rejects empty and over-budget files before reading, allo
   assert.match(errors[1], /16 MB/);
   assert.equal(context.draft.attachments.length, 2);
   assert.equal(context.addingFiles, false);
+});
+
+test('new attachments scroll into view only in the draft that received them', async () => {
+  const list = { scrollTop: 0, scrollHeight: 100 };
+  const { context } = view({
+    addingFiles: false, draftAttachments: list, tick: async () => {},
+    FileReader: class {
+      readAsDataURL() { this.result = 'data:text/plain;base64,YQ=='; this.onload(); }
+    },
+  });
+  context.draft = context.drafts.A;
+  const pick = () => context.addFiles({ currentTarget: { files: [{ name: 'sample.txt', size: 1 }] } });
+  await pick();
+  assert.equal(list.scrollTop, 100);
+  list.scrollTop = 0;
+  context.tick = async () => { context.draft = context.drafts.B; };
+  await pick();
+  assert.equal(list.scrollTop, 0);
 });
 
 test('submit reserves attachment bytes for the snapshot and preserves the entire rejected draft', async () => {
