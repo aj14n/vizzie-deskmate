@@ -11,6 +11,12 @@ function packagedImage(assets, path, artwork = false) {
   return !artwork && url.startsWith('data:image/svg+xml;base64,') ? url : '';
 }
 
+export function featuredSkills(skills) {
+  return skills.filter(s => s.ready && s.scope === 'plugin' && s.visibility !== 'hidden')
+    .sort((a, b) => Number(b.visibility === 'featured') - Number(a.visibility === 'featured') || a.order - b.order)
+    .slice(0, 4);
+}
+
 export function panelSkills(records = []) {
   const result = new Map();
   for (const row of records) {

@@ -17,7 +17,7 @@ const tested = [
   'canvasStatusLabel', 'permissionOptionLabel', 'togglePanel', 'applyPanelState', 'native', 'permission', 'connectEvents', 'receive', 'rememberEvents',
   'boundRecovery', 'recoverUpdate', 'copyUpdateHelp',
   'setLocalIssue', 'reachedVersion', 'clearVerifiedRecovery', 'decodeUpdate', 'noteUpdateDelay', 'readConnectorUpdate', 'updateConnector', 'migrateLegacy', 'useMigrationHelper', 'validateCapabilities', 'recordInstalled',
-  'readCapabilities', 'hasUnloadedTeamSkills', 'syncInstalled', 'refreshConnection', 'refreshTeamOnReturn',
+  'readCapabilities', 'hasUnloadedTeamSkills', 'syncInstalled', 'refreshConnection', 'refreshTeamOnReturn', 'refreshFrom', 'watchNativeInstall', 'awaitingNativeSkills', 'syncTeamAfterInstall', 'canSyncTeam',
   'readKnowledge', 'updateKnowledge', 'shouldRefreshTeamOnReturn', 'blockChangedAccount', 'teamGuidance', 'connect',
   'showEvents', 'eventState', 'stopSynchronization', 'synchronizeEvents', 'historyWithEvents', 'mergeHistory',
 ];
@@ -40,6 +40,7 @@ function view(overrides = {}) {
     capabilities: { models: [], preferred: { model: 'sol', effort: 'medium' } },
     viewGeneration: 0, openingChat: '', executionOpen: {}, eventCache: new Map(), save: () => {},
     selection: null, fileIndex: undefined,
+    skillSyncRequest: undefined, skillSyncError: '', refreshBusy: false,
     lastNativeRefresh: 0, nativeSettleTimer: undefined, inventoryRevision: 0, readingInventory: 0, refreshing: false, teamRefreshPending: false, teamInstallPending: false,
     teamReturnTimer: undefined, teamConfig: null, knowledge: null, knowledgeRevision: 0, checkingKnowledge: false, knowledgeNotice: '', knowledgeUpdating: false, teamVersion: '',
     savingPreference: false, autoUpdate: undefined, updateRevision: 0, updateRead: undefined, updateNotice: '', statusUnavailableSince: 0,
@@ -1229,6 +1230,97 @@ test('returning after enabling an empty enterprise catalog refreshes the native 
   assert.equal(panel.capabilities.team.packages[0].skills[0].name, exampleSkill.name);
 });
 
+function nativeTeam(status, issue) {
+  const caps = teamCapabilities(status, status === 'ready' ? [exampleSkill] : []);
+  Object.assign(caps.team, {nativeUpdates: true, issue});
+  return caps;
+}
+
+test('a late enterprise install appears after refresh even if settings read the catalog in between', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const calls = [], notices = [];
+  let installed = false;
+  const { context: panel } = view({
+    teamConfig: exampleTeamConfig, minimized: false, capabilities: nativeTeam('missing'),
+    selectedModel: { efforts: ['medium'] }, refreshBusy: false, connecting: false,
+    toast: message => notices.push(message),
+    async api(route, body, signal, scoped) {
+      assert.equal(scoped, true);
+      calls.push(route);
+      return installed ? nativeTeam('ready') : nativeTeam('missing');
+    },
+  });
+  await panel.refreshFrom('技能列表');
+  await panel.syncInstalled(); // opening settings must not cancel the delayed checks
+  for (let second = 1; second <= 35; second++) {
+    if (second === 18) installed = true;
+    t.mock.timers.tick(1000);
+    await settled();
+  }
+  assert.equal(panel.capabilities.team.status, 'ready');
+  assert.equal(calls.filter(route => route === '/refresh').length, 1);
+  assert.ok(calls.every(route => route === '/refresh' || route === '/capabilities'));
+  assert.ok(!notices.includes('技能列表已刷新'));
+  const reads = calls.length;
+  t.mock.timers.tick(60000);
+  await settled();
+  assert.equal(calls.length, reads);
+});
+
+test('background install checks stop on a source conflict or a new connection and are bounded when missing', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const scenario of ['source_conflict', 'reconnect', 'missing']) {
+    let reads = 0;
+    const {context: panel} = view({
+      teamConfig: exampleTeamConfig, minimized: false, capabilities: nativeTeam('missing'),
+      async api(route) {
+        if (route === '/refresh') return nativeTeam('unavailable', 'syncing');
+        assert.equal(route, '/capabilities');
+        reads++;
+        return scenario === 'source_conflict' ? nativeTeam('unavailable', scenario) : nativeTeam('missing');
+      },
+    });
+    await panel.refreshConnection(true);
+    if (scenario === 'reconnect') panel.socketGeneration++;
+    for (let second = 0; second < 65; second++) {
+      t.mock.timers.tick(1000);
+      await settled();
+    }
+    if (scenario === 'missing') assert.ok(reads > 1 && reads <= 8);
+    else assert.equal(reads, scenario === 'reconnect' ? 0 : 1);
+    assert.equal(panel.nativeSettleTimer, undefined);
+  }
+});
+
+test('a second refresh supersedes an in-flight install check, and hiding the panel stops further reads', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let finish, reads = 0;
+  const {context: panel} = view({
+    teamConfig: exampleTeamConfig, minimized: false, capabilities: nativeTeam('missing'),
+    async api(route) {
+      if (route === '/refresh') return nativeTeam('missing');
+      reads++;
+      if (reads === 1) return new Promise(resolve => { finish = resolve; });
+      return nativeTeam('unavailable', 'syncing');
+    },
+  });
+  await panel.refreshConnection(true);
+  t.mock.timers.tick(2000);
+  await settled();
+  await panel.refreshConnection(true);
+  finish(nativeTeam('ready'));
+  await settled();
+  assert.equal(panel.capabilities.team.status, 'missing');
+  t.mock.timers.tick(2000);
+  await settled();
+  assert.equal(panel.capabilities.team.issue, 'syncing');
+  panel.document.hidden = true;
+  t.mock.timers.tick(10000);
+  await settled();
+  assert.equal(panel.nativeSettleTimer, undefined);
+  assert.equal(reads, 2);
+});
+
 test('unusable team states have actionable guidance without exposing connector diagnostics', () => {
   const { context: panel } = view();
   assert.match(panel.teamGuidance({ status: 'ambiguous' }), /只保留一个团队插件版本/);
@@ -1237,7 +1329,7 @@ test('unusable team states have actionable guidance without exposing connector d
   assert.match(panel.teamGuidance({ status: 'unavailable' }), /启用团队插件/);
   assert.equal(panel.teamGuidance({ status: 'unavailable', issue: 'account_unavailable', message: 'private fixture' }),
     '暂时无法确认豆包账号。请确认已登录豆包工作，再点「刷新」。');
-  assert.match(panel.teamGuidance({ status: 'missing' }), /启用团队插件.*新建工作任务.*刷新/);
+  assert.match(panel.teamGuidance({ status: 'missing' }), /启用团队插件.*全部技能.*同步/);
   for (const [issue, action] of [['permission',/管理员/],['syncing',/正在同步/],['disabled',/启用/],
       ['local_access',/读取权限/],['source_conflict',/来源/]]) {
     assert.match(panel.teamGuidance({status:'unavailable', issue, message:'private fixture'}),action);
@@ -1789,4 +1881,59 @@ test('submit reserves attachment bytes for the snapshot and preserves the entire
   draft.attachments.pop();
   await context.submit();
   assert.deepEqual(budgets, [0, 8 * 1024 * 1024]);
+});
+
+test('only an explicit paired sync action can request the greeting, even during focus or repeated clicks', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const calls = [];
+  let complete;
+  const caps = { ...nativeTeam('missing'), teamSyncProtocol:1 };
+  const {context: panel} = view({
+    teamConfig: {skillPackage:'demo', enterpriseOnly:true}, minimized:false, capabilities:caps,
+    api: async (route, body, signal, scoped) => {
+      calls.push([route, JSON.stringify(body), scoped]);
+      if (route === '/team-plugin/sync') return new Promise(resolve => { complete = resolve; });
+      return caps;
+    },
+  });
+  await panel.refreshConnection(true);
+  assert.deepEqual(calls.splice(0), [['/refresh','{}',true]]);
+  const operation = panel.syncTeamAfterInstall();
+  await panel.syncTeamAfterInstall();
+  panel.refreshTeamOnReturn();
+  t.mock.timers.tick(3000);
+  await settled();
+  assert.equal(panel.refreshing, true);
+  assert.deepEqual(calls, [['/team-plugin/sync','{}',true]]);
+  complete(nativeTeam('ready'));
+  await operation;
+  assert.equal(panel.capabilities.team.status,'ready');
+  assert.equal(panel.drafts.A.prompt,'task');
+  assert.equal(panel.skillSyncRequest, undefined);
+  assert.equal(panel.skillSyncError, '');
+});
+
+test('legacy and blocked panels never request a prompt, and late manual sync cannot replace the new account', async () => {
+  const calls = [];
+  let complete;
+  const caps = { ...nativeTeam('missing'), teamSyncProtocol:1 };
+  const {context: panel} = view({
+    teamConfig: {skillPackage:'demo', enterpriseOnly:true}, capabilities:nativeTeam('missing'),
+    api: route => { calls.push(route); return new Promise(resolve => { complete = resolve; }); },
+  });
+  await panel.syncTeamAfterInstall();
+  panel.capabilities = { ...nativeTeam('unavailable','source_conflict'), teamSyncProtocol:1 };
+  await panel.syncTeamAfterInstall();
+  assert.deepEqual(calls,[]);
+  panel.capabilities = caps;
+  const first = panel.syncTeamAfterInstall();
+  complete(caps);
+  await first;
+  assert.match(panel.skillSyncError,/未同步成功/);
+  const retry = panel.syncTeamAfterInstall();
+  panel.socketGeneration++;
+  complete(nativeTeam('ready'));
+  await retry;
+  assert.equal(panel.capabilities.team.status, 'missing');
+  assert.equal(calls.length,2);
 });

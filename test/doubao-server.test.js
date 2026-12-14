@@ -2507,3 +2507,135 @@ test('16 MiB of attachments take priority over previews without losing layer met
   const context = await mcp.callTool({ name: 'figma_context', arguments: {} });
   assert.deepEqual(JSON.parse(context.content[0].text).nodes, nodes.map(({ previewDataUrl, ...node }) => node));
 });
+
+async function enterpriseSyncFixture(t, discoverTeam) {
+  const f = await fixture(t, { discoverTeam });
+  const native = { name: 'demo', version: '0.3.4', skills: { card: 'a'.repeat(64) },
+    updates: { anchor: 'card', ids: { card: '123' }, publicKey: 'b'.repeat(64) } };
+  const header = teamHeader('demo');
+  const policy = { enterpriseOnly: true, skillPackage: 'demo', configRevision: 1, native };
+  const caps = await (await f.request('/team-plugin/config', policy, header)).json();
+  return { ...f, caps, header, sync: () => f.request('/team-plugin/sync', {}, header) };
+}
+
+test('explicit team sync is scoped and uses a separate empty session before considering a greeting', async t => {
+  let ready = false;
+  const { request, caps, header, sync, fake, b } = await enterpriseSyncFixture(t, async () =>
+    ready ? {status:'ready', packages:[{source:'native',version:'0.3.4',skills:[{name:'card',verified:true,available:true}]}]}
+      : {status:'missing',packages:[]});
+  assert.equal(caps.teamSyncProtocol, 1);
+  assert.equal((await b.capabilities()).teamSyncProtocol, undefined);
+  assert.equal((await request('/team-plugin/sync', {}, {...header, Authorization:'Bearer wrong'})).status, 401);
+  assert.equal((await request('/team-plugin/sync', {}, teamHeader('other'))).status, 404);
+  assert.equal((await request('/team-plugin/sync', {prompt:'custom'}, header)).status, 400);
+  await request('/refresh', {}, header);
+  assert.equal(fake.prompts.length, 0);
+  const chat = b.store.create(), before = b.store.list();
+  fake.onRegister = ({process, mcpServers}) => {
+    assert.notEqual(process, b.client);
+    assert.deepEqual(mcpServers, []);
+    ready = true;
+  };
+  const result = await (await sync()).json();
+  assert.equal(result.team.status, 'ready');
+  assert.equal(fake.prompts.length, 0);
+  assert.equal(fake.registrations.at(-1).process.closed, true);
+  assert.equal(b.client.closed, undefined);
+  assert.deepEqual(b.store.list(), before);
+  assert.equal(chat.events.length, 0);
+});
+
+test('team sync never prompts for blocked, disabled or conflicting installations', async t => {
+  let issue = 'permission';
+  const { sync, fake } = await enterpriseSyncFixture(t, async () => ({status:'unavailable', issue, packages:[]}));
+  for (issue of ['permission','source_conflict','disabled','local_access']) {
+    const result = await (await sync()).json();
+    assert.equal(result.team.issue, issue);
+  }
+  assert.equal(fake.prompts.length, 0);
+});
+
+test('a team sync in progress rejects duplicates and stops when the panel disconnects', async t => {
+  const { sync, fake, url, root, header } = await enterpriseSyncFixture(t, async () => ({status:'missing',packages:[]}));
+  const controller = new AbortController();
+  const token = await fs.readFile(path.join(root,'pairing-token'),'utf8');
+  const pending = fetch(url+'/team-plugin/sync', {method:'POST',body:'{}',signal:controller.signal,
+    headers:{...header,Authorization:'Bearer '+token}}).catch(e => e.name);
+  await until(() => fake.registrations.length === 2);
+  assert.equal((await sync()).status,409);
+  controller.abort();
+  assert.equal(await pending,'AbortError');
+  await until(() => fake.registrations[1].process.closed);
+  assert.equal(fake.prompts.length,0);
+});
+
+test('the greeting triggers discovery but only verified enterprise files complete team sync', async t => {
+  const { syncTeamSkills } = await import('../bridge/doubao-team-sync.js');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-sync-'));
+  t.after(() => fs.rm(root, {recursive:true, force:true}));
+  const cwd = path.join(root, 'agent_mode/1234/workspace');
+  const text = '---\nname: card\ndescription: Example\n---\n';
+  const hash = createHash('sha256').update('SKILL.md\0').update(createHash('sha256').update(text).digest()).digest('hex');
+  const catalog = { name:'demo', version:'0.3.4', skills:{card:hash},
+    updates:{ anchor:'card', ids:{card:'123'}, publicKey:'b'.repeat(64) } };
+  const readTeam = async () => ({...await discoverTeamPackage('1234', [], root, 'demo', catalog), nativeUpdates:true});
+  const fake = new FakeACP(), client = fake.createClient({});
+  let elapsed = 0;
+  const wait = async ms => {
+    elapsed += ms;
+    if (!fake.prompts.length) return;
+    if (elapsed === 7000) {
+      const folder = path.join(cwd,'.skills/card');
+      await fs.mkdir(folder,{recursive:true});
+      await fs.writeFile(path.join(folder,'SKILL.md'),text);
+      assert.equal((await readTeam()).status, 'unavailable');
+      client.emit('request', {id:1, method:'session/request_permission'});
+    } else if (elapsed === 9000) {
+      const state = path.join(root,'sandbox_envs_dir/.state');
+      await fs.mkdir(state,{recursive:true});
+      const skills = [{ id:'123', name:'card', status:'READY', skill_source_type:'ENTERPRISE' }];
+      await fs.writeFile(path.join(state,'Preferences'),JSON.stringify({saman:{user_agent_workspace:{
+        remote_skill_install_info_v2:{[cwd]:{skills}},
+      }}}));
+    }
+  };
+  await syncTeamSkills({client,cwd,readTeam,wait,checkAccount:async()=>assert.equal(elapsed,5000),
+    signal:new AbortController().signal});
+  assert.equal((await readTeam()).status,'ready');
+  assert.equal(elapsed,9000);
+  assert.equal(fake.registrations.length,1);
+  assert.deepEqual(fake.registrations[0].mcpServers,[]);
+  assert.equal(fake.prompts.length,1);
+  assert.equal(fake.prompts[0].id,fake.registrations[0].sessionId);
+  assert.equal(fake.prompts[0].text,'你好');
+  assert.equal(fake.prompts[0].blocks,undefined);
+  assert.equal(fake.responses[0].result.outcome.outcome,'cancelled');
+  assert.equal(fake.pending.size,0);
+  assert.equal(client.closed,true);
+});
+
+test('team sync rechecks the account, respects ongoing downloads and never retries a greeting', async () => {
+  const { syncTeamSkills } = await import('../bridge/doubao-team-sync.js');
+  for (const mode of ['account_changed','syncing','transient_sync','timeout','failed','late_ready']) {
+    const fake = new FakeACP(), client = fake.createClient({});
+    let elapsed = 0;
+    if (mode === 'failed') fake.onPrompt = async () => { throw Error('private detail'); };
+    const run = syncTeamSkills({client, cwd:'test', signal:new AbortController().signal,
+      wait: async ms => { elapsed += ms; },
+      checkAccount: async () => { if (mode === 'account_changed') throw Error('account_changed'); },
+      readTeam: async () => {
+        const syncing = mode === 'syncing' || (mode === 'transient_sync' && elapsed === 3000);
+        return { nativeUpdates:true, packages:[],
+          status: syncing ? 'unavailable' : mode === 'late_ready' && elapsed >= 5000 ? 'ready' : 'missing',
+          issue: syncing ? 'syncing' : undefined };
+      },
+    });
+    if (mode === 'account_changed') await assert.rejects(run,/account_changed/);
+    else if (mode === 'failed') await assert.rejects(run,/同步会话/);
+    else await run;
+    assert.equal(fake.prompts.length, ['failed','timeout'].includes(mode) ? 1 : 0);
+    if (mode === 'late_ready') assert.equal(elapsed,5000);
+    if (['timeout','syncing','transient_sync'].includes(mode)) assert.equal(elapsed,40000);
+    assert.equal(client.closed,true);
+  }
+});

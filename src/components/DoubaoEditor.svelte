@@ -1,7 +1,7 @@
 <script lang="ts">
   import { icon } from '../v7-icons.js';
 
-  let { draft, selected, submit, slash, picker, dismiss, disabled } = $props();
+  let { draft, selected, submit, slash, picker, dismiss, disabled, hasSkills } = $props();
   let node: HTMLDivElement;
   let composing = false, caret: Range | null = null, prefix: Range | null = null;
 
@@ -18,9 +18,11 @@
   // Only restore from the model on a draft change or when a send clears it.
   // Rewriting the DOM while the IME owns it would reset composition and the caret.
   let current: any;
+  let lastExample = '';
   $effect(() => {
     if (current !== draft || (!draft?.skill && !draft?.prompt && node.textContent)) {
       current = draft;
+      lastExample = '';
       prefix = caret = null;
       const text = draft?.prompt || '';
       node.replaceChildren(text);
@@ -66,11 +68,30 @@
     const start = caret?.startContainer;
     const before = start?.nodeType === Node.TEXT_NODE && caret?.collapsed ? start.textContent!.slice(0, caret.startOffset) : '';
     const match = before.match(/(?:^|\s)\/([^\s]*)$/);
-    if (match && caret) {
+    if (hasSkills && match && caret) {
       prefix = caret.cloneRange();
       prefix.setStart(caret.startContainer, caret.startOffset - match[1].length - 1);
       slash(match[1]);
     } else if (prefix) { prefix = null; slash(null); }
+  }
+
+  export function suggest(text: string) {
+    if (disabled || composing || !draft) return;
+    prefix = null;
+    node.focus();
+    const selection = window.getSelection();
+    selection?.selectAllChildren(node);
+    // A second example may replace our own untouched suggestion, never the user's draft.
+    const replace = !draft.skill && draft.prompt === lastExample;
+    if (!replace) selection?.collapseToEnd();
+    const addition = !replace && draft.prompt.trim() ? ' ' + text : text;
+    if (!document.execCommand('insertText', false, addition)) {
+      if (replace) node.replaceChildren(text);
+      else node.append(addition);
+      selection?.collapse(node, node.childNodes.length);
+      read();
+    }
+    lastExample = text;
   }
 
   export function insert(item: any) {
@@ -117,7 +138,7 @@
 <svelte:document onselectionchange={remember} />
 <div id="prompt-editor" class="vd-editor" class:is-empty={!draft?.skill && !draft?.prompt?.trim()} bind:this={node}
   contenteditable={disabled ? 'false' : 'true'} role="textbox" tabindex="0" aria-label="设计需求" aria-multiline="true"
-  data-placeholder="描述你的设计需求，或键入 / 选择技能…" onkeydown={keydown} oninput={input}
+  data-placeholder={hasSkills ? '描述你的设计需求，或键入 / 选择技能…' : '描述你的设计需求…'} onkeydown={keydown} oninput={input}
   oncompositionstart={() => composing = true} oncompositionend={() => { composing = false; input(); }}
   onpaste={e => { e.preventDefault(); document.execCommand('insertText', false, e.clipboardData?.getData('text/plain') || ''); }}
   ondrop={e => e.preventDefault()}></div>

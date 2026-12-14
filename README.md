@@ -10,9 +10,9 @@ Ask Doubao Work about a selection in Figma Desktop, edit native layers, or expor
 
 You'll need an Apple Silicon Mac or Windows x64 computer, [Figma Desktop](https://www.figma.com/downloads/), and a signed-in Doubao Work account on the same computer. The standard connector needs [Node.js](https://nodejs.org/en/download) 20+ with npm. The organization setup flow uses the matching [first-use archive](https://github.com/aj14n/vizzie-deskmate/releases/latest) with its own runtime.
 
-Organization plugins are available to members granted access by their administrator. This repository provides source code. The administrator includes the verification policy in the organization plugin. Doubao Work delivers enterprise skills separately.
+Organization plugins are available to members granted access by their administrator. This repository provides source code. The administrator includes the verification policy in the organization plugin. Team skills are optional. To use them, search for the plugin shown in your organization panel under **插件·技能** in the Doubao Work sidebar and install it before starting a new task.
 
-1. Open **Vizzie Deskmate** in a Figma design file you can edit. Click **复制准备指令** (Copy setup instructions).
+1. Open **Vizzie Deskmate** in a Figma design file you can edit. Click **复制安装指令** (Copy setup instructions).
 2. Paste the instructions into a new Doubao Work conversation and send once. Complete any sign-in and system permission prompts. Keep the plugin open. It connects automatically.
 
 **Try a read-only request.** Select one rectangle and ask “What are the name, width and height of the selected layer? Leave the file unchanged.” Compare the result with the design panel. No team skill is required.
@@ -60,9 +60,9 @@ The connector requires a file key and page ID for canvas requests. The developme
 
 准备一台 Apple 芯片 Mac 或 Windows x64 电脑，在同一台电脑上安装 [Figma 桌面版](https://www.figma.com/downloads/)并登录豆包工作。标准连接器需要 [Node.js](https://nodejs.org/en/download) 20 或更高版本及 npm。组织版初装指令会让 Agent 下载[对应平台的通用准备包](https://github.com/aj14n/vizzie-deskmate/releases/latest)，其中已含运行环境。
 
-组织版插件仅对管理员授权的成员可见。管理员在组织版中加入校验配置，连接授权后自动同步到本机。企业技能由豆包工作独立分发。
+组织版插件仅对管理员授权的成员可见。管理员在组织版中加入校验配置，连接授权后自动同步到本机。团队知识包可选。如需团队技能，先在豆包工作左侧「插件·技能」中搜索并安装组织版面板提示的插件。
 
-1. 在可编辑的 Figma 设计文件里打开「设计同桌」，点击 **复制准备指令**。
+1. 在可编辑的 Figma 设计文件里打开「设计同桌」，点击 **复制安装指令**。
 2. 在豆包工作中新建对话，粘贴并发送一次。按提示完成登录或系统授权，保持插件打开。准备完成后会自动连接并进入首页。
 
 **先试一个只读任务。** 选中一个矩形，输入「告诉我选中图层的名称、宽度和高度，保持文件不变。」对照 Figma 属性面板核对结果。这个示例无需团队技能。

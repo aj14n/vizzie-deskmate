@@ -139,6 +139,9 @@ test('Figma release numbers are scoped to the numbered team panel', () => {
   const { panel } = artifact(html);
   const config = { skillPackage: 'example.skill', enterpriseOnly: true };
   const numbered = teamPanel(panel, config, 12);
+  const named = teamPanel(panel, config, 12, 'Demo "Tools" & <Beta>')['index.html'].toString();
+  assert.ok(named.includes('name="vizzie-team-plugin" content="Demo &quot;Tools&quot; &amp; &lt;Beta>"'));
+  assert.ok(!numbered['index.html'].includes('vizzie-team-plugin'));
   assert.match(numbered['index.html'].toString(), /<head><meta name="vizzie-panel-version" content="Ver\.12" \/>/);
   assert.equal(panel['index.html'].toString(), html);
   assert.ok(!teamPanel(panel, config)['index.html'].includes('vizzie-panel-version'));
@@ -224,6 +227,8 @@ test('organization builds require a public verification policy and keep it out o
   assert.match(text, /缺失.*不符.*停止/);
   assert.equal(text.split('--setup-challenge ' + createHash('sha256').update(setup.verifier).digest('hex') + ' --panel-config').length, 3);
   assert.match(text, /knowledge\.phase 为 pending/);
+  assert.match(text, /知识包为可选功能/);
+  assert.doesNotMatch(text, /提醒我.*启用团队插件/);
   assert.match(text, /approved 为 true/);
   assert.match(text, /--panel-config/);
   for (const secret of [setup.verifier, team.skillPackage, native.updates.publicKey, '--skill-package', '--skill-version']) {

@@ -7,7 +7,17 @@ import JSZip from 'jszip';
 import { discoverTeamPackage } from '../bridge/doubao-discovery.js';
 import { discoverManagedTeam, teamPackageManager, teamPaths } from '../bridge/doubao-team-package.js';
 import { skillVisuals } from '../bridge/doubao-skill-visuals.js';
-import { panelSkills } from '../src/v7-catalog.js';
+import { panelSkills, featuredSkills } from '../src/v7-catalog.js';
+
+test('quick start shows examples until there are visible, usable plugin skills', () => {
+  const item = { scope: 'plugin', ready: true, order: 5 };
+  const unavailable = [{ ...item, ready: false }, { ...item, visibility: 'hidden' }, { ...item, scope: 'other' }];
+  assert.deepEqual(featuredSkills([]), []);
+  assert.deepEqual(featuredSkills(unavailable), []);
+  const featured = { ...item, visibility: 'featured', order: 9 };
+  const sorted = [1, 2, 3, 4].map(order => ({...item, order}));
+  assert.deepEqual(featuredSkills([...unavailable, ...sorted.slice().reverse(), featured]), [featured, ...sorted.slice(0, 3)]);
+});
 
 const header = `---
 name: check

@@ -23,7 +23,7 @@ export function preparationInstruction({ team, setup }) {
   return [
     '请在这台电脑上自动安装或更新 Figma「设计同桌」连接器。保留原有配对、会话和作品，不降级。需要我登录、扫码或授权时再暂停，完成后继续。',
     ...(DEV_SETUP ? [DEV_SETUP.instructions, DEV_SETUP.command + args.join(' ')] : publishedSetup(config, args)),
-    ...(DEV_SETUP?.native || config?.enterpriseOnly ? ['团队技能由豆包工作同步，不另装技能。knowledge.phase 为 pending 表示等待 Figma 连接后检查。若仍未就绪，提醒我在豆包工作「插件 · 技能」中启用团队插件，再新建工作任务并刷新。']
+    ...(DEV_SETUP?.native || config?.enterpriseOnly ? ['团队知识包为可选功能，由豆包工作同步，不另装技能。knowledge.phase 为 pending 表示等待 Figma 连接后检查，不影响连接器安装成功。无需等待团队技能就绪，可在设计同桌「全部技能」中查看同步状态。']
       : config ? ['团队知识包需要完整安装。若尚未就绪，可从 ' + config.installUrl + ' 登录并安装完整 Plugin，再运行上面的命令复查。'] : []),
     '仅根据安装器 JSON 回执报告结果。approved 为 true 时提醒我回到 Figma 等待自动连接。失败时说明原因和下一步。勿读取或输出本机令牌、登录凭据和聊天内容。',
   ].join('\n');
