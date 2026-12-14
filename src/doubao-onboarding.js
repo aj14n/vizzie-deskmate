@@ -6,14 +6,17 @@ import { bytesToHex } from '@noble/hashes/utils';
 import { bootstrapFiles } from './doubao-bootstrap.js';
 import { VERSION } from '../bridge/doubao-version.js';
 
-// The instruction is visible to the Agent. Only the plugin retains the random verifier.
+// Keep the verifier across delayed QR retries. The connector's separate single-use
+// approval still expires ten minutes after the installer verifies the login.
 export function createSetup() {
-  return { verifier: bytesToHex(crypto.getRandomValues(new Uint8Array(32))), expiresAt: Date.now() + 30 * 60_000 };
+  return { verifier: bytesToHex(crypto.getRandomValues(new Uint8Array(32))), expiresAt: Date.now() + 24 * 60 * 60_000 };
 }
 
 export function validSetup(setup) {
   return /^[0-9a-f]{64}$/.test(setup?.verifier) && Number.isSafeInteger(setup.expiresAt) && setup.expiresAt > Date.now();
 }
+
+const setupReceipt = '错过扫码后，如果我要求重发二维码或重试，请重新执行完整安装命令。仅当本次安装器 JSON 回执 approved 为 true 时，才报告安装完成，并提醒我在 10 分钟内回到 Figma 等待自动连接。连接状态以插件为准。';
 
 function quickSetup(challenge, platform) {
   const windows = /^Win/i.test(platform);
@@ -28,7 +31,8 @@ function quickSetup(challenge, platform) {
     `请在本机${windows ? ' PowerShell ' : '终端'}原样执行以下一条命令，安装或更新 Figma「设计同桌」连接器。脚本会检查环境、校验安装包并按需安装豆包 CLI，请等待执行结束。`,
     command,
     '如需登录，提醒我用飞书或豆包 App 扫码，在手机上确认后会自动继续。勿在对话中展示二维码、凭据或聊天内容。',
-    '仅当回执 approved 为 true 时请我回到 Figma，知识包为可选功能，knowledge.phase 为 pending 无需等待。失败时停止并说明原因，勿跳过校验。',
+    setupReceipt,
+    '知识包为可选功能，knowledge.phase 为 pending 无需等待。失败时停止并说明原因，勿跳过校验。',
   ].join('\n');
 }
 
@@ -45,7 +49,8 @@ export function preparationInstruction({ team, setup, platform = globalThis.navi
     ...(DEV_SETUP ? [DEV_SETUP.instructions, DEV_SETUP.command + args.join(' ')] : publishedSetup(config, args)),
     ...(DEV_SETUP?.native || config?.enterpriseOnly ? ['团队技能由豆包工作同步，不另装技能。knowledge.phase 为 pending 表示等待 Figma 连接后检查。若仍未就绪，提醒我在豆包工作「插件 · 技能」中启用团队插件，再新建工作任务并刷新。']
       : config ? ['团队知识包需要完整安装。若尚未就绪，可从 ' + config.installUrl + ' 登录并安装完整 Plugin，再运行上面的命令复查。'] : []),
-    '仅根据安装器 JSON 回执报告结果。approved 为 true 时提醒我回到 Figma 等待自动连接。失败时说明原因和下一步。勿读取或输出本机令牌、登录凭据和聊天内容。',
+    setupReceipt,
+    '失败时说明原因和下一步。勿读取或输出本机令牌、登录凭据和聊天内容。',
   ].join('\n');
 }
 

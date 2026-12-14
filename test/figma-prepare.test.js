@@ -228,7 +228,8 @@ test('organization builds require a public verification policy and keep it out o
     assert.match(text, /知识包为可选功能/);
     assert.match(text, /飞书或豆包 App 扫码.*手机上确认/);
     assert.doesNotMatch(text, /提醒我.*启用团队插件/);
-    assert.match(text, /approved 为 true/);
+    assert.match(text, /错过扫码.*重新执行完整安装命令/);
+    assert.match(text, /本次安装器 JSON 回执 approved 为 true.*10 分钟内回到 Figma/);
     for (const secret of [setup.verifier, team.skillPackage, native.updates.publicKey, '--skill-package', '--skill-version']) {
       assert.ok(!text.includes(secret));
     }

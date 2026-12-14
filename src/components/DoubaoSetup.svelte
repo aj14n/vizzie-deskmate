@@ -94,7 +94,7 @@
             <textarea readonly bind:this={field} aria-label="准备指令" onclick={e => e.currentTarget.select()}
               oncopy={() => setTimeout(() => manual = '', 0)} value={manual}></textarea>
           {:else if expired}
-            <p role="alert">请复制新指令，再发给豆包工作。</p>
+            <p role="alert">即使豆包工作已提示安装完成，也请发送新指令以重新授权。无需卸载。</p>
           {/if}
         </li>
         <li aria-current={waiting && !manual ? 'step' : undefined} class:delayed={syncDelayed}>

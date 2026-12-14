@@ -24,6 +24,7 @@ import { saveAsset } from '../bridge/doubao-assets.js';
 import { DoubaoStore } from '../bridge/doubao-store.js';
 import { acquireMaintenance } from '../scripts/doubao-service.js';
 import { releaseFeed } from '../src/doubao-updates.js';
+import { claimSetup, createSetup } from '../src/doubao-onboarding.js';
 
 test('the service starts through a directory alias and checks its own pairing data', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-alias-'));
@@ -2330,6 +2331,23 @@ test('renaming a chat persists its title without changing its event cursor', asy
   assert.equal(row.title, '新的方案');
   assert.equal(row.renamed, true);
   assert.equal(row.seq, chat.seq);
+});
+
+test('a delayed QR retry can authorize the original panel again after a missed grant', async t => {
+  const { request, url } = await fixture(t);
+  const setup = createSetup();
+  const challenge = createHash('sha256').update(setup.verifier).digest('hex');
+  let now = Date.now() + 45 * 60_000;
+  t.mock.method(Date, 'now', () => now);
+  const approve = () => request('/setup/approve', { challenge });
+  assert.equal((await approve()).status, 200);
+  now += 10 * 60_000;
+  assert.equal(await claimSetup(url, setup), undefined);
+  assert.equal((await approve()).status, 200);
+  const token = await claimSetup(url, setup);
+  assert.ok(token);
+  assert.equal((await request('/chats', undefined, { Authorization: 'Bearer ' + token })).status, 200);
+  assert.equal(await claimSetup(url, setup), undefined);
 });
 
 test('Agent setup requires installer approval and the original plugin verifier, expires and is single-use', async t => {
