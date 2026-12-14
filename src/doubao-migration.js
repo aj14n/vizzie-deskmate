@@ -1,8 +1,9 @@
 import JSZip from 'jszip';
+import { isVersion } from './doubao-updates.js';
 import { migrationFiles, launchers } from 'virtual:doubao-migration-files';
 
 export async function downloadMigrationHelper(version, {selectArchive = false} = {}) {
-  if (!/^(0|[1-9]\d{0,8})(\.(0|[1-9]\d{0,8})){2}$/.test(version)) throw Error('请刷新后重新获取更新助手。');
+  if (version !== 'latest' && !isVersion(version)) throw Error('请刷新后重新获取更新助手。');
   const windows = /Windows/i.test(navigator.userAgent);
   const filename = windows ? '更新设计同桌连接器.cmd' : '更新设计同桌连接器.command';
   const archive = new JSZip();

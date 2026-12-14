@@ -477,7 +477,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       team = { status: 'unavailable', packages: [], issue: 'account_unavailable', message: error.message };
     }
     const permissionOptions = nativePermissionOption()?.options || [];
-    return { version: VERSION, connected: healthy, models: catalog, preferred, permissionOptions, teamSkillProtocol: 1, teamConfigProtocol: 1, team,
+    return { version: VERSION, connected: healthy, models: catalog, preferred, permissionOptions, releaseManifestProtocol: 1, teamSkillProtocol: 1, teamConfigProtocol: 1, team,
       ...(managed && !team.issue ? { teamUpdateProtocol: 1, teamUpdate: knowledge.status() } : {}),
       canvas: { protocol: CANVAS_PROTOCOL, backgroundWrites: false, message: '关闭 Figma 插件后画布工具尚不可用。' } };
   }

@@ -23,7 +23,7 @@ New chats can default to **全部允许** (Allow all) when supported. For a firs
 
 The plugin talks to a local connector on `localhost:4322` over HTTP and WebSocket. The connector uses ACP to run Doubao Work sessions and MCP to handle canvas operations. Requests can include selected text, layer metadata, previews and attachments. Doubao Work may process this data online. Use files you are allowed to share with the agent.
 
-Check **连接设置** for connector updates. Manual updates are the default. Enable **空闲时自动更新连接器** to install stable releases while the panel is open and idle. Updates wait for active tasks. If activation fails, the installer attempts to restore the previous version. After reconnecting, check your chat and canvas before retrying. Figma plugin updates are distributed separately.
+In **连接设置**, the Figma plugin badge shows its organization release number (`Ver.N`) and the connector badge shows the detected local version. Check the connector card for updates. If prompted, download, unzip and run the one-time update helper to upgrade an older connector without pairing again. Manual updates are the default. Enable **空闲时自动更新连接器** to install stable releases while the panel is open and idle. Updates wait for active tasks. If activation fails, the installer attempts to restore the previous version. After reconnecting, check your chat and canvas before retrying. Figma plugin updates are distributed separately.
 
 <a id="dev-en"></a>
 
@@ -73,7 +73,7 @@ The connector requires a file key and page ID for canvas requests. The developme
 
 插件通过 `localhost:4322` 与本机连接器通信。连接器通过 ACP 管理豆包工作会话，通过 MCP 处理画布操作。请求可能包含选区文字、图层属性、预览和附件。豆包工作可能在线处理这些内容，请只使用允许交给 Agent 的文件。
 
-在「连接设置」查看连接器更新。默认手动更新。开启「空闲时自动更新连接器」后，面板打开且空闲时会安装新的正式版。更新会等待进行中的任务结束。新版本启动失败时，安装程序会尝试恢复上一版。重连后先检查对话和画布结果，再决定是否重试。Figma 插件单独更新。
+在「连接设置」分别查看 Figma 插件发布序号（`Ver.N`）和本机连接器版本。在连接器卡片中检查更新。旧版用户如看到「下载一次性更新助手」，请下载、解压并运行助手，无需重新配对。默认手动更新。开启「空闲时自动更新连接器」后，面板打开且空闲时会安装新的正式版。更新会等待进行中的任务结束。新版本启动失败时，安装程序会尝试恢复上一版。重连后先检查对话和画布结果，再决定是否重试。Figma 插件单独更新。
 
 <a id="dev-zh"></a>
 

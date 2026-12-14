@@ -2138,16 +2138,22 @@ test('paired release lookup is independent from design tasks and reads only the 
   const assetUrl='https://github.com/aj14n/vizzie-deskmate/releases/download/v'+version+'/'+name;
   const fetchLocal=globalThis.fetch;
   let calls=0;
-  let upstream=()=>Response.json({draft:false,prerelease:false,tag_name:'v'+version,target_commitish:commit,
-    assets:[{name,state:'uploaded',digest:'sha256:'+sha256,size,browser_download_url:assetUrl}]});
+  const tagged=assetUrl.replace(name,'vizzie-release.json');
+  let upstream=()=>Response.redirect(tagged);
   t.mock.method(globalThis,'fetch',async (target,options)=>{
     if(target.startsWith(url+'/'))return fetchLocal(target,options);
     calls++;
+    if(target===tagged)return Response.json({version,commit,sha256,size});
+    if(target===assetUrl){
+      assert.equal(options.method,'HEAD');
+      return new Response(null,{headers:{'content-length':String(size)}});
+    }
     assert.equal(target,releaseFeed);
     assert.equal(options.credentials,'omit');
     assert.equal(options.headers,undefined);
     return upstream();
   });
+  assert.equal((await (await request('/capabilities')).json()).releaseManifestProtocol,1);
   assert.equal((await fetch(url+'/connector-release')).status,401);
   assert.equal((await request('/connector-release',{})).status,405);
   assert.equal((await request('/connector-release?url=https://example.test/')).status,400);
@@ -2159,7 +2165,7 @@ test('paired release lookup is independent from design tasks and reads only the 
   const failed=await request('/connector-release');
   assert.equal(failed.status,503);
   assert.doesNotMatch(await failed.text(),/provider diagnostic/);
-  assert.equal(calls,3);
+  assert.equal(calls,5);
   assert.equal(b.store.list().length,0);
 });
 

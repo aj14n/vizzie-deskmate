@@ -21,7 +21,7 @@
   import { claimSetup, validSetup } from '../doubao-onboarding.js';
   import { updateFeedback, updateIssue } from './connector-update-feedback.js';
   import { downloadMigrationHelper } from '../doubao-migration.js';
-  import { fetchCatalog, hasNewerRelease, parseConnectorCatalog, releaseFeed } from '../doubao-updates.js';
+  import { hasNewerRelease, parseConnectorCatalog } from '../doubao-updates.js';
   import { applySkillMinimum, readTeamConfig } from '../doubao-team-config.js';
   import { PLUGIN_ID, CONNECTOR_PORT } from '../doubao-plugin-config.js';
 
@@ -123,7 +123,7 @@
   const copiedUpdateHelp = '已复制，发给豆包工作 Agent 修复';
   let catalogMessage = $state(''), storageOpened = $state(false);
   let updateRead: Promise<boolean | undefined> | undefined, updateRevision = 0;
-  let installed = $state({ connector: '' });
+  let installed = $state({ connector: '', manifest: false });
   let releaseError = $state(false), checkingReleases = $state(false);
   let checkedAt = 0, inventoryRevision = 0, readingInventory = 0;
   let awaitingService = false;
@@ -137,7 +137,8 @@
   const targetReached = $derived(!!connectorUpdate.version && (installed.connector === connectorUpdate.version || hasNewerRelease(connectorUpdate.version, installed.connector)));
   const verifyingUpdate = $derived(connectorUpdate.phase === 'done' && !connected && connection !== 'incompatible');
   const updateIncomplete = $derived(connectorUpdate.phase === 'done' && connected && !targetReached);
-  const offlineWithoutCatalog = $derived(!!token && releaseError && (connection === 'offline' || connection === 'reconnecting'));
+  const needsMigration = $derived(!!token && !!installed.connector && !installed.manifest && !connectorAhead);
+  const offlineWithoutCatalog = $derived(!!token && !releases.connector && (connection === 'offline' || connection === 'reconnecting'));
   const recoveryVersion = $derived(releases.connector?.version);
   const failure = $derived.by(() => {
     if (updating) return null;
@@ -149,7 +150,7 @@
   const feedback = $derived(failure && updateFeedback(failure, hasUpdateDestination));
   const assistantFallback = $derived(token && recoveryVersion && !feedback &&
     (recoveryNeeded || !updating && connection === 'offline'));
-  const hasUpdate = $derived(recoveryNeeded || !!feedback || updating || verifyingUpdate || updateIncomplete || connection === 'incompatible' || !!availableUpdate);
+  const hasUpdate = $derived(needsMigration || recoveryNeeded || !!feedback || updating || verifyingUpdate || updateIncomplete || connection === 'incompatible' || !!availableUpdate);
   let minimized = $state(false), resizingPanel = $state(false);
   let addingFiles = $state(false), sending = $state(false), openingChat = $state(''), creatingChat = $state(false);
   let sendingPermission = $state(''), stopping = $state(false), awayFromLatest = $state(false);
@@ -675,7 +676,7 @@
           statusUnavailableSince = 0;
           recoveryNeeded = false;
           clearVerifiedRecovery(installed.connector);
-          if (migrationTarget && (installed.connector === migrationTarget || hasNewerRelease(migrationTarget, installed.connector))) {
+          if (migrationTarget && reachedVersion(migrationTarget, installed.connector)) {
             migrationTarget = '';
             migrationHint = '';
           }
@@ -728,7 +729,16 @@
 
   function recordInstalled(next: any) {
     if (updater === 'legacy' && next.version !== installed.connector) updater = 'unknown';
-    installed = { connector: next.version || '' };
+    const manifest = next.releaseManifestProtocol === 1;
+    const changed = manifest !== installed.manifest || next.version !== installed.connector;
+    installed = { connector: next.version || '', manifest };
+    if (changed) {
+      catalogRequest?.abort();
+      catalogPairing = undefined;
+      releases = {};
+      reviewedCatalog = releaseError = false;
+      if (manifest) void checkReleases();
+    }
   }
 
   async function syncInstalled(reloadTeam = false) {
@@ -826,9 +836,14 @@
     actionIssue = issue;
   }
 
+  function reachedVersion(target: string, version: string) {
+    if (target === 'latest') return installed.manifest;
+    return version === target || hasNewerRelease(target, version);
+  }
+
   function clearVerifiedRecovery(version: string, statusVerified = false) {
     const reached = (scope?: RecoveryScope) => scope?.pairing === token && (scope.version
-      ? version === scope.version || hasNewerRelease(scope.version, version)
+      ? reachedVersion(scope.version, version)
       : scope.offline || scope.receiptError && statusVerified);
     if (reached(repairFor)) {
       repairFor = undefined;
@@ -854,7 +869,7 @@
       try {
         const status = await api('/connector-update', undefined, AbortSignal.timeout(syncReadTimeout));
         if (!current()) return;
-        const legacy = status?.updateProtocol !== 2;
+        const legacy = needsMigration || status?.updateProtocol !== 2;
         // Observe an older updater's active job before offering migration.
         const next: UpdateStatus = legacy && !['preparing', 'waiting', 'installing'].includes(status?.phase)
           ? { phase: 'idle' } : decodeUpdate(status);
@@ -1041,6 +1056,15 @@
     } finally { actionBusy = false; }
   }
 
+  async function migrateLegacy() {
+    const pairing = token;
+    if (!needsMigration || updating || downloadingHelper) return;
+    const fresh = await readConnectorUpdate();
+    if (disposed || token !== pairing || !needsMigration || updating || downloadingHelper) return;
+    if (!fresh) return setLocalIssue('repair', 'latest');
+    await useMigrationHelper('latest');
+  }
+
   async function useMigrationHelper(version: string, selectArchive = false) {
     if (downloadingHelper) return;
     const pairing = token;
@@ -1065,6 +1089,8 @@
   }
 
   async function checkReleases(force = false) {
+    // Older connectors call the REST API even for a local catalog query.
+    if (!token || !installed.manifest) return;
     const pairing = token, now = Date.now();
     if (catalogPairing === pairing && (checkingReleases || now - checkedAt < (force ? updateRetryInterval : updateInterval))) return;
     catalogRequest?.abort();
@@ -1074,18 +1100,9 @@
     checkingReleases = true;
     checkedAt = now;
     const current = () => !disposed && token === pairing && catalogRequest === controller && !controller.signal.aborted;
-    let timeout = setTimeout(() => controller.abort(), syncReadTimeout);
+    const timeout = setTimeout(() => controller.abort(), 12000);
     try {
-      let catalog;
-      try {
-        catalog = await fetchCatalog(releaseFeed, controller.signal);
-      } catch (e: any) {
-        if (!current() || !pairing || e?.code !== 'rate_limited') throw e;
-        // Allow the connector's own ten-second release check to complete.
-        clearTimeout(timeout);
-        timeout = setTimeout(() => controller.abort(), 12000);
-        catalog = parseConnectorCatalog(await api('/connector-release', undefined, controller.signal));
-      }
+      const catalog = parseConnectorCatalog(await api('/connector-release', undefined, controller.signal));
       if (!current()) return;
       releases = catalog;
       releaseError = false;
@@ -1093,7 +1110,7 @@
       catalogMessage = '';
       return true;
     } catch {
-      if (!disposed && token === pairing && catalogRequest === controller) {
+      if (!disposed && installed.manifest && token === pairing && catalogRequest === controller) {
         releases = {};
         releaseError = true;
         reviewedCatalog = false;
@@ -1335,12 +1352,11 @@
       migrationTarget = '';
       statusUnavailableSince = 0;
       recoveryNeeded = false;
-      installed = { connector: '' };
+      installed = { connector: '', manifest: false };
     }
     token = value;
     save();
     await connect(true);
-    void checkReleases();
   }
 
   function remainingInputBytes(files: Attachment[]) {
@@ -1522,7 +1538,6 @@
       chatId = m.config.chatId || '';
       if (token) {
         void connect();
-        void checkReleases();
       }
       else {
         connection = 'unpaired';
@@ -1713,6 +1728,10 @@
     socket = null;
     detectedVersion = installed.connector;
     token = chatId = error = '';
+    catalogRequest?.abort();
+    installed = { connector: '', manifest: false };
+    releases = {};
+    reviewedCatalog = releaseError = false;
     setupExpired = false;
     capabilities = null;
     chats = [];
@@ -1823,6 +1842,8 @@
                   onclick={() => recoverUpdate(copyMessage === copiedUpdateHelp ? 'agent' : 'copy', feedback!.issue)}>{copyMessage === copiedUpdateHelp ? '打开豆包工作' : '复制修复指令'}</button>
               {/if}
             </div>
+          {:else if needsMigration && !updating && !migrationTarget}
+            <button type="button" class="secondary" disabled={downloadingHelper} onclick={migrateLegacy}>下载一次性更新助手</button>
           {:else if recoveryNeeded}
             <p role="status">暂时连不上更新程序，正在重试。</p>
             <button type="button" class="secondary" disabled={actionBusy}
@@ -2039,7 +2060,7 @@
   </div>
 
   {#if view === 'setup'}
-    <DoubaoSetup bind:canvas={setupCanvas} team={teamConfig} connector={releases.connector} {setup} {saveSetup}
+    <DoubaoSetup bind:canvas={setupCanvas} team={teamConfig} {setup} {saveSetup}
       connecting={!!token} ready={setupReady} expired={setupExpired} {setupHint} {syncDelayed} {retrySetupSync} />
   {:else if view === 'skills'}
     <div id="view-skills" class="vd-skills-page">
@@ -2081,8 +2102,8 @@
       </div>
       <div class="vd-settings-body vd-scroll">
         <DoubaoTopology {connected} {pending} detected={!!(detectedVersion || installed.connector || connected)} label={topoLabel}
-          version={installed.connector || detectedVersion} availableVersion={availableUpdate?.version}
-          {autoUpdate} {savingPreference} {toggleAutoUpdate}
+          connectorVersion={installed.connector || detectedVersion} availableVersion={availableUpdate?.version}
+          autoUpdate={needsMigration ? undefined : autoUpdate} {savingPreference} {toggleAutoUpdate}
           updating={updating || verifyingUpdate} update={updateConnector} {disconnect} {setupAction} {recovery}
           latest={!!releases.connector && !hasUpdate && !releaseError} phase={connectorUpdate.phase}
           updateDisabled={!token || downloadingHelper || !!feedback || !!migrationTarget || connectorAhead || !!assistantFallback}

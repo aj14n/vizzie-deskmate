@@ -1,10 +1,9 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { updateFailure } from './doubao-update-issues.js';
-import { connectorReleaseUrl, fetchCatalog, parseConnectorCatalog, readReleaseJson, releaseFeed, releasesPage } from '../src/doubao-updates.js';
+import { connectorReleaseUrl, parseConnectorCatalog, readReleaseJson, releaseFeed, releasesPage } from '../src/doubao-updates.js';
 
 const manifestName = 'vizzie-release.json';
-const latestManifest = releasesPage + '/latest/download/' + manifestName;
 const taggedManifestPrefix = releasesPage + '/download/v';
 const assetOrigins = new Set(['https://release-assets.githubusercontent.com', 'https://objects.githubusercontent.com']);
 const redirects = new Set([301, 302, 303, 307, 308]);
@@ -48,12 +47,12 @@ export function fetchConnectorAsset(version, signal, method) {
   return fetchReleaseAsset(connectorReleaseUrl(version), signal, method);
 }
 
-async function fetchManifestCatalog(signal) {
-  const latest = await requestAsset(latestManifest, signal, 'GET');
+export async function fetchConnectorCatalog(signal = AbortSignal.timeout(10000)) {
+  const latest = await requestAsset(releaseFeed, signal, 'GET');
   await discard(latest);
   if (releaseAbsent(latest)) return {};
   if (!redirects.has(latest.status)) throw invalidRelease();
-  const taggedManifest = redirectTarget(latest, latestManifest).href;
+  const taggedManifest = redirectTarget(latest, releaseFeed).href;
   const manifestSuffix = '/' + manifestName;
   if (!taggedManifest.startsWith(taggedManifestPrefix) || !taggedManifest.endsWith(manifestSuffix)) throw invalidRelease();
   const version = taggedManifest.slice(taggedManifestPrefix.length, -manifestSuffix.length);
@@ -64,7 +63,7 @@ async function fetchManifestCatalog(signal) {
     if (releaseAbsent(response)) return {};
     throw invalidRelease();
   }
-  const manifest = await readReleaseJson(response, 8 * 1024);
+  const manifest = await readReleaseJson(response);
   if (manifest?.version !== version || Object.keys(manifest).length !== 4 || Object.hasOwn(manifest, 'url')) {
     throw invalidRelease();
   }
@@ -76,15 +75,6 @@ async function fetchManifestCatalog(signal) {
     throw invalidRelease();
   }
   return catalog;
-}
-
-export async function fetchConnectorCatalog(signal = AbortSignal.timeout(10000)) {
-  try {
-    return await fetchCatalog(releaseFeed, signal);
-  } catch (error) {
-    if (error?.code !== 'rate_limited') throw error;
-    return fetchManifestCatalog(signal);
-  }
 }
 
 function releaseError(updateError) {

@@ -1,3 +1,4 @@
+import { releaseFeed, releasesPage } from './doubao-updates.js';
 import { updateLinks } from './doubao-update-links.js';
 
 const situations = {
@@ -29,7 +30,8 @@ export function repairInstruction({currentVersion, targetVersion, issue, phase} 
     '请在我的电脑上检查并修复 Figma「设计同桌」插件使用的本机连接器（Vizzie Deskmate Local）。',
     '当前版本：'+versionText(currentVersion)+'。当时推荐的版本：'+versionText(targetVersion)+'。发生在「'+step+'」，情况是「'+detail+'」。',
     '请先核对当前运行的连接器、安装记录、版本和服务状态。如果已经可用，帮我恢复插件连接；需要安装时，按正式推荐版本和发行校验值执行更新或修复。',
-    '请从设计同桌的正式发布页核对版本和安装包：' + updateLinks.releases + '。等正在运行的设计任务完成，再切换服务。保留已有配对、登录、会话和作品。',
+    '直接下载 ' + releaseFeed + ' 获取稳定版本号 version，不调用 GitHub API。只使用 ' + releasesPage + '/download/v<版本>/vizzie-deskmate-doubao-<版本>.zip，解压前核对字节数和 SHA-256 与清单 size、sha256 一致。信息缺失或不符时停止。',
+    '等正在运行的设计任务完成，再切换服务。保留已有配对、登录、会话和作品，不降级。',
     '需要我本人登录豆包或确认系统操作时，告诉我下一步。请将连接凭据和会话资料留在本机。完成后核对实际版本与插件连接。',
   ].join('\n');
 }

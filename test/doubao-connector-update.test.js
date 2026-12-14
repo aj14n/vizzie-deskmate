@@ -121,11 +121,14 @@ test('a stale worker cannot switch releases or overwrite a new request even if i
   const { confirmConnectorRelease } = await import('../bridge/doubao-update-proof.js');
   const info = await installation(t), updater = connectorUpdater({...info, launch(){}});
   const proof = { version:'0.2.16', commit:'1'.repeat(40), sha256:'a'.repeat(64) };
-  const name = 'vizzie-deskmate-doubao-' + proof.version + '.zip';
-  const catalog = {draft:false, prerelease:false, tag_name:'v' + proof.version, target_commitish:proof.commit,
-    assets:[{name, state:'uploaded', size:4096, digest:'sha256:' + proof.sha256,
-      browser_download_url:'https://github.com/aj14n/vizzie-deskmate/releases/download/v' + proof.version + '/' + name}]};
-  t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify(catalog)));
+  const base = 'https://github.com/aj14n/vizzie-deskmate/releases/download/v' + proof.version + '/';
+  const tagged = base + 'vizzie-release.json';
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.endsWith('/latest/download/vizzie-release.json')) return Response.redirect(tagged);
+    if (url === tagged) return Response.json({ ...proof, size: 4096 });
+    assert.equal(options.method, 'HEAD');
+    return new Response(null, { headers: { 'content-length': '4096' } });
+  });
   updater.start(proof.version);
   const old = readUpdate(info.root);
   recordUpdate(info.root, old.id, {phase:'waiting'});
