@@ -24,6 +24,17 @@ test('the copied Agent instruction includes only a public challenge and verified
   assert.doesNotMatch(text, /api\.github\.com|expanded_assets|tag_name|digest/);
 });
 
+test('a QR retry keeps the original challenge for up to one day without extending it', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const setup = createSetup();
+  const text = preparationInstruction({ setup });
+  t.mock.timers.tick(24 * 60 * 60_000 - 1);
+  assert.equal(preparationInstruction({ setup }), text);
+  t.mock.timers.tick(1);
+  assert.equal(validSetup(setup), false);
+  assert.throws(() => preparationInstruction({ setup }), /过期/);
+});
+
 test('team preparation includes the signed-off source and validated package arguments', () => {
   const setup = createSetup();
   const team = { skillPackage: 'example', minimumSkillVersion: '0.3.4', installUrl: 'https://example.org/plugin',

@@ -7,6 +7,7 @@ import { updateFeedback, updateIssue } from '../src/components/connector-update-
 import { hasNewerRelease, parseConnectorCatalog } from '../src/doubao-updates.js';
 import { readUpdateInteractions } from '../src/doubao-update-interactions.js';
 import { applySkillMinimum } from '../src/doubao-team-config.js';
+import { createSetup, validSetup } from '../src/doubao-onboarding.js';
 import { MAX_ASSET_BYTES, MAX_INPUT_BYTES } from '../bridge/doubao-operation-contract.js';
 import { doubaoReplies, latestTurnOutcome } from '../bridge/doubao-reply.js';
 
@@ -45,7 +46,7 @@ function view(overrides = {}) {
     savingPreference: false, autoUpdate: undefined, updateRevision: 0, updateRead: undefined, updateNotice: '', statusUnavailableSince: 0,
     repairFor: undefined, copiedFor: undefined, actionBusy: false, actionIssue: '', helperFailed: false, copyMessage: '', copiedUpdateHelp: '修复指令已复制',
     storageOpened: false, catalogMessage: '', connectorAhead: false,
-    updateFeedback, updateIssue, document: { hidden: false },
+    updateFeedback, updateIssue, window: new EventTarget(), document: Object.assign(new EventTarget(), { hidden: false }),
     reviewedCatalog: true, recoveryVersion: '0.2.15', releases: { connector: { version: '0.2.15' } },
     needsMigration: false, parseConnectorCatalog, applySkillMinimum, checkingReleases: false, releaseError: false,
     catalogRequest: undefined, catalogPairing: undefined, checkedAt: 0, updateInterval: 1800000, updateRetryInterval: 60000,
@@ -1629,6 +1630,35 @@ test('a slow install explains retry in the same conversation while polling conti
   t.mock.timers.tick(2000);
   await settled();
   assert.equal(paired,grant);
+});
+
+test('returning after a missed QR checks the original request immediately and only once', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const setup = createSetup(), grants = [];
+  let calls = 0, approve;
+  const { context } = view({
+    Date, setup, validSetup, token: '', base: 'http://localhost:4322',
+    claimSetup: async (_, pending) => {
+      assert.equal(pending, setup);
+      if (++calls === 3) return new Promise(resolve => { approve = resolve; });
+    },
+  });
+  context.pair = async value => grants.push(value);
+  t.after(context.watchSetup());
+  await settled();
+  context.document.hidden = true;
+  t.mock.timers.tick(45 * 60_000);
+  await settled();
+  assert.equal(context.setup, setup, 'the panel must keep waiting for the renewed login');
+  assert.equal(calls, 2);
+  context.document.hidden = false;
+  context.document.dispatchEvent(new Event('visibilitychange'));
+  context.window.dispatchEvent(new Event('focus'));
+  assert.equal(calls, 3);
+  approve('b'.repeat(64));
+  await settled();
+  assert.deepEqual(grants, ['b'.repeat(64)]);
+  assert.equal(context.setup, undefined);
 });
 
 test('a delayed setup check cannot connect a replacement request', async t => {
