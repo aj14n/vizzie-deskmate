@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { updateFeedback, updateIssue } from '../src/components/connector-update-feedback.js';
-import { hasNewerRelease, parseConnectorCatalog, releaseFeed } from '../src/doubao-updates.js';
+import { hasNewerRelease, parseConnectorCatalog } from '../src/doubao-updates.js';
 import { readUpdateInteractions } from '../src/doubao-update-interactions.js';
 import { applySkillMinimum } from '../src/doubao-team-config.js';
 import { MAX_ASSET_BYTES, MAX_INPUT_BYTES } from '../bridge/doubao-operation-contract.js';
@@ -16,7 +16,7 @@ const tested = [
   'cancel', 'submit', 'snapshot', 'addFiles', 'remainingInputBytes', 'openChat', 'registerChatView', 'changePermissionMode', 'teamSkills', 'skillReady', 'checkReleases', 'pair', 'watchSetup', 'saveSetup', 'finishSetup',
   'canvasStatusLabel', 'permissionOptionLabel', 'togglePanel', 'applyPanelState', 'native', 'permission', 'connectEvents', 'receive', 'rememberEvents',
   'boundRecovery', 'recoverUpdate', 'copyUpdateHelp',
-  'setLocalIssue', 'clearVerifiedRecovery', 'decodeUpdate', 'noteUpdateDelay', 'readConnectorUpdate', 'updateConnector', 'useMigrationHelper', 'validateCapabilities', 'recordInstalled',
+  'setLocalIssue', 'reachedVersion', 'clearVerifiedRecovery', 'decodeUpdate', 'noteUpdateDelay', 'readConnectorUpdate', 'updateConnector', 'migrateLegacy', 'useMigrationHelper', 'validateCapabilities', 'recordInstalled',
   'readCapabilities', 'hasUnloadedTeamSkills', 'syncInstalled', 'refreshConnection', 'refreshTeamOnReturn',
   'readKnowledge', 'updateKnowledge', 'shouldRefreshTeamOnReturn', 'blockChangedAccount', 'teamGuidance', 'connect',
   'showEvents', 'eventState', 'stopSynchronization', 'synchronizeEvents', 'historyWithEvents', 'mergeHistory',
@@ -47,10 +47,10 @@ function view(overrides = {}) {
     storageOpened: false, catalogMessage: '', connectorAhead: false,
     updateFeedback, updateIssue, document: { hidden: false },
     reviewedCatalog: true, recoveryVersion: '0.2.15', releases: { connector: { version: '0.2.15' } },
-    releaseFeed, parseConnectorCatalog, applySkillMinimum, checkingReleases: false, releaseError: false,
+    needsMigration: false, parseConnectorCatalog, applySkillMinimum, checkingReleases: false, releaseError: false,
     catalogRequest: undefined, catalogPairing: undefined, checkedAt: 0, updateInterval: 1800000, updateRetryInterval: 60000,
     submittingUpdate: false, awaitingUpdateReceipt: false, updating: false, verifyingUpdate: false, offlineWithoutCatalog: false, updater: 'unknown', downloadingHelper: false,
-    connectorUpdate: { phase: 'idle' }, installed: { connector: '' }, migrationHint: '', migrationTarget: '', hasNewerRelease, executorProtocol: 4,
+    connectorUpdate: { phase: 'idle' }, installed: { connector: '0.2.22', manifest: true }, migrationHint: '', migrationTarget: '', hasNewerRelease, executorProtocol: 4,
     reconnect: null, showView: async () => {}, recoveryNeeded: false,
     socket: null, WebSocket: { OPEN: 1 }, socketGeneration: 0, token: 'local', syncRun: undefined,
     disposed: false, connection: 'online', synchronization: 'synced', chats: [], minimized: true, latestTurnOutcome,
@@ -235,38 +235,54 @@ const releaseCatalog = { connector: {
   url: 'https://github.com/aj14n/vizzie-deskmate/releases/download/v0.2.16/vizzie-deskmate-doubao-0.2.16.zip',
   sha256: 'a'.repeat(64), commit: 'b'.repeat(40), size: 1024,
 } };
-const rateLimited = () => Object.assign(Error('rate limited'), { code: 'rate_limited' });
 const waitForAbort = signal => new Promise((_, reject) => {
   signal.addEventListener('abort', () => reject(signal.reason), { once: true });
 });
 
-test('only detected rate limits use the paired connector release route', async () => {
-  for (const [token, failure, expectedReads] of [
-    ['local', rateLimited(), 1],
-    ['', rateLimited(), 0],
-    ['local', Error('network failure'), 0],
-    ['local', undefined, 0],
-  ]) {
-    const calls = [];
+test('only a paired connector advertising manifest reads may check releases', async () => {
+  const calls = [];
+  const { context } = view({
+    token: '', view: 'setup', teamConfig: { native: {} },
+    api: async (route, body, signal) => {
+      calls.push(route);
+      assert.equal(body, undefined);
+      assert.equal(signal.aborted, false);
+      return releaseCatalog;
+    },
+  });
+  await context.checkReleases();
+  context.token = 'paired';
+  for (const version of ['0.2.19', '0.2.20', '0.2.21']) {
+    context.recordInstalled({ version });
+    await context.checkReleases(true);
+    assert.equal(context.releases.connector, undefined);
+  }
+  assert.deepEqual(calls, []);
+  context.recordInstalled({ version: '0.2.22', releaseManifestProtocol: 1 });
+  await settled();
+  assert.deepEqual(calls, ['/connector-release']);
+  assert.deepEqual(context.releases, releaseCatalog);
+});
+
+test('pre-manifest versions use the standalone helper without starting their API-based updater', async () => {
+  for (const phase of ['idle', 'waiting', 'installing']) {
+    const downloads = [];
     const { context } = view({
-      token,
-      fetchCatalog: async (feed, signal) => {
-        assert.equal(feed, releaseFeed);
-        assert.equal(signal.aborted, false);
-        if (failure) throw failure;
-        return {};
-      },
-      api: async (route, body, signal) => {
-        calls.push(route);
+      installed: { connector: '0.2.21', manifest: false }, needsMigration: true,
+      api: async (route, body) => {
+        assert.equal(route, '/connector-update');
         assert.equal(body, undefined);
-        assert.equal(signal.aborted, false);
-        return releaseCatalog;
+        return { phase, version: '0.2.22', updateProtocol: 2, autoUpdate: true };
       },
+      downloadMigrationHelper: async version => { downloads.push(version); return '更新助手'; },
     });
-    await context.checkReleases();
-    assert.deepEqual(calls, expectedReads ? ['/connector-release'] : []);
-    assert.equal(context.releases.connector?.version, expectedReads ? '0.2.16' : undefined);
-    assert.equal(context.releaseError, !!failure && !expectedReads);
+    await context.migrateLegacy();
+    assert.equal(context.autoUpdate, undefined);
+    assert.equal(context.updater, 'legacy');
+    assert.equal(context.reachedVersion('latest', '0.2.21'), false);
+    context.installed = { connector: '0.2.22', manifest: true };
+    assert.equal(context.reachedVersion('latest', '0.2.22'), true);
+    assert.deepEqual(downloads, phase === 'idle' ? ['latest'] : []);
   }
 });
 
@@ -274,7 +290,6 @@ test('empty or malformed paired release data replaces stale recommendations and 
   let calls = 0, now = 1000000;
   const { context } = view({
     Date: { now: () => now },
-    fetchCatalog: async () => { throw rateLimited(); },
     api: async () => ++calls === 1 ? {} : { connector: { ...releaseCatalog.connector, size: 0 } },
   });
   assert.equal(await context.checkReleases(), true);
@@ -288,75 +303,36 @@ test('empty or malformed paired release data replaces stale recommendations and 
   assert.equal(context.releaseError, true);
 });
 
-test('a healthy paired release check can finish after the browser deadline', async t => {
+test('paired release checks allow a ten-second connector lookup and abort at twelve seconds', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  let rejectBrowser, completeFallback, fallbackSignal;
+  let signal;
   const { context } = view({
-    fetchCatalog: () => new Promise((_, reject) => { rejectBrowser = reject; }),
-    api: (route, body, signal) => {
-      fallbackSignal = signal;
-      return new Promise(resolve => { completeFallback = resolve; });
+    api: (route, body, active) => {
+      signal = active;
+      return waitForAbort(active);
     },
   });
   const pending = context.checkReleases();
-  t.mock.timers.tick(4900);
-  rejectBrowser(rateLimited());
-  await settled();
-  t.mock.timers.tick(9000);
-  assert.equal(fallbackSignal.aborted, false);
-  completeFallback(releaseCatalog);
-  assert.equal(await pending, true);
-  assert.deepEqual(context.releases, releaseCatalog);
-  t.mock.timers.tick(12000);
-  assert.equal(fallbackSignal.aborted, false, 'a completed query clears its active timer');
-});
-
-test('release queries have bounded browser and paired stages', async t => {
-  for (const fallback of [false, true]) {
-    await t.test(fallback ? 'paired fallback' : 'browser query', async t => {
-      t.mock.timers.enable({ apis: ['setTimeout'] });
-      let rejectBrowser, activeSignal;
-      const { context } = view({
-        fetchCatalog: (_, signal) => {
-          activeSignal = signal;
-          if (!fallback) return waitForAbort(signal);
-          return new Promise((_, reject) => { rejectBrowser = reject; });
-        },
-        api: (route, body, signal) => {
-          activeSignal = signal;
-          return waitForAbort(signal);
-        },
-      });
-      const pending = context.checkReleases();
-      t.mock.timers.tick(4999);
-      assert.equal(activeSignal.aborted, false);
-      if (fallback) {
-        rejectBrowser(rateLimited());
-        await settled();
-        t.mock.timers.tick(11999);
-        assert.equal(activeSignal.aborted, false);
-      }
-      t.mock.timers.tick(1);
-      assert.equal(activeSignal.aborted, true);
-      assert.equal(await pending, false);
-      assert.equal(context.releaseError, true);
-      assert.equal(context.checkingReleases, false);
-    });
-  }
+  t.mock.timers.tick(11999);
+  assert.equal(signal.aborted, false);
+  t.mock.timers.tick(1);
+  assert.equal(signal.aborted, true);
+  assert.equal(await pending, false);
+  assert.equal(context.releaseError, true);
+  assert.equal(context.checkingReleases, false);
 });
 
 test('unmount aborts a pending paired release check without applying an error or result', async () => {
   const cleanup = [];
-  let fallbackSignal;
+  let catalogSignal;
   const { context } = view({
     onMount: mount => cleanup.push(mount()),
     onDestroy: destroy => cleanup.push(destroy),
     window: { addEventListener() {}, removeEventListener() {} },
     setInterval() {}, clearInterval() {},
     sendNative() {}, nativeInitId: 'fixture', snapshots: new Map(),
-    fetchCatalog: async () => { throw rateLimited(); },
     api: (route, body, signal) => {
-      fallbackSignal = signal;
+      catalogSignal = signal;
       return waitForAbort(signal);
     },
   });
@@ -364,20 +340,19 @@ test('unmount aborts a pending paired release check without applying an error or
   const pending = context.checkReleases();
   await settled();
   for (const dispose of cleanup) dispose();
-  assert.equal(fallbackSignal.aborted, true);
+  assert.equal(catalogSignal.aborted, true);
   await pending;
   assert.equal(context.releaseError, false);
   assert.equal(context.releases.connector?.version, '0.2.15');
 });
 
 test('a late connector release result cannot update a different pairing', async () => {
-  let complete, fallbackSignal, attempt = 0;
+  let complete, catalogSignal;
   const { context } = view({
     connecting: false,
-    async connect() { assert.equal(fallbackSignal.aborted, true); },
-    fetchCatalog: async () => { if (++attempt === 1) throw rateLimited(); return {}; },
+    async connect() { assert.equal(catalogSignal.aborted, true); },
     api: (route, body, signal) => {
-      fallbackSignal = signal;
+      catalogSignal = signal;
       return new Promise(resolve => { complete = resolve; });
     },
   });

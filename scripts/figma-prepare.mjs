@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parseTeamConfig, TEAM_CONFIG_SCRIPT_ID } from '../src/doubao-team-config.js';
 import { resolvePluginId } from '../src/doubao-plugin-config.js';
-import { releaseFeed } from '../src/doubao-updates.js';
+import { releaseFeed, setupFeed } from '../src/doubao-updates.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const pluginId = resolvePluginId();
@@ -50,7 +50,9 @@ export async function readPanel(directory, onlineFeed = releaseFeed) {
     throw Error('构建产物与 Figma 目标插件或入口不符。');
   }
   if (!panel['index.html'].includes(onlineFeed)
-    || !manifest.networkAccess?.allowedDomains?.includes(new URL(onlineFeed).origin)) {
+    || (onlineFeed === releaseFeed && !panel['index.html'].includes(setupFeed))
+    || panel['index.html'].includes('api.github.com')
+    || manifest.networkAccess?.allowedDomains?.includes('https://api.github.com')) {
     throw Error('构建产物未使用正式更新清单。');
   }
   return panel;
@@ -86,16 +88,21 @@ export async function readExternalTeamConfig(filename) {
   return { config, directory: path.join(path.dirname(resolved), 'figma-team-release') };
 }
 
-export function teamPanel(panel, value) {
+export function teamPanel(panel, value, figmaVersion) {
   assertGenericPanel(panel);
   const config = parseTeamConfig(value);
   if (!config) throw Error('团队配置须指定有效的 skillPackage，并选择 enterpriseOnly 或 HTTPS installUrl。');
   const html = panel['index.html'].toString('utf8');
   const headEnd = html.indexOf('</head>');
   if (headEnd < 0 || !html.includes(TEAM_CONFIG_SCRIPT_ID)) throw Error('所选提交的面板未支持团队配置。');
+  if (figmaVersion !== undefined && (!Number.isSafeInteger(figmaVersion) || figmaVersion < 1)) {
+    throw Error('Figma 发布序号须为正整数。');
+  }
+  if (/<meta\s+name=["']vizzie-panel-version["']/i.test(html)) throw Error('面板已包含版本号，请使用未标记的构建。');
+  const version = figmaVersion === undefined ? '' : `<meta name="vizzie-panel-version" content="Ver.${figmaVersion}" />\n`;
   const json = JSON.stringify(config).replaceAll('<', '\\u003c');
   const script = `<script id="${TEAM_CONFIG_SCRIPT_ID}" type="application/json">${json}</script>\n`;
-  return { ...panel, 'index.html': Buffer.from(html.slice(0, headEnd) + script + html.slice(headEnd)) };
+  return { ...panel, 'index.html': Buffer.from(html.slice(0, headEnd) + version + script + html.slice(headEnd)) };
 }
 
 async function readNotices(directory) {

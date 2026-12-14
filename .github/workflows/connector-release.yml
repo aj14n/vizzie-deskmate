@@ -80,6 +80,7 @@ jobs:
           assets=(
             "$connector"
             vizzie-release.json
+            vizzie-setup.json
             "vizzie-deskmate-first-use-$version-darwin-arm64.zip"
             "vizzie-deskmate-first-use-$version-win32-x64.zip"
             "vizzie-deskmate-figma-$version.zip"
@@ -99,6 +100,17 @@ jobs:
               . == {version: $version, commit: $commit, sha256: $sha256, size: $size}
               and ($size > 0 and $size <= 16777216)
             ' vizzie-release.json >/dev/null
+
+          mac="vizzie-deskmate-first-use-$version-darwin-arm64.zip"
+          windows="vizzie-deskmate-first-use-$version-win32-x64.zip"
+          jq -e --arg version "$version" \
+            --arg mac "$mac" --argjson macSize "$(size "$mac")" --arg macHash "$(hash "$mac")" \
+            --arg win "$windows" --argjson winSize "$(size "$windows")" --arg winHash "$(hash "$windows")" '
+              . == {version: $version, platforms: {
+                "darwin-arm64": {name: $mac, size: $macSize, sha256: $macHash},
+                "win32-x64": {name: $win, size: $winSize, sha256: $winHash}
+              }}
+            ' vizzie-setup.json >/dev/null
 
           verify_tag() {
             local object kind oid

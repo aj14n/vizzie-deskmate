@@ -17,6 +17,8 @@ test('a clipboard handoff contains the actionable version and only bounded diagn
   assert.match(copied,/0\.2\.14/);
   assert.match(copied,/0\.2\.15/);
   assert.match(copied,/已恢复旧版/);
+  assert.match(copied,/releases\/latest\/download\/vizzie-release\.json/);
+  assert.doesNotMatch(copied,/api\.github\.com|expanded_assets/);
   assert.doesNotMatch(copied,/private-file|private-token/);
   assert.doesNotMatch(repairInstruction({currentVersion:'bad\nvalue',targetVersion:'javascript:bad',phase:'constructor',issue:'untrusted detail'}),/bad|constructor|untrusted/);
 });

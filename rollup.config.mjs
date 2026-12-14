@@ -12,7 +12,6 @@ import autoprefixer from 'autoprefixer';
 import htmlBundle from 'rollup-plugin-html-bundle';
 import { migrationPlugin } from './scripts/migration/resources.mjs';
 import { CONNECTOR_PORT, resolvePluginId, resolvePrivatePluginApi } from './src/doubao-plugin-config.js';
-import { releaseFeed } from './src/doubao-updates.js';
 
 export default function buildConfigs({ development } = {}) {
   const outputDir = development?.staging ?? 'public-doubao';
@@ -39,9 +38,6 @@ export default function buildConfigs({ development } = {}) {
   }
   if (enablePrivatePluginApi) manifest.enablePrivatePluginApi = true;
   else delete manifest.enablePrivatePluginApi;
-  const feedOrigin = new URL(releaseFeed).origin;
-  if (!manifest.networkAccess.allowedDomains.includes(feedOrigin)) manifest.networkAccess.allowedDomains.push(feedOrigin);
-  manifest.networkAccess.reasoning += ' Check the official connector release on GitHub.';
   mkdirSync(outputDir, { recursive: true });
   writeFileSync(outputDir + '/manifest.json', JSON.stringify(manifest, null, 2) + '\n');
 

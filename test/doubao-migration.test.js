@@ -51,15 +51,24 @@ test('organization-panel migration kit runs standalone and validates a selected 
   zip.file('release.json',JSON.stringify({product:'vizzie-deskmate-doubao',version,files:{'scripts/install-doubao.mjs':hash(source)}}));
   const bytes = await zip.generateAsync({type:'nodebuffer',compression:'DEFLATE'});
   const name = 'vizzie-deskmate-doubao-' + version + '.zip';
-  const feed = {
-    tag_name: 'v' + version, target_commitish: 'a'.repeat(40), draft: false, prerelease: false,
-    assets: [{ name, size: bytes.length, state: 'uploaded', digest: 'sha256:' + hash(bytes),
-      browser_download_url: 'https://github.com/aj14n/vizzie-deskmate/releases/download/v' + version + '/' + name }],
-  };
+  const manifest = { version, commit: 'a'.repeat(40), size: bytes.length, sha256: hash(bytes) };
+  const mockRelease = [
+    "const manifest=" + JSON.stringify(manifest) + ";",
+    "const latest='https://github.com/aj14n/vizzie-deskmate/releases/latest/download/vizzie-release.json';",
+    "const tagged=latest.replace('/latest/download/', '/download/v'+manifest.version+'/');",
+    "const live=globalThis.fetch;",
+    "globalThis.fetch=async(url,opts)=>{",
+    "  if(url.startsWith('http://127.0.0.1:'))return live(url,opts);",
+    "  if(url===latest)return Response.redirect(tagged);",
+    "  if(url===tagged)return Response.json(manifest);",
+    "  if(opts.method==='HEAD'&&url===tagged.replace('vizzie-release.json'," + JSON.stringify(name) + "))return new Response(null,{headers:{'content-length':String(manifest.size)}});",
+    "  throw Error('unexpected download');",
+    "};",
+  ].join('\n');
   await fs.writeFile(path.join(kit,'input.zip'),bytes);
   const check = [
     "import {prepareLocalConnectorRelease} from './bridge/doubao-release-download.js';",
-    "globalThis.fetch=async()=>new Response(" + JSON.stringify(JSON.stringify(feed)) + ");",
+    mockRelease,
     "console.log(await prepareLocalConnectorRelease('1.2.3',process.cwd(),'input.zip'));",
   ].join('\n');
   const {stdout} = await run(process.execPath,['--input-type=module','-e',check],{cwd:kit});
@@ -80,7 +89,7 @@ test('organization-panel migration kit runs standalone and validates a selected 
   assert.match(result.stdout,/已经是这个版本/);
 
   // Exercise a manually downloaded release. Only the file picker and GitHub metadata are simulated.
-  await fs.writeFile(path.join(kit,'target.json'),JSON.stringify({version,selectArchive:true}));
+  await fs.writeFile(path.join(kit,'target.json'),JSON.stringify({version:'latest',selectArchive:true}));
   const old = {version:'1.1.0',port:server.address().port,data:root};
   const record = path.join(base,'installation.json');
   const setup = path.join(kit,'mock-native.mjs');
@@ -94,8 +103,7 @@ test('organization-panel migration kit runs standalone and validates a selected 
     "  throw Error('unexpected desktop action');",
     "};",
     "syncBuiltinESMExports();",
-    "const live=globalThis.fetch;",
-    "globalThis.fetch=(url,...opts)=>String(url).startsWith('http://127.0.0.1:') ? live(url,...opts) : String(url).endsWith('/releases/latest') ? Promise.resolve(new Response("+JSON.stringify(JSON.stringify(feed))+")) : Promise.reject(Error('unexpected download'));",
+    mockRelease,
   ].join('\n'));
   const runHelper = archive => run(process.execPath,['--import',setup,'scripts/migration/migrate.mjs'],{
     cwd:kit,env:{...env,TEST_ARCHIVE:archive},

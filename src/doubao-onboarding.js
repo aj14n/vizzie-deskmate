@@ -1,6 +1,6 @@
 import { DEV_SETUP } from './doubao-plugin-config.js';
 import { parseTeamConfig } from './doubao-team-config.js';
-import { hasNewerRelease, parseConnectorCatalog, releaseFeed } from './doubao-updates.js';
+import { releaseFeed, releasesPage, setupFeed } from './doubao-updates.js';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { VERSION } from '../bridge/doubao-version.js';
@@ -14,39 +14,41 @@ export function validSetup(setup) {
   return /^[0-9a-f]{64}$/.test(setup?.verifier) && Number.isSafeInteger(setup.expiresAt) && setup.expiresAt > Date.now();
 }
 
-export function preparationInstruction({ team, connector, setup }) {
+export function preparationInstruction({ team, setup }) {
   if (!validSetup(setup)) throw Error('准备指令已过期，请重新复制。');
   const config = team == null ? null : parseTeamConfig(team);
   if (team != null && !config) throw Error('团队准备信息无效，请重新打开插件。');
   const args = ['--agent', '--setup-challenge', bytesToHex(sha256(setup.verifier)), ...(config?.native ? ['--panel-config'] : config ? ['--skill-package', config.skillPackage] : []),
     ...(!config?.native && config?.minimumSkillVersion ? ['--skill-version', config.minimumSkillVersion] : [])];
   return [
-    '请在本机为 Figma 插件「设计同桌」准备运行环境。只在需要我登录、扫码或确认系统权限时暂停，完成后继续。保留现有配对、会话和作品，已有更新版本不要降级。',
-    ...(DEV_SETUP ? [DEV_SETUP.instructions, DEV_SETUP.command + args.join(' ')] : publishedSetup(config, connector, args)),
-    ...(DEV_SETUP?.native || config?.enterpriseOnly ? ['团队技能由豆包工作自动同步。如果知识包未就绪，请提醒我在豆包工作「插件 · 技能」中确认团队插件已启用，再新建工作任务并刷新。请勿安装其他来源的同名包。']
+    '请在这台电脑上自动安装或更新 Figma「设计同桌」连接器。保留原有配对、会话和作品，不降级。需要我登录、扫码或授权时再暂停，完成后继续。',
+    ...(DEV_SETUP ? [DEV_SETUP.instructions, DEV_SETUP.command + args.join(' ')] : publishedSetup(config, args)),
+    ...(DEV_SETUP?.native || config?.enterpriseOnly ? ['团队技能由豆包工作同步，不另装技能。knowledge.phase 为 pending 表示等待 Figma 连接后检查。若仍未就绪，提醒我在豆包工作「插件 · 技能」中启用团队插件，再新建工作任务并刷新。']
       : config ? ['团队知识包需要完整安装。若尚未就绪，可从 ' + config.installUrl + ' 登录并安装完整 Plugin，再运行上面的命令复查。'] : []),
-    '请保留命令中的 --setup-challenge 参数。只依据安装器 JSON 回执说明各项实际状态。approved 为 true 时提醒我回到 Figma，插件会自动连接。若部分失败，说明缺失项和解决方法。勿读取或输出本机令牌、登录凭据和聊天内容。',
+    '仅根据安装器 JSON 回执报告结果。approved 为 true 时提醒我回到 Figma 等待自动连接。失败时说明原因和下一步。勿读取或输出本机令牌、登录凭据和聊天内容。',
   ].join('\n');
 }
 
-function publishedSetup(config, connector, args) {
-  if (config?.native) {
-    return [
-      '读取 GitHub 正式版 ' + releaseFeed + '，仅使用 v0.2.21 或更高的稳定版本。取 tag_name 去掉 v 作为版本。',
-      '仅支持 Apple 芯片 Mac（darwin-arm64）与 Windows x64（win32-x64）。按本机平台选取 assets 中唯一的 vizzie-deskmate-first-use-<版本>-<平台>.zip。',
-      '仅从 https://github.com/aj14n/vizzie-deskmate/releases/download/<tag_name>/ 下载该附件，先核对大小和该附件 digest 中的 SHA-256，再解压到新临时目录并进入该目录。来源不可用、校验值缺失或不符时停止并说明原因。',
-      'Mac   /bin/bash ./Install.command ' + args.join(' '),
-      'Windows   cmd.exe /d /c Install.cmd ' + args.join(' '),
-      'knowledge 为 pending 时由 Figma 连接后自动检查，请勿另行安装技能。',
+function publishedSetup(config, args) {
+  const native = config?.native;
+  const archive = native ? 'vizzie-deskmate-first-use-<版本>-<平台>.zip' : 'vizzie-deskmate-doubao-<版本>.zip';
+  if (config?.setupUrl && !config.setupSha256) throw Error('指定准备包缺少 SHA-256，请联系管理员。');
+  const source = config?.setupUrl
+    ? ['仅下载指定准备包 ' + config.setupUrl + '，解压前核对 SHA-256 为 ' + config.setupSha256 + '。']
+    : [
+      '在新临时目录中用 curl -fsSL -D headers.txt -o manifest.json（Windows 用 curl.exe）下载以下清单。仅用 HTTPS，不调用 GitHub API，不解析网页，不输出响应头。',
+      native ? setupFeed : releaseFeed,
+      '清单 version 须为三段数字的稳定版本（至少 ' + VERSION + '），与 headers.txt 中首次重定向的标签 v<版本> 一致。' +
+        (native ? '取 platforms 下本机平台的条目，name 必须等于 ' + archive + '。' : ''),
+      '替换占位符，只从以下地址下载 ZIP，允许 GitHub 附件的 HTTPS 重定向。',
+      releasesPage + '/download/v<版本>/' + archive,
+      '解压前核对文件字节数和 SHA-256 与' + (native ? '该条目' : '清单') + '的 size 和 sha256 完全一致。',
     ];
-  }
-  const release = connector ? parseConnectorCatalog({ connector }).connector : null;
-  const source = config?.setupUrl ? { setupUrl: config.setupUrl, setupSha256: config.setupSha256 }
-    : release && !hasNewerRelease(release.version, VERSION) ? release : { catalog: releaseFeed };
   return [
-    '获取 ' + VERSION + ' 或更高版本的安装包。来源与校验信息 ' + JSON.stringify(source),
-    '优先用指定的团队准备包或正式连接器 ZIP。若给出 catalog，请读取其中的正式版本和对应 vizzie-deskmate-doubao-<版本>.zip 的下载地址与 digest。下载后先核对 SHA-256，再解压执行。来源不可用、缺少可信校验值或校验不符时停止并说明原因。',
-    '仅支持 Apple 芯片 Mac 和 Windows x64。普通包需要 Node.js 20 及以上，缺少时先通过官方来源准备。进入解压目录后执行对应命令。',
+    '仅支持 Apple 芯片 Mac（darwin-arm64）和 Windows x64（win32-x64）。' +
+      (native ? '安装包已含运行环境。' : '普通包需要 Node.js 20 及以上，缺少时先通过官方来源准备。'),
+    ...source,
+    '平台不支持、下载失败、信息缺失或校验不符时停止并说明原因。校验通过后解压到新临时目录，进入该目录，只执行本机对应的一条命令，保留全部参数。',
     'Mac   /bin/bash ./Install.command ' + args.join(' '),
     'Windows   cmd.exe /d /c Install.cmd ' + args.join(' '),
   ];

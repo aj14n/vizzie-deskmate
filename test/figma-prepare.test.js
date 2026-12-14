@@ -5,9 +5,12 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import JSZip from 'jszip';
-import { figmaArtifactFiles, pluginId, readExternalTeamConfig, readPanel, writeArtifact, writeTeamArtifact } from '../scripts/figma-prepare.mjs';
+import { figmaArtifactFiles, pluginId, readExternalTeamConfig, readPanel, teamPanel, writeArtifact, writeTeamArtifact } from '../scripts/figma-prepare.mjs';
 import { DEFAULT_PLUGIN_ID, resolvePluginId, resolvePrivatePluginApi } from '../src/doubao-plugin-config.js';
 import { connectorArchive } from '../scripts/package-doubao.mjs';
+import { setupAssets } from '../scripts/prepare-release.mjs';
+import { VERSION } from '../bridge/doubao-version.js';
+import { releaseFeed, setupFeed } from '../src/doubao-updates.js';
 
 const online = 'https://example.test/stable/updates.json';
 const commit = 'abcd'.repeat(10);
@@ -42,6 +45,39 @@ test('panel must match the registered plugin and production feed', async t => {
   await fs.writeFile(path.join(root, 'index.html'), online);
   await fs.writeFile(path.join(root, 'manifest.json'), JSON.stringify({ ...manifest, id: pluginId + '0' }));
   await assert.rejects(readPanel(root, online), /目标插件/);
+});
+
+test('the packaged panel needs both direct feeds and no REST API access', async t => {
+  const root = await directory(t);
+  const panel = artifact(releaseFeed + ' ' + setupFeed).panel;
+  const local = { ...manifest, networkAccess: { allowedDomains: ['http://localhost:4322'] } };
+  panel['manifest.json'] = Buffer.from(JSON.stringify(local));
+  for (const [name, bytes] of Object.entries(panel)) await fs.writeFile(path.join(root, name), bytes);
+  assert.deepEqual(await readPanel(root), panel);
+  for (const html of [releaseFeed, setupFeed, releaseFeed + ' ' + setupFeed + ' https://api.github.com']) {
+    await fs.writeFile(path.join(root, 'index.html'), html);
+    await assert.rejects(readPanel(root), /正式更新清单/);
+  }
+  await fs.writeFile(path.join(root, 'index.html'), panel['index.html']);
+  local.networkAccess.allowedDomains.push('https://api.github.com');
+  await fs.writeFile(path.join(root, 'manifest.json'), JSON.stringify(local));
+  await assert.rejects(readPanel(root), /正式更新清单/);
+});
+
+test('the setup manifest pins the exact archive bytes for both supported platforms', () => {
+  const mac = Buffer.from('mac'), windows = Buffer.from('windows');
+  const assets = setupAssets(mac, windows);
+  const manifest = JSON.parse(assets['vizzie-setup.json']);
+  assert.equal(manifest.version, VERSION);
+  assert.deepEqual(Object.keys(manifest.platforms).sort(), ['darwin-arm64', 'win32-x64']);
+  for (const [platform, bytes] of [['darwin-arm64', mac], ['win32-x64', windows]]) {
+    const name = 'vizzie-deskmate-first-use-' + VERSION + '-' + platform + '.zip';
+    assert.equal(assets[name], bytes);
+    assert.deepEqual(manifest.platforms[platform], {
+      name, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'),
+    });
+  }
+  assert.throws(() => setupAssets(mac, Buffer.alloc(0)), /不能为空/);
 });
 
 test('portable output has verifiable hashes and safely reuses identical files', async t => {
@@ -96,6 +132,21 @@ test('team configuration must come from an external file with a valid package an
   await assert.rejects(readExternalTeamConfig(filename), /16 KiB/);
   const repoFile = new URL('../package.json', import.meta.url);
   await assert.rejects(readExternalTeamConfig(repoFile), /源码目录之外/);
+});
+
+test('Figma release numbers are scoped to the numbered team panel', () => {
+  const html = '<head></head><body>vizzie-team-config</body>';
+  const { panel } = artifact(html);
+  const config = { skillPackage: 'example.skill', enterpriseOnly: true };
+  const numbered = teamPanel(panel, config, 12);
+  assert.match(numbered['index.html'].toString(), /<head><meta name="vizzie-panel-version" content="Ver\.12" \/>/);
+  assert.equal(panel['index.html'].toString(), html);
+  assert.ok(!teamPanel(panel, config)['index.html'].includes('vizzie-panel-version'));
+  for (const value of [0, -1, 1.5, '0.2.21', '12', null, NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => teamPanel(panel, config, value), /发布序号/);
+  }
+  const stale = artifact(html.replace('</head>', '<meta name="vizzie-panel-version" content="Ver.1"></head>'));
+  assert.throws(() => teamPanel(stale.panel, config, 12), /已包含版本/);
 });
 
 test('only the isolated team artifact receives the private config and its revised checksum', async t => {
@@ -162,8 +213,18 @@ test('organization builds require a public verification policy and keep it out o
   const { config } = await readExternalTeamConfig(file);
   assert.deepEqual(config, { ...team, configRevision: 1, native });
   const setup = createSetup(), text = preparationInstruction({ setup, team: config });
-  assert.match(text, /releases\/latest/);
-  assert.match(text, /first-use-/);
+  const releases = 'https://github.com/aj14n/vizzie-deskmate/releases';
+  assert.ok(text.includes(releases + '/latest/download/vizzie-setup.json'));
+  assert.ok(text.includes(releases + '/download/v<版本>/vizzie-deskmate-first-use-<版本>-<平台>.zip'));
+  assert.doesNotMatch(text, /api\.github\.com|expanded_assets|tag_name|digest|vizzie-release\.json/);
+  assert.match(text, /curl -fsSL.*curl\.exe/);
+  assert.match(text, /darwin-arm64.*win32-x64/);
+  assert.match(text, /platforms.*name/);
+  assert.match(text, /解压前.*字节数.*SHA-256.*size 和 sha256/);
+  assert.match(text, /缺失.*不符.*停止/);
+  assert.equal(text.split('--setup-challenge ' + createHash('sha256').update(setup.verifier).digest('hex') + ' --panel-config').length, 3);
+  assert.match(text, /knowledge\.phase 为 pending/);
+  assert.match(text, /approved 为 true/);
   assert.match(text, /--panel-config/);
   for (const secret of [setup.verifier, team.skillPackage, native.updates.publicKey, '--skill-package', '--skill-version']) {
     assert.ok(!text.includes(secret));

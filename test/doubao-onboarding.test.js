@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { claimSetup, createSetup, preparationInstruction, validSetup } from '../src/doubao-onboarding.js';
-import { connectorReleaseUrl, releaseFeed } from '../src/doubao-updates.js';
+import { releaseFeed } from '../src/doubao-updates.js';
 import { VERSION } from '../bridge/doubao-version.js';
 
 test('the copied Agent instruction includes only a public challenge and verified sources', () => {
@@ -18,11 +18,10 @@ test('the copied Agent instruction includes only a public challenge and verified
   const expired = { ...setup, expiresAt: Date.now() - 1 };
   assert.equal(validSetup(expired), false);
   assert.throws(() => preparationInstruction({ setup: expired }));
-  const connector = { version: VERSION, url: connectorReleaseUrl(VERSION), size: 1024, sha256: 'd'.repeat(64), commit: 'a'.repeat(40) };
-  assert.ok(preparationInstruction({ setup, connector }).includes(connector.sha256));
-  assert.throws(() => preparationInstruction({ setup, connector: { ...connector, url: 'https://example.org' } }));
-  const old = { ...connector, version: '0.2.19', url: connectorReleaseUrl('0.2.19') };
-  assert.ok(preparationInstruction({ setup, connector: old }).includes(releaseFeed));
+  assert.ok(text.includes(VERSION));
+  assert.match(text, /download\/v<版本>\/vizzie-deskmate-doubao-<版本>\.zip/);
+  assert.match(text, /size 和 sha256/);
+  assert.doesNotMatch(text, /api\.github\.com|expanded_assets|tag_name|digest/);
 });
 
 test('team preparation includes the signed-off source and validated package arguments', () => {
@@ -33,6 +32,8 @@ test('team preparation includes the signed-off source and validated package argu
   assert.ok(text.includes(team.setupUrl) && text.includes(team.setupSha256));
   assert.ok(text.includes('--skill-package example --skill-version 0.3.4'));
   assert.ok(!text.includes(releaseFeed));
+  const { setupSha256, ...unsigned } = team;
+  assert.throws(() => preparationInstruction({ setup, team: unsigned }), /SHA-256/);
   assert.throws(() => preparationInstruction({ setup, team: { ...team, skillPackage: 'a --flag' } }));
 });
 

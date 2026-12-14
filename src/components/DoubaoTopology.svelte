@@ -1,14 +1,15 @@
 <script>
-  import { CONNECTOR_PORT } from '../doubao-plugin-config.js';
+  import { CONNECTOR_PORT, DEV_SETUP } from '../doubao-plugin-config.js';
   import { icon } from '../v7-icons.js';
 
   let {
-    connected, pending, detected, label, version, availableVersion, updating,
+    connected, pending, detected, label, connectorVersion, availableVersion, updating,
     update, disconnect, setupAction, recovery, updateDisabled, disconnectDisabled,
     autoUpdate, savingPreference, toggleAutoUpdate,
     latest = false, phase = 'idle',
   } = $props();
 
+  const pluginVersion = DEV_SETUP ? '开发版' : document.querySelector('meta[name=vizzie-panel-version]')?.content || '本地版';
   const hasUpdate = $derived(connected && !!availableVersion && !updating);
   const address = $derived(connected ? `localhost:${CONNECTOR_PORT}` : detected ? `localhost:${CONNECTOR_PORT} · 就绪` : `端口 ${CONNECTOR_PORT} · 未启动`);
   const connectionDot = $derived(pending ? 'is-waiting' : connected ? 'is-online' : 'is-offline');
@@ -45,6 +46,7 @@
     <div class="vd-topo-node">
       <div class="vd-node-tile-wrap">
         <div class="vd-node-tile">{@html icon('topo-figma')}</div>
+        <span class="vd-node-ver" title="插件版本">{pluginVersion}</span>
       </div>
       <span class="vd-node-title">Figma 插件</span>
     </div>
@@ -53,9 +55,7 @@
       <div class="vd-node-tile-wrap">
         {#if detected}<span class="vd-hub-ring"></span>{/if}
         <div class="vd-node-tile is-hub" class:is-dim={!detected}>{@html icon('topo-hub')}</div>
-        {#if detected && version}
-          <span class="vd-node-ver" class:has-up={hasUpdate}>{formatVersion(version)}</span>
-        {/if}
+        <span class="vd-node-ver" class:has-up={hasUpdate} title="连接器版本">{connectorVersion?.replace(/^v/, '') || '未检测'}</span>
       </div>
       <span class="vd-node-title">本机连接器</span>
     </div>
@@ -88,14 +88,14 @@
 {#if connected || updating}
   <div id="settings-connector-card" class="vd-module-card" aria-live="polite">
     <div class="vd-module-row">
-      {@render moduleLead('mod-bridge', hasUpdate, '本机连接器', version && formatVersion(version), true)}
+      {@render moduleLead('mod-bridge', hasUpdate, '本机连接器', connectorVersion && formatVersion(connectorVersion), true)}
       {#if updating}
         <span class="vd-status-pill is-pending">{phase === 'waiting' ? '等待任务结束后更新' : '更新中'}</span>
       {:else if hasUpdate}
         <button id="settings-update-btn" type="button" class="vd-action is-compact is-signal" disabled={updateDisabled} onclick={() => update(availableVersion)}>
           更新至 {formatVersion(availableVersion)}
         </button>
-      {:else if latest && version}
+      {:else if latest && connectorVersion}
         <span class="vd-status-pill is-online">✓ 已是最新</span>
       {/if}
     </div>
@@ -133,7 +133,7 @@
   <div id="settings-pair-card" class="vd-module-card">
     <div class="vd-module-row">
       {#if detected}
-        {@render moduleLead('mod-shield', true, '本机连接器', version && formatVersion(version), true)}
+        {@render moduleLead('mod-shield', true, '本机连接器', connectorVersion && formatVersion(connectorVersion), true)}
       {:else}
         {@render moduleLead('mod-spark', true, '准备设计环境', '使用豆包工作自动连接')}
       {/if}

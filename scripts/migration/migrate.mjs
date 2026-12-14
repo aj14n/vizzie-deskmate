@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { fetchConnectorCatalog } from '../../bridge/doubao-update-proof.js';
 import { hasNewerRelease } from '../../src/doubao-updates.js';
 import { prepareConnectorRelease, prepareLocalConnectorRelease } from '../../bridge/doubao-release-download.js';
 import { publicUpdateFailure, updateFailure } from '../../bridge/doubao-update-issues.js';
@@ -19,6 +20,12 @@ async function migrate() {
   let installed;
   try { installed = JSON.parse(await fs.readFile(path.join(base, 'installation.json'), 'utf8')); }
   catch { throw updateFailure('repair'); }
+  // The legacy connector cannot supply a version without contacting the REST API.
+  if (config.version === 'latest') {
+    const { connector } = await fetchConnectorCatalog();
+    if (!connector) throw updateFailure('release_changed');
+    config.version = connector.version;
+  }
   if (!hasNewerRelease(installed.version, config.version)) {
     if (installed.version === config.version) {
       try { await verifiedInstallation(base, installed.data, config.version); console.log('已经是这个版本，请返回设计同桌插件。'); return; }

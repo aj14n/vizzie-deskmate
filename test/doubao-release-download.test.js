@@ -33,27 +33,9 @@ async function packageBytes(extra = {}, changeRecord = () => {}) {
   return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
 }
 
-function mockFeed(t, zip, downloadResponse = () => { throw Error('Unexpected download'); }) {
-  const asset = { name, state: 'uploaded', size: zip.length, browser_download_url: download, digest: 'sha256:' + sha(zip) };
-  const release = { draft: false, prerelease: false, tag_name: 'v' + version, target_commitish: commit, assets: [asset] };
-  t.mock.method(globalThis, 'fetch', async (request, options) => {
-    assert.equal(options.credentials, 'omit');
-    assert.equal(options.headers, undefined);
-    assert.equal(options.referrerPolicy, 'no-referrer');
-    if (request === releaseFeed) {
-      assert.equal(options.redirect, 'error');
-      return Response.json(release);
-    }
-    assert.equal(options.redirect, 'manual');
-    return downloadResponse(request);
-  });
-  return release;
-}
-
-function mockRateLimitedFeed(t, zip) {
+function mockFeed(t, zip, downloadResponse) {
   const manifest = { version, commit, sha256: sha(zip), size: zip.length };
   const responses = {
-    ['GET ' + releaseFeed]: () => new Response(null, {status:403,headers:{'x-ratelimit-remaining':'0'}}),
     ['GET ' + latestManifest]: () => Response.redirect(taggedManifest, 302),
     ['GET ' + taggedManifest]: () => Response.redirect(cdnManifest, 302),
     ['GET ' + cdnManifest]: () => Response.json(manifest),
@@ -67,9 +49,10 @@ function mockRateLimitedFeed(t, zip) {
     assert.equal(options.credentials, 'omit');
     assert.equal(options.headers, undefined);
     assert.equal(options.referrerPolicy, 'no-referrer');
-    assert.equal(options.redirect, url === releaseFeed ? 'error' : 'manual');
+    assert.equal(options.redirect, 'manual');
     const request = (options.method || 'GET') + ' ' + url;
     requests.push(request);
+    if (downloadResponse && options.method === 'GET' && [download, cdn].includes(url)) return downloadResponse(url);
     assert.ok(responses[request], 'Unexpected request: ' + request);
     return responses[request]();
   });
@@ -154,23 +137,23 @@ test('failed downloads do not leave a partially staged installation', async t =>
 
 test('cutover rechecks the source and rejects a withdrawn or replaced release after waiting', async t => {
   const zip = await packageBytes(), proof = {version, commit, sha256: sha(zip)};
-  const release = mockFeed(t, zip);
+  const { manifest, responses } = mockFeed(t, zip);
   await confirmConnectorRelease(version, proof);
-  release.target_commitish = 'b'.repeat(40);
+  manifest.commit = 'b'.repeat(40);
   await assert.rejects(confirmConnectorRelease(version, proof), { updateError: 'release_changed' });
-  release.target_commitish = commit;
-  release.assets[0].digest = 'sha256:' + 'c'.repeat(64);
+  manifest.commit = commit;
+  manifest.sha256 = 'c'.repeat(64);
   await assert.rejects(confirmConnectorRelease(version, proof), { updateError: 'release_changed' });
-  release.assets.length = 0;
+  responses['GET ' + latestManifest] = () => new Response(null, {status:410});
   await assert.rejects(confirmConnectorRelease(version, proof), { updateError: 'release_changed' });
 });
 
-test('only a rate-limited release API uses the tagged manifest and verifies its live ZIP', async t => {
+test('release checks read the tagged manifest directly and verify its live ZIP', async t => {
   const directory = await privateDirectory(t), zip = await packageBytes();
-  const {manifest, requests, responses} = mockRateLimitedFeed(t, zip);
+  const {manifest, requests, responses} = mockFeed(t, zip);
   const staged = await prepareConnectorRelease(version, directory);
   assert.deepEqual(requests, [
-    'GET ' + releaseFeed, 'GET ' + latestManifest, 'GET ' + taggedManifest, 'GET ' + cdnManifest,
+    'GET ' + latestManifest, 'GET ' + taggedManifest, 'GET ' + cdnManifest,
     'HEAD ' + download, 'HEAD ' + cdn, 'GET ' + download, 'GET ' + cdn,
   ]);
   const proof = JSON.parse(await fs.readFile(staged + '.proof.json', 'utf8'));
@@ -185,27 +168,31 @@ test('only a rate-limited release API uses the tagged manifest and verifies its 
   await assert.rejects(confirmConnectorRelease(version, proof), {updateError:'release_changed'});
 });
 
-test('non-rate-limited API failures never consult the release manifest', async t => {
-  const {requests, responses} = mockRateLimitedFeed(t, await packageBytes());
+test('an unavailable release never falls back to another source', async t => {
+  const {requests, responses} = mockFeed(t, await packageBytes());
   responses['GET ' + releaseFeed] = () => new Response(null,{status:404});
   assert.deepEqual(await fetchConnectorCatalog(), {});
   assert.deepEqual(requests.splice(0), ['GET ' + releaseFeed]);
-  for (const status of [401,403,500]) {
+  for (const status of [401,403,429,500]) {
     responses['GET ' + releaseFeed] = () => new Response(null,{status});
     await assert.rejects(fetchConnectorCatalog());
     assert.deepEqual(requests.splice(0), ['GET ' + releaseFeed]);
   }
 });
 
-test('rate-limit fallback rejects invalid tags, redirects, manifests and ZIP sizes', async t => {
+test('direct release lookup rejects invalid tags, redirects, manifests and ZIP sizes', async t => {
   const zip = await packageBytes();
-  const {manifest, requests, responses} = mockRateLimitedFeed(t, zip);
+  const {manifest, requests, responses} = mockFeed(t, zip);
   for (const [request, response, unexpected] of [
     ['GET ' + latestManifest, Response.redirect(taggedManifest.replace('/aj14n/', '/other/'),302), 'GET ' + taggedManifest],
+    ['GET ' + latestManifest, Response.redirect(taggedManifest.replace('1.2.3', '1.2.3-rc.1'),302), 'GET ' + taggedManifest],
     ['GET ' + latestManifest, Response.redirect(taggedManifest + '?extra=true',302), 'GET ' + taggedManifest],
     ['GET ' + taggedManifest, Response.redirect('https://example.test/file',302), 'GET https://example.test/file'],
     ['GET ' + cdnManifest, Response.json({...manifest,version:'1.2.4'}), 'HEAD ' + download],
     ['GET ' + cdnManifest, Response.json({...manifest,sha256:'bad'}), 'HEAD ' + download],
+    ['GET ' + cdnManifest, Response.json({...manifest,commit:'main'}), 'HEAD ' + download],
+    ['GET ' + cdnManifest, Response.json({...manifest,platforms:{}}), 'HEAD ' + download],
+    ['GET ' + cdnManifest, new Response('<html>'), 'HEAD ' + download],
     ['GET ' + cdnManifest, Response.json({...manifest,url:download}), 'HEAD ' + download],
     ['GET ' + cdnManifest, new Response('x'.repeat(8 * 1024 + 1)), 'HEAD ' + download],
     ['HEAD ' + cdn, new Response(null,{headers:{'content-length':String(zip.length - 1)}}), 'GET ' + download],

@@ -14,6 +14,18 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const tagPattern = /^v(0|[1-9]\d{0,8})(\.(0|[1-9]\d{0,8})){2}$/;
 const commitPattern = /^[a-f0-9]{40}$/;
 
+export function setupAssets(mac, windows) {
+  const files = {};
+  const platforms = {};
+  for (const [platform, bytes] of [['darwin-arm64', mac], ['win32-x64', windows]]) {
+    if (!bytes.length) throw Error('初装包不能为空。');
+    const name = 'vizzie-deskmate-first-use-' + VERSION + '-' + platform + '.zip';
+    files[name] = bytes;
+    platforms[platform] = { name, size: bytes.length, sha256: sha256(bytes) };
+  }
+  return { ...files, 'vizzie-setup.json': json({ version: VERSION, platforms }) };
+}
+
 export async function releaseFiles(commit) {
   if (!commitPattern.test(commit)) throw Error('构建提交必须是完整的 40 位小写 Git 哈希。');
   const panel = await readPanel(path.join(root, 'public-doubao'));
@@ -31,8 +43,10 @@ export async function releaseFiles(commit) {
   ]);
   return {
     [connectorArchiveName]: connector,
-    ['vizzie-deskmate-first-use-' + VERSION + '-darwin-arm64.zip']: await buildPreparedArchive('darwin-arm64', panel),
-    ['vizzie-deskmate-first-use-' + VERSION + '-win32-x64.zip']: await buildPreparedArchive('win32-x64', panel),
+    ...setupAssets(
+      await buildPreparedArchive('darwin-arm64', panel),
+      await buildPreparedArchive('win32-x64', panel),
+    ),
     'vizzie-release.json': json({ version: VERSION, commit, sha256: sha256(connector), size: connector.length }),
     [`vizzie-deskmate-figma-${VERSION}.zip`]: figma,
     [`vizzie-deskmate-migration-mac-${VERSION}.zip`]: mac,

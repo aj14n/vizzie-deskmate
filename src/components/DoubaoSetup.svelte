@@ -4,7 +4,7 @@
   import { createSetup, preparationInstruction, validSetup } from '../doubao-onboarding.js';
   import { copyInstruction } from '../doubao-update-help.js';
 
-  let { canvas = $bindable(), team, connector, setup, saveSetup, connecting, ready, expired, setupHint,
+  let { canvas = $bindable(), team, setup, saveSetup, connecting, ready, expired, setupHint,
     syncDelayed, retrySetupSync } = $props();
   const modifier = /Mac/i.test(navigator.platform) ? '⌘' : 'Ctrl';
   let copying = $state(false), manual = $state(''), message = $state(''), recopied = $state(false);
@@ -31,7 +31,7 @@
     try {
       const previous = setup;
       const next = validSetup(previous) ? previous : createSetup();
-      const text = preparationInstruction({ team, connector, setup: next });
+      const text = preparationInstruction({ team, setup: next });
       try {
         await copyInstruction(text);
         if (previous !== setup || connecting) return;
@@ -98,12 +98,12 @@
           {/if}
         </li>
         <li aria-current={waiting && !manual ? 'step' : undefined} class:delayed={syncDelayed}>
-          <span class="marker" aria-hidden="true">
-            {#if syncDelayed}!{:else if waiting && !manual}<i class="spinner"></i>{:else}2{/if}
-          </span>
-          <strong>在豆包工作中发送指令</strong>
-          {#if waiting && !manual}
-            <p role="status">{syncDelayed ? '暂未同步成功，请确认本机连接器正在运行。' : '自动检查连接状态中 ...'}</p>
+          <span class="marker" aria-hidden="true">{syncDelayed ? '!' : '2'}</span>
+          <strong>请打开豆包工作，<br />粘贴提示词并自动执行安装</strong>
+          {#if syncDelayed}
+            <p role="status">暂未同步成功，请确认本机连接器正在运行。</p>
+          {:else if waiting && !manual}
+            <p class="connecting" role="status"><i class="spinner" aria-hidden="true"></i>连接中...</p>
           {/if}
         </li>
       </ol>
@@ -145,7 +145,8 @@
   li[aria-current] { color:var(--vd-ink); }
   li[aria-current] .marker { background:var(--vd-signal); color:var(--vd-signal-ink); box-shadow:0 0 0 4px var(--vd-signal-wash); }
   li.delayed .marker { background:var(--vd-warning); box-shadow:0 0 0 4px var(--vd-warning-wash); }
-  .spinner { width:13px; height:13px; border-radius:50%; border:1.6px solid; border-top-color:transparent; animation:vd-spin .9s linear infinite; }
+  .connecting { display:flex; align-items:center; gap:6px; }
+  .spinner { width:12px; height:12px; border-radius:50%; border:1.6px solid; border-top-color:transparent; animation:vd-spin .9s linear infinite; }
   .row { display:flex; align-items:center; justify-content:space-between; gap:4px; }
   strong { font-size:13px; font-weight:500; }
   li[aria-current] strong { font-weight:600; }
