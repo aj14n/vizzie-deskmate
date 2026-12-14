@@ -117,7 +117,8 @@ function checkRouting(prompt) {
   const route=prompt.blocks.at(-1);
   assert.equal(route.type,'text');
   assert.ok(route.text.startsWith(canvasRoute));
-  assert.match(route.text,/不要切换设备.*Computer Use/);
+  assert.match(route.text,/优先使用 Vizzie MCP.*figma_context.*figma_operations/);
+  assert.doesNotMatch(route.text,/Computer Use|切换设备/i);
   assert.match(route.text,/vizzie-figma[.]mjs/);
   assert.doesNotMatch(route.text,/[a-f0-9]{64}/);
   return prompt.blocks.slice(0,-1);
@@ -2942,4 +2943,36 @@ test('one simulated hour of current-turn progress keeps the task running',async 
   fake.pending.get(sessionId)({stopReason:'end_turn'});
   t.mock.timers.reset();
   await until(()=>chat.state==='done');
+});
+
+test('MCP checks pagination support on the dispatching panel before a mixed batch starts',async t=>{
+  const bridge=await fixture(t),{b,fake,request}=bridge,chat=b.store.create();
+  await request('/chats/'+chat.id+'/turn',body());
+  await until(()=>fake.prompts.length===1);
+  const client=await nativeClient(t,fake,chat.id);
+  const peer=await canvasPeer(t,bridge,selection);
+  const {tools}=await client.listTools();
+  assert.ok(tools.some(tool=>tool.name==='figma_delivery'));
+  assert.ok(!tools.some(tool=>tool.name==='figma_execute'));
+  const schema=tools.find(tool=>tool.name==='figma_operations').inputSchema.properties.operations.items.properties;
+  assert.equal(schema.offset.minimum,0);
+  assert.ok(schema.fields.items.enum.includes('counterAxisSizingMode'));
+  const context=async()=>JSON.parse((await client.callTool({name:'figma_context',arguments:{}})).content[0].text);
+  const call=operations=>client.callTool({name:'figma_operations',arguments:{description:'Check capability',operations}});
+  assert.equal((await context()).pagedReads,false);
+  for(const op of [{op:'find',offset:0},{op:'inspect',fields:['primaryAxisSizingMode']}]){
+    const blocked=await call([{op:'create',type:'FRAME'},op]);
+    assert.match(blocked.content[0].text,/整批未发送/);
+  }
+  assert.equal(peer.calls().length,0);
+  await peer.target({...selection,pagedReads:1});
+  assert.equal((await context()).pagedReads,true);
+  const read=call([{op:'find',offset:200}]);
+  await until(()=>peer.calls().length===1);
+  const [message]=peer.calls();
+  assert.equal(message.operations[0].offset,200);
+  const {operationKey,digest,callId,binding}=message;
+  peer.send({type:'canvas_result',operationKey,digest,callId,chatId:chat.id,requestId:binding.requestId,
+    result:{fileKey:selection.fileKey,pageId:selection.pageId,results:[{total:200,next:null,nodes:[]}]}});
+  assert.deepEqual(JSON.parse((await read).content[0].text).results,[{total:200,next:null,nodes:[]}]);
 });

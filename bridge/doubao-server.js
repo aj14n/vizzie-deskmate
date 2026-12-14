@@ -23,7 +23,7 @@ import { connectorUpdater, validRecovery } from './doubao-connector-update.js';
 import { publicUpdateFailure } from './doubao-update-issues.js';
 import { fetchConnectorCatalog } from './doubao-update-proof.js';
 import { installedPython } from "./doubao-python.js";
-import { CANVAS_PROTOCOL, DELIVERABLE_OPERATIONS, MAX_TEXT_LENGTH, MAX_ASSET_BYTES } from './doubao-operation-contract.js';
+import { AXIS_SIZING_FIELDS, CANVAS_PROTOCOL, DELIVERABLE_OPERATIONS, MAX_TEXT_LENGTH, MAX_ASSET_BYTES } from './doubao-operation-contract.js';
 import { saveAsset, publishImage, assetBytes, prepareInputs, saveInputs, imageType } from './doubao-assets.js';
 import { listReplyFiles, readReplyFile, recordReplyFiles, verifyReplyFile } from './doubao-reply-files.js';
 import { CanvasExports } from './doubao-canvas-exports.js';
@@ -50,6 +50,7 @@ const workspaceInstructions = [
 
 // Recognize only exact copies of earlier managed files.
 const previousWorkspaceInstructionDigests = new Map([
+  [3248, '782ae57ad9756f71567c386b3f46bf1dffb606da09a60884fdafdeb0d5d23d5c'],
   [2060, '05d23be42d1fbe8efcf11001c7af5454b63c1af362e311d417b43d44f601b918'],
   [378, '9c413d37d97b1bb4727247136428cd068fb05910064f1d3b6d02ac75f9d69a7e'],
   [1091, '5ae95467314da37c2b92c65df84efc4e2bf49f00ebdaa9eb1e17d88e94fc011b'],
@@ -636,6 +637,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
   function registerCanvasTarget(peer,msg) {
     const target={fileKey:short(msg.fileKey,160),pageId:short(msg.pageId,120),protocol:msg.protocol};
     target.panelId=panelId(msg.panelId);
+    target.pagedReads=msg.pagedReads===1;
     target.key=canvasTargetKey(target);
     target.receiptLookup=msg.receiptLookup===1&&target.fileKey===msg.fileKey&&target.pageId===msg.pageId?1:0;
     const changed=target.key!==peer.target?.key||target.receiptLookup!==peer.target?.receiptLookup;
@@ -757,7 +759,11 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     if(res.destroyed||!turnActive(chat,binding.requestId)||Date.now()>=expiresAt)throw Error('画布请求已失效，未发送操作。');
     if(chat.toolReceipts[key])return replay(chat.toolReceipts[key]);
     const {peer,pinned}=route;
-    if(!peer)throw Error(route.error+' 本批未发送。恢复后先用 figma_operations 只读检查，不要切换设备或使用 Computer Use。');
+    if(!peer)throw Error(route.error+' 本批未发送。恢复后先用 figma_operations 只读检查。');
+    if (!peer.target.pagedReads && operations.some(op=>op.offset!==undefined ||
+        Array.isArray(op.fields) && op.fields.some(field=>AXIS_SIZING_FIELDS.includes(field)))) {
+      throw Error('当前面板不支持分页或布局轴读取，整批未发送。请更新面板，或缩小检索范围并仅使用基础字段。');
+    }
     const writes=operations.some(op=>{
       if(op.op==='set')return op.width!==undefined||op.height!==undefined||Object.keys(op.props??{}).length>0;
       return op.op==='remove'||DELIVERABLE_OPERATIONS.includes(op.op);
@@ -1170,8 +1176,12 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         refreshPromptTimeout(scope.turn);
         const checkActive=()=>{if(!active())throw Error('本轮 MCP 连接已过期。');};
         await handleMcp(req,res,body,{
-          context:nodeId=>({...figmaContext(selection,selectionImages,nodeId),liveCanvas:canvasRouteFor(binding).state,
-            ...(chat.delivery?{delivery:deliverySummary(chat.delivery),needsReadback:scope.turn.needsReadback}:{})}),
+          context:nodeId=>{
+            const {peer,state}=canvasRouteFor(binding);
+            return {...figmaContext(selection,selectionImages,nodeId),liveCanvas:state,
+              ...(peer?{pagedReads:peer.target.pagedReads}:{}),
+              ...(chat.delivery?{delivery:deliverySummary(chat.delivery),needsReadback:scope.turn.needsReadback}:{})};
+          },
           delivery:async args=>{
             const {turn}=scope;
             if(turn.checkingDelivery || [...canvasCalls.values()].some(call=>call.chat===chat && call.writes))

@@ -795,3 +795,52 @@ test('bitmap wrappers, hidden text, incorrect masters and incorrect layer names 
   instance.name=items[1].name;
   assert.equal((await call({action:'verify'})).summary.verified,1);
 });
+
+test('invalid structured properties and queries are checked before any new node exists', async () => {
+  for (const [bad, reason] of [
+    [{op:'create', type:'TEXT', props:{character:'wrong key'}}, /characters/],
+    [{op:'inspect', fields:['unsupported']}, /读取字段/],
+    [{op:'inspect', children:true, offset:-1}, /offset/],
+  ]) {
+    const r=runtime();
+    await assert.rejects(executeOperations(r.host,binding,[{op:'create',type:'FRAME'},bad],()=>false),reason);
+    assert.equal(r.creations(),0);
+  }
+});
+
+test('paged reads keep the original page and include matching results beyond the first 200',async()=>{
+  const r=runtime(),page=r.host.currentPage;
+  const list=Object.assign(r.create('FRAME'),{primaryAxisSizingMode:'FIXED',counterAxisSizingMode:'AUTO'});
+  const expected=[];
+  for(let i=0;i<240;i++){
+    const row=Object.assign(r.create('TEXT'),{name:'Row',characters:i===223?'needle':'regular'});
+    list.appendChild(row);
+    expected.push(row.id);
+    if(i%3===0)list.appendChild(r.create('RECTANGLE'));
+  }
+  page.loadAsync=async()=>{};
+  const visible={...page,id:'9:0',children:[]};
+  r.setPage(visible);
+  const run=operations=>executeOperations(r.host,binding,operations,()=>false,{boundPage:page});
+  const query={op:'inspect',nodeId:list.id,children:true,fields:['primaryAxisSizingMode','counterAxisSizingMode']};
+  const match={op:'find',nodeId:list.id,name:'Row'};
+  const {results:[first,last,all,rest,empty,filtered]}=await run([
+    query,{...query,offset:200},{...match,offset:0},{...match,offset:200},
+    {...match,offset:240},{...match,textContains:'needle',offset:0},
+  ]);
+  assert.equal(first.primaryAxisSizingMode,'FIXED');
+  assert.equal(first.counterAxisSizingMode,'AUTO');
+  for(const [a,b,key,ids] of [[first,last,'children',list.children.map(n=>n.id)],[all,rest,'nodes',expected]]){
+    assert.equal(a.next,200);
+    assert.equal(b.next,null);
+    assert.equal(a.total,ids.length);
+    assert.equal(b.total,ids.length);
+    assert.deepEqual([...a[key],...b[key]].map(n=>n.id),ids);
+  }
+  assert.deepEqual(empty,{nodes:[],total:240,next:null});
+  assert.equal(filtered.total,1);
+  assert.equal(filtered.nodes[0].id,expected[223]);
+  for(const offset of [-1,1.5,'10',null])await assert.rejects(run([{...match,offset}]),/offset/);
+  assert.equal(r.host.currentPage,visible);
+  assert.equal(visible.children.length,0);
+});

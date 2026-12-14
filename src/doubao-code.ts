@@ -252,7 +252,7 @@ figma.ui.onmessage = async (message: any) => {
       await lookupCanvasReceipt(message);
     } else if (message.type === 'init') {
       const config = await figma.clientStorage.getAsync(DOUBAO_STORAGE);
-      figma.ui.postMessage({ type: 'init', requestId: message.requestId, protocol:CANVAS_PROTOCOL,receiptLookup:1,config: config || {}, favorites: await figma.clientStorage.getAsync(FAVORITES).catch(() => []) || [], selection: await selection() });
+      figma.ui.postMessage({ type: 'init', requestId: message.requestId, protocol:CANVAS_PROTOCOL,pagedReads:1,receiptLookup:1,config: config || {}, favorites: await figma.clientStorage.getAsync(FAVORITES).catch(() => []) || [], selection: await selection() });
     } else if (message.type === 'save-favorites') {
       if (!Array.isArray(message.names) || !message.names.every((name: unknown) => typeof name === 'string')) return;
       await figma.clientStorage.setAsync(FAVORITES, message.names);

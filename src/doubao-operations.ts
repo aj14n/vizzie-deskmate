@@ -1,4 +1,4 @@
-import { READABLE_FIELDS, EDITABLE_FIELDS, DELIVERABLE_OPERATIONS, MAX_TEXT_LENGTH } from '../bridge/doubao-operation-contract.js';
+import { OPERATION_KINDS, READABLE_FIELDS, EDITABLE_FIELDS, DELIVERABLE_OPERATIONS, MAX_TEXT_LENGTH } from '../bridge/doubao-operation-contract.js';
 import { exportSettings, exportFile, type SaveExport } from './doubao-export.js';
 type Binding = { fileKey: string; pageId: string; requestId: string; chatId: string; nodes: {id:string}[] };
 type Operation = {op:string;[key:string]:any};
@@ -73,6 +73,30 @@ function safeValue(value:any,depth=0):void {
 export async function executeOperations(host:PluginAPI,binding:Binding,operations:Operation[],isRevoked:()=>boolean,limits:{waitMs?:number;totalMs?:number;expiresAt?:number;boundPage?:PageNode}={},saveExport?:SaveExport) {
   if(!Array.isArray(operations)||operations.length<1||operations.length>100)throw Error('每次调用需要 1–100 项操作。');
   safeValue(operations);
+  // A misspelled field in a later operation must not leave earlier creations behind.
+  for (const op of operations) {
+    if (!op || typeof op.op !== 'string') throw Error('画布操作无效。');
+    if (op.op !== 'check_delivery' && !OPERATION_KINDS.includes(op.op)) throw Error('不支持的画布操作 ' + op.op);
+    if (op.props !== undefined) {
+      if (!op.props || typeof op.props !== 'object' || Array.isArray(op.props)) throw Error('props 必须是对象。');
+      for (const key of Object.keys(op.props)) {
+        if (!editable.has(key)) throw Error('不支持修改属性 ' + key + (key === 'character' ? '，文字内容请用 characters。' : ''));
+      }
+    }
+    if (op.op === 'inspect' && op.fields !== undefined &&
+        (!Array.isArray(op.fields) || op.fields.length > readable.size || op.fields.some((f:any) => !readable.has(f)))) {
+      throw Error('读取字段不在允许范围。可用字段：' + [...readable].join(', '));
+    }
+    if (op.offset !== undefined && (!Number.isSafeInteger(op.offset) || op.offset < 0 ||
+        !(op.op === 'find' || op.op === 'inspect' && op.children === true))) {
+      throw Error('offset 只能用于 find 或 inspect children，且须为非负整数。');
+    }
+    if (op.deliverable !== undefined) {
+      const ancestor = (op.op === 'text_edit' || op.op === 'replace_image_fill') && typeof op.deliverable === 'string' && op.deliverable.length > 0 && op.deliverable.length <= 300;
+      if (typeof op.deliverable !== 'boolean' && !ancestor) throw Error('交付节点标记无效。');
+      if (op.deliverable && !deliverableOperations.has(op.op)) throw Error('只有成功写入的节点可以标记为交付物。');
+    }
+  }
   const deadline=Math.min(Date.now()+(limits.totalMs??45000),limits.expiresAt??Infinity);
   const page = limits.boundPage ?? host.currentPage;
   const check=()=>{
@@ -127,7 +151,6 @@ export async function executeOperations(host:PluginAPI,binding:Binding,operation
   function remember(op:Operation,node:SceneNode){created.push(node.id);if(op.as)aliases.set(op.as,node);return node;}
   function snapshot(node:any,fields?:string[]){
     const list=fields||['id','name','type','x','y','width','height','characters'];
-    if(!Array.isArray(list)||list.length>40||list.some(f=>!readable.has(f)))throw Error('读取字段不在允许范围。可用字段：'+READABLE_FIELDS.join(', '));
     const data:Record<string,any>={id:node.id,type:node.type,parentId:node.parent?.type==='PAGE'?node.parent.id:node.parent?.type==='DOCUMENT'?undefined:node.parent?.id};
     for(const key of list){
       if(!(key in node)) continue;
@@ -143,10 +166,9 @@ export async function executeOperations(host:PluginAPI,binding:Binding,operation
     return data;
   }
   async function properties(node: any, props: any, resizeText = false) {
-    if (props !== undefined && (!props || typeof props !== 'object' || Array.isArray(props))) throw Error('props 必须是对象。');
     const entries = Object.entries(props ?? {});
     for (const [key] of entries) {
-      if (!editable.has(key) || !(key in node)) throw Error('不支持修改属性 ' + key);
+      if (!(key in node)) throw Error('不支持修改属性 ' + key);
     }
     if (isText(node)) {
       if (props?.characters !== undefined && (typeof props.characters !== 'string' || props.characters.length > MAX_TEXT_LENGTH)) {
@@ -290,17 +312,40 @@ export async function executeOperations(host:PluginAPI,binding:Binding,operation
   const results:any[]=[];
   try { for(const op of operations){
     check();
-    if (!op || typeof op.op !== 'string') throw Error('画布操作无效。');
-    if (op.deliverable !== undefined) {
-      const ancestor = (op.op === 'text_edit' || op.op === 'replace_image_fill') && typeof op.deliverable === 'string' && op.deliverable.length > 0 && op.deliverable.length <= 300;
-      if (typeof op.deliverable !== 'boolean' && !ancestor) throw Error('交付节点标记无效。');
-      if (op.deliverable && !deliverableOperations.has(op.op)) throw Error('只有成功写入的节点可以标记为交付物。');
-    }
+    const offset = op.offset ?? 0;
     if(op.op==='check_delivery')results.push(await checkDelivery(op));
-    else if(op.op==='inspect'){const n=await get(op.nodeId||'page');const result:any=snapshot(n,op.fields);if(op.children&&'children'in n)result.children=n.children.slice(0,200).map((c:any)=>snapshot(c,op.fields));results.push(result);}
-    else if(op.op==='find'){
-      const root=await get(op.nodeId||'page');if(!('children'in root))throw Error('查找根节点没有子层。');const found:any[]=[];let count=0;
-      const visit=(n:any)=>{if(++count>5000)throw Error('查找超过 5000 个节点，请缩小范围。');const match=(!op.type||n.type===op.type)&&(!op.name||n.name===op.name)&&(!op.nameContains||n.name.includes(op.nameContains))&&(!op.textContains||isText(n)&&n.characters.includes(op.textContains));if(match&&found.length<200)found.push(snapshot(n));if('children'in n)for(const c of n.children)visit(c);};for(const n of root.children)visit(n);results.push({nodes:found});
+    else if (op.op === 'inspect') {
+      const n = await get(op.nodeId || 'page');
+      const result: any = snapshot(n, op.fields);
+      if (op.children && 'children' in n) {
+        const children = n.children;
+        result.children = children.slice(offset, offset + 200).map((c:SceneNode) => snapshot(c, op.fields));
+        if (op.offset !== undefined || children.length > 200) {
+          result.total = children.length;
+          result.next = offset + result.children.length < result.total ? offset + result.children.length : null;
+        }
+      }
+      results.push(result);
+    } else if (op.op === 'find') {
+      const root = await get(op.nodeId || 'page');
+      if (!('children' in root)) throw Error('查找根节点没有子层。');
+      const nodes: ReturnType<typeof snapshot>[] = [];
+      let visited = 0, total = 0;
+      const visit = (n: SceneNode) => {
+        if (visited % 100 === 0) check();
+        if (++visited > 5000) throw Error('查找超过 5000 个节点，请缩小范围。');
+        const match = (!op.type || n.type === op.type) && (!op.name || n.name === op.name) &&
+          (!op.nameContains || n.name.includes(op.nameContains)) &&
+          (!op.textContains || isText(n) && n.characters.includes(op.textContains));
+        if (match) {
+          if (total >= offset && nodes.length < 200) nodes.push(snapshot(n));
+          total++;
+        }
+        if ('children' in n) for (const child of n.children) visit(child);
+      };
+      for (const child of root.children) visit(child);
+      const next = offset + nodes.length < total ? offset + nodes.length : null;
+      results.push(op.offset !== undefined || total > 200 ? {nodes, total, next} : {nodes});
     }else if(op.op==='fonts'){const fonts=await wait(host.listAvailableFontsAsync(),'字体目录读取');check();results.push({fonts:fonts.filter(f=>!op.family||f.fontName.family===op.family).slice(0,300).map(f=>f.fontName)});}
     else if (op.op === 'text_ranges' || op.op === 'text_edit') {
       const n = await get(op.nodeId);

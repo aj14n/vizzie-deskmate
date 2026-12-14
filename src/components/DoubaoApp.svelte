@@ -180,7 +180,7 @@
 
   let socket: WebSocket | null = null, reconnect: ReturnType<typeof setTimeout> | null = null, disposed = false;
   let viewGeneration = 0, socketGeneration = 0, executorProtocol = 0;
-  let executorReceiptLookup = 0, receiptLookup: { id: string; socket: WebSocket } | undefined;
+  let pagedReads = 0, executorReceiptLookup = 0, receiptLookup: { id: string; socket: WebSocket } | undefined;
   let syncRun: SyncRun | undefined, cachePairing: string | undefined;
   const eventCache = new Map<string, EventStream>();
   const nativeInitId = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
@@ -734,7 +734,7 @@
 
   function registerTarget() {
     if (connected && socket?.readyState === WebSocket.OPEN && selection) {
-      socket.send(JSON.stringify({ type: 'target', fileKey: selection.fileKey, pageId: selection.pageId, protocol: executorProtocol, receiptLookup: executorReceiptLookup, panelId: nativeInitId }));
+      socket.send(JSON.stringify({ type: 'target', fileKey: selection.fileKey, pageId: selection.pageId, protocol: executorProtocol, pagedReads, receiptLookup: executorReceiptLookup, panelId: nativeInitId }));
     }
   }
 
@@ -1623,6 +1623,7 @@
       selection = m.selection;
       favorites = Array.isArray(m.favorites) ? m.favorites : [];
       executorProtocol = m.protocol || 0;
+      pagedReads = m.pagedReads === 1 ? 1 : 0;
       executorReceiptLookup = m.receiptLookup === 1 ? 1 : 0;
       token = m.config.token || '';
       chatId = m.config.chatId || '';

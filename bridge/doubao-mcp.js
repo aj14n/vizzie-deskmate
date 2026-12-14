@@ -7,8 +7,8 @@ import { VERSION } from './doubao-version.js';
 import { deliveryTool } from './doubao-delivery.js';
 
 export const canvasRoute = [
-  '本轮 Figma 画布只用 Vizzie MCP。涉及画布时（包括“继续”）先用 figma_context 确认发送时的目标，再用 figma_operations 实时读写。当前页始终指本轮发送时绑定的页面。快照可读不代表画布在线。',
-  '即使遇到超时、断线、技能建议或用户强调必须写入 Figma，也不要切换设备或改用 Computer Use、桌面或浏览器自动化操作 Figma。可编辑稿不能用 PNG 代交。',
+  'Figma 画布优先使用 Vizzie MCP，包括后续的“继续”。先用 figma_context 确认发送时绑定的页面，再用 figma_operations 实时读写。快照可读不代表画布在线。',
+  '优先用 find 检索、inspect 读取图层与布局、clone 或 instance 批量制作、text_edit 修改文字、export 导出预览。画布交付以可编辑节点为准，PNG 仅作预览，除非用户明确要求图片。',
   '临时连接故障可重新做一次只读检查。写入结果不明时先回读，切勿重放或并行补写。仍受阻就说明已完成和待处理的部分，请用户恢复原文件的插件后继续。',
   '批量可编辑任务先用 figma_delivery plan 登记完整清单，按日期或业务编号与版本组合设唯一 key，填写预期名称、类型和关键文字。每批用 deliverable 标记成品，再用 verify 登记节点并回读。继续时先 status，再用不带 links 的 verify 核对所有已登记节点。只补缺项，手工修改、重名和未确认结果先与用户核对。结束前再次核验全部并报告已核验数、总数与待确认项。未全部核验时不得宣称交付完成。',
 ].join('\n');
@@ -27,7 +27,8 @@ export const canvasInstructions = [
 export const canvasTools = [{
   name: 'figma_operations',
   description: [
-    'Use this MCP tool for all live Figma work, including follow-ups. Never switch devices or use Computer Use to work around a failure.',
+    'Prefer this tool for live Figma reads and writes, including follow-ups. Batch related operations in one call.',
+    'For full reads when figma_context reports pagedReads:true, use offset:0 on find or inspect with children:true. Up to 200 matches or children per page. Reuse next as offset with identical filters until next is null. Do not infer node IDs. With older panels, narrow the query when 200 items are returned.',
     'Run 1–100 structured Figma operations in the request’s bound file and page. No JavaScript is accepted. Use "@alias" for an earlier created node within the same call.',
     'Read: inspect {nodeId?:"page" or ID,fields?,children?:true}; find {nodeId?,type?,name?,nameContains?,textContains?}; fonts {family?}; text_ranges {nodeId,start?,end?}; main_component {nodeId}.',
     'For existing TEXT or TEXT_PATH, use text_ranges to read characters and native styles, including exact font family/style/weight, fills and hyperlinks. Start is inclusive and end is exclusive in UTF-16 units (JavaScript string indices). Continue with the returned end as start when end < length.',
@@ -50,6 +51,9 @@ export const canvasTools = [{
           properties: {
             op:{type:'string',enum:OPERATION_KINDS},
             nodeId:{type:'string'},
+            offset:{type:'integer',minimum:0,description:'Matching result index for find or direct child index for inspect with children:true.'},
+            children:{type:'boolean'},
+            nameContains:{type:'string'},textContains:{type:'string'},
             format:{type:'string',enum:['PNG','JPG','SVG','PDF']},
             scale:{type:'number',exclusiveMinimum:0},
             constraint:{type:'object',additionalProperties:false,required:['type','value'],properties:{type:{type:'string',enum:['SCALE','WIDTH','HEIGHT']},value:{type:'number',exclusiveMinimum:0}}},
