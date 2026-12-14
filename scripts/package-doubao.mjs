@@ -16,7 +16,7 @@ const runtimeFiles = [
   'bridge/doubao-mcp.js', 'bridge/doubao-operation-contract.js', 'bridge/doubao-python.js',
   'bridge/doubao-release-download.js', 'bridge/doubao-reply-files.js', 'bridge/doubao-reply.js',
   'bridge/doubao-native-release.js', 'bridge/doubao-skill-visuals.js',
-  'bridge/doubao-team-package.js', 'bridge/doubao-team-provider.js', 'bridge/doubao-server.js', 'bridge/doubao-store.js', 'bridge/doubao-update-desktop.js',
+  'bridge/doubao-team-package.js', 'bridge/doubao-team-provider.js', 'bridge/doubao-team-sync.js', 'bridge/doubao-server.js', 'bridge/doubao-store.js', 'bridge/doubao-update-desktop.js',
   'bridge/doubao-update-issues.js', 'bridge/doubao-update-login.js', 'bridge/doubao-update-proof.js',
   'bridge/doubao-version.js', 'scripts/connector-install-client.mjs', 'scripts/doubao-activation.mjs',
   'scripts/doubao-service.js', 'scripts/doubao-service-env.cjs', 'scripts/install-doubao.mjs', 'scripts/run-connector-update.mjs',

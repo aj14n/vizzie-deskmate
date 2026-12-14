@@ -39,6 +39,7 @@
   const pluginName = 'Vizzie Deskmate Local 设计同桌';
   const base = `http://localhost:${CONNECTOR_PORT}`;
   const teamConfig = readTeamConfig(document);
+  const teamPlugin = document.querySelector<HTMLMetaElement>('meta[name=vizzie-team-plugin]')?.content;
   const syncReadTimeout = 5000;
   const activeStates = ['connecting', 'running', 'waiting_permission', 'waiting_input', 'cancelling', 'finishing'];
   const stateLabels: Record<string, string> = {
@@ -93,8 +94,10 @@
   let drafts = $state<Record<string, Draft>>({});
   let refreshing = $state(false);
   let teamRefreshPending = false;
+  let skillSyncRequest = $state.raw<AbortController>();
+  let skillSyncError = $state('');
   let lastNativeRefresh = 0;
-  let nativeSettleTimer: ReturnType<typeof setTimeout> | undefined;
+  let nativeSettleTimer = $state.raw<ReturnType<typeof setTimeout> | undefined>();
   let teamInstallPending = false;
   let checkingKnowledge = $state(false), knowledgeNotice = $state('');
   let knowledgeRevision = 0;
@@ -197,6 +200,8 @@
   const teamStatusMessage = $derived(teamGuidance(team));
   const skills = $derived(panelSkills(teamSkills(team).map(s => ({scope:'plugin', ...s})))
     .map(s => ({...s, ready: skillReady(s, team?.status)})));
+  const hasSkills = $derived(skills.some(s => s.ready));
+  const showTeamGuide = $derived(teamConfig?.enterpriseOnly && !hasSkills && !!team);
   const selectedSkill = $derived(skills.find(s => s.name === skill && s.ready));
   const teamVersion = $derived(team?.packages?.length === 1 ? team.packages[0].version : undefined);
   const selectionCount = $derived(selection?.total ?? selection?.nodes?.length ?? 0);
@@ -220,9 +225,20 @@
   }
 
   function hasUnloadedTeamSkills(next: any) {
-    if (!teamConfig || next.teamSkillProtocol !== 1) return false;
+    if (!teamConfig || next?.teamSkillProtocol !== 1) return false;
     if (next.team?.nativeUpdates && ['missing', 'unavailable', 'outdated', 'version_mismatch'].includes(next.team.status)) return true;
     return teamSkills(next.team).some(skill => !skill.available);
+  }
+
+  function awaitingNativeSkills(team: any) {
+    return team?.nativeUpdates && (!team.issue || team.issue === 'syncing' || team.issue === 'disabled')
+      && ['missing', 'unavailable', 'version_mismatch'].includes(team.status);
+  }
+
+  function canSyncTeam(next: any) {
+    const team = next?.team;
+    return teamConfig?.enterpriseOnly && next?.teamSyncProtocol === 1 && team?.nativeUpdates &&
+      (team.status === 'missing' || team.status === 'unavailable' && (!team.issue || ['disabled', 'syncing'].includes(team.issue)));
   }
 
   function teamGuidance(team: any) {
@@ -230,7 +246,7 @@
     if (team?.packages?.[0]?.source === 'preview') return '本地联调 · ' + team.packages[0].version;
     switch (team?.status) {
       case 'outdated': return team.message;
-      case 'missing': return '请在豆包工作「插件 · 技能」中启用团队插件，新建工作任务后刷新。找不到插件时，请联系管理员确认权限。';
+      case 'missing': return '暂未检测到团队技能。请在豆包工作左侧「插件·技能」中安装或启用团队插件，再回到「全部技能」同步。';
       case 'ambiguous': return '请在豆包工作的插件管理中只保留一个团队插件版本，再点「刷新」。';
       case 'incompatible': return '请在豆包工作中更新团队插件，再点「刷新」。';
       case 'version_mismatch': return '请在豆包工作中更新团队插件并新建对话，再点「刷新」。';
@@ -241,10 +257,10 @@
           case 'account_unavailable': return '暂时无法确认豆包账号。请确认已登录豆包工作，再点「刷新」。';
           case 'permission': return '当前账号没有团队插件权限，请联系管理员开通后刷新。';
           case 'local_access': return '请检查本机连接器对豆包工作技能目录的读取权限，再点「刷新」。';
-          case 'disabled': return '团队插件已停用，请在豆包工作「插件 · 技能」中启用后刷新。';
+          case 'disabled': return '团队插件已停用，请在豆包工作左侧「插件·技能」中启用后刷新。';
           case 'syncing': return '豆包工作正在同步团队技能，请稍后刷新。';
           case 'source_conflict': return '技能来源与团队插件不符，请联系管理员核对后刷新。';
-          default: return '请在豆包工作中启用团队插件并新建对话，再点「刷新」。';
+          default: return '请在豆包工作中启用团队插件，再回到「全部技能」同步。';
         }
       default: return '';
     }
@@ -503,7 +519,7 @@
     if (next === 'chat' && previous !== 'chat' && !awayFromLatest) void scrollToLatest();
     if (!focus) return;
     if (next === 'setup') panel.querySelector<HTMLButtonElement>('.vd-setup button')?.focus();
-    else if (next === 'skills') searchInput?.focus();
+    else if (next === 'skills') (searchInput || viewHeading)?.focus();
     else if (next === 'settings') viewHeading?.focus();
     else if (previous !== 'chat') promptInput?.focus();
   }
@@ -781,6 +797,7 @@
     teamReturnTimer = setTimeout(() => {
       teamReturnTimer = undefined;
       if (pairing !== token || generation !== socketGeneration || !shouldRefreshTeamOnReturn()) return;
+      if (skillSyncRequest) return;
       if (refreshing) teamRefreshPending = true;
       else {
         teamInstallPending = false;
@@ -927,7 +944,7 @@
     }
   }
 
-  const canAutoUpdate = $derived(autoUpdate && !savingPreference && synchronized && !busy && !sending
+  const canAutoUpdate = $derived(!skillSyncRequest && autoUpdate && !savingPreference && synchronized && !busy && !sending
     && !openingChat && !creatingChat && !updating && !feedback && !recoveryNeeded && !migrationTarget
     && !knowledgeUpdating && !checkingReleases && !updateNotice && !downloadingHelper && updater === 'available');
 
@@ -1160,6 +1177,61 @@
     void readKnowledge(true);
   }
 
+  function watchNativeInstall() {
+    clearTimeout(nativeSettleTimer);
+    nativeSettleTimer = undefined;
+    const team = capabilities?.team;
+    const pending = awaitingNativeSkills(team);
+    if (!pending && !(team?.nativeUpdates && ['ready', 'outdated'].includes(team.status))) return;
+    // Session creation can finish before the CLI has written both files and
+    // install records. Re-read the paired catalog without opening more sessions.
+    const delays = pending ? [2, 3, 5, 6, 9, 15] : [12];
+    const pairing = token, generation = socketGeneration;
+    const active = () => !disposed && connected && pairing === token && generation === socketGeneration
+      && !document.hidden && !minimized && (!pending || awaitingNativeSkills(capabilities?.team));
+    function schedule(index: number) {
+      const timer = setTimeout(async () => {
+        if (nativeSettleTimer !== timer) return;
+        if (active()) await syncInstalled();
+        if (nativeSettleTimer !== timer) return;
+        nativeSettleTimer = undefined;
+        if (index + 1 < delays.length && active()) schedule(index + 1);
+      }, delays[index] * 1000);
+      nativeSettleTimer = timer;
+    }
+    schedule(0);
+  }
+
+  // Focus, polling and generic refreshes must never trigger a model request.
+  async function syncTeamAfterInstall() {
+    if (refreshing || refreshBusy || updating || !connected || !canSyncTeam(capabilities)) return;
+    const revision = ++inventoryRevision, pairing = token, generation = socketGeneration;
+    const current = () => !disposed && revision === inventoryRevision && pairing === token && generation === socketGeneration;
+    const request = new AbortController();
+    const timeout = setTimeout(() => request.abort(), 85_000);
+    clearTimeout(nativeSettleTimer);
+    nativeSettleTimer = undefined;
+    skillSyncRequest = request;
+    skillSyncError = '';
+    refreshing = true;
+    lastNativeRefresh = Date.now();
+    try {
+      const next = await api('/team-plugin/sync', {}, request.signal, true);
+      if (!current()) return;
+      validateCapabilities(next);
+      if (canSyncTeam(capabilities)) {
+        skillSyncError = '暂未同步成功，请确认当前账号已启用插件。';
+      }
+    } catch (e: any) {
+      if (!current() || blockChangedAccount(e)) return;
+      skillSyncError = e?.status === 409 ? '连接器正在同步或更新，请稍后重试。' : '同步未完成，请稍后重试。';
+    } finally {
+      clearTimeout(timeout);
+      skillSyncRequest = undefined;
+      refreshing = false;
+    }
+  }
+
   async function refreshConnection(automatic = false) {
     if (refreshing) return;
     if (!connected) { if (!automatic) await retryConnection(); return; }
@@ -1172,11 +1244,7 @@
       const next = await api('/refresh', {}, automatic ? AbortSignal.timeout(15000) : undefined, capabilities?.teamSkillProtocol === 1);
       if (!current()) return;
       validateCapabilities(next);
-      if (next.team?.nativeUpdates) {
-        // The CLI can finish installing after the opening session responds.
-        clearTimeout(nativeSettleTimer);
-        nativeSettleTimer = setTimeout(() => { if (current() && connected) void syncInstalled(); }, 12000);
-      }
+      watchNativeInstall();
       if (automatic) return;
       if (!selectedModel) changeModel(capabilities.preferred?.model);
       else if (!selectedModel.efforts?.includes(effort)) changeModel(model);
@@ -1614,6 +1682,11 @@
     sendNative({ type: 'init', requestId: nativeInitId });
     return () => { clearInterval(progressTimer); clearInterval(updateTimer); clearInterval(knowledgeTimer); catalogRequest?.abort(); };
   });
+  $effect(() => {
+    if (!connected) skillSyncRequest?.abort();
+    if (!connected || hasSkills) skillSyncError = '';
+  });
+
   onDestroy(() => {
     disposed = true;
     stopSynchronization();
@@ -1621,6 +1694,7 @@
     if (reconnect !== null) clearTimeout(reconnect);
     if (teamReturnTimer !== undefined) clearTimeout(teamReturnTimer);
     clearTimeout(nativeSettleTimer);
+    skillSyncRequest?.abort();
     window.removeEventListener('message', native);
     for (const pending of snapshots.values()) clearTimeout(pending.timer);
   });
@@ -1654,6 +1728,8 @@
   async function expand() {
     if (popover !== 'skills') { query = ''; promptInput?.resetSlash(); }
     tier = 'all';
+    if (canSyncTeam(capabilities)) void syncInstalled();
+    else if (hasUnloadedTeamSkills(capabilities)) refreshTeamOnReturn();
     await showView('skills');
   }
 
@@ -1729,6 +1805,7 @@
       else if (connected) ok = await refreshConnection();
       else await retryConnection();
       if (label === '连接状态') await checkReleases(true);
+      if (label === '技能列表' && capabilities?.team?.nativeUpdates && capabilities.team.status !== 'ready') return;
       if (ok && (!token || connected) && !error && (label !== '连接状态' || !releaseError)) toast(label + '已刷新');
     } finally { refreshBusy = false; }
   }
@@ -1937,6 +2014,15 @@
     }} />
 {/snippet}
 
+{#snippet installTeam(disabled = false)}
+  在豆包工作左侧点击「插件·技能」，<br />
+  {#if teamPlugin}
+    搜索并{disabled ? '启用' : '安装'}「<span class="vd-plugin-name">{teamPlugin}</span>」。
+  {:else}
+    安装或启用团队插件。
+  {/if}
+{/snippet}
+
 <svelte:head><title>{pluginName}</title></svelte:head>
 <svelte:window onfocus={refreshTeamOnReturn} onkeydown={windowKeydown} oninput={dismiss}
   onpointerdown={(e) => { if (popover && !footer?.contains(e.target as Node)) popover = null; }} />
@@ -1992,7 +2078,7 @@
   <div id="view-chat" class="vd-body" class:vd-hidden={view !== 'chat'} inert={drawer}>
     <div id="messages-area" class="vd-messages vd-scroll" role="log" aria-label="对话" bind:this={messagesElement} onscroll={trackScroll}>
       <DoubaoWelcome visible={welcome} bind:canvas={welcomeCanvas} {skills} {skill} {favorites} {favorite} {choose} preview={previewSkill} {expand}
-        notice={teamStatusMessage} refresh={() => refreshFrom('技能列表')} pending={refreshBusy || refreshing} />
+        showSkills={!!teamConfig} suggest={(text: string) => promptInput?.suggest(text)} disabled={!draft || sending} />
       {#if !welcome}
         <DoubaoMessages {messages} {chatId} {token} {state} {executionOpen} {interactionTurnActive} {stopping} {synchronized}
           {sendingPermission} {permission} {answerQuestion} {openNode} {replyStatusLabel} {toast} {skills} {permissionOptionLabel}
@@ -2014,7 +2100,7 @@
         <div class="vd-notice" role="alert">{selectionOverflow ? '最多可附带 12 个图层，请缩小选区。' : '所选技能不可用，请删除标签或选择其他技能。'}</div>
       {/if}
       <div class="vd-composer">
-        <DoubaoEditor bind:this={promptInput} {draft} selected={selectedSkill} {submit} {slash} {picker} {dismiss} disabled={!draft || sending} />
+        <DoubaoEditor bind:this={promptInput} {hasSkills} {draft} selected={selectedSkill} {submit} {slash} {picker} {dismiss} disabled={!draft || sending} />
         {#if draft?.attachments.length}
           <div id="draft-attachments" class="vd-draft-attachments vd-scroll" aria-label="待发送附件" bind:this={draftAttachments}>
             {#each draft.attachments as file (file.id)}
@@ -2031,10 +2117,12 @@
           <input hidden type="file" multiple bind:this={attachmentInput} onchange={addFiles} />
           <button id="attach-btn" type="button" title="添加附件" aria-label="添加附件" class="vd-tool-icon" disabled={!draft || addingFiles || sending}
             onclick={() => { popover=null; attachmentInput?.click(); }}>{@html icon('attach')}</button>
-          <button id="composer-skill-btn" type="button" title="选择技能 (/)" class="vd-skill-trigger"
-            class:is-active={popover==='skills'} disabled={!draft} onclick={() => togglePopover('skills')}>
-            {@html icon('skill')}<span>技能</span><span class="vd-kbd-hint">/</span>
-          </button>
+          {#if teamConfig}
+            <button id="composer-skill-btn" type="button" title={hasSkills ? '选择技能 (/)' : '全部技能'} class="vd-skill-trigger"
+              class:is-active={popover==='skills'} disabled={!draft} onclick={() => hasSkills ? togglePopover('skills') : expand()}>
+              {@html icon('skill')}<span>技能</span>{#if hasSkills}<span class="vd-kbd-hint">/</span>{/if}
+            </button>
+          {/if}
           <button id="run-settings-btn" type="button" class="vd-model-btn" title={modelTitle} aria-label="运行设置"
             class:is-active={popover==='run'} aria-expanded={popover==='run'} bind:this={runButton} onclick={() => togglePopover('run')}>
             <span class="vd-model-orb" aria-hidden="true"></span><span id="run-model-label" class="vd-model-label">{modelTitle}</span>{@html icon('model-chev')}
@@ -2092,34 +2180,69 @@
   </div>
 
   {#if view === 'setup'}
-    <DoubaoSetup bind:canvas={setupCanvas} team={teamConfig} {setup} {saveSetup}
+    <DoubaoSetup bind:canvas={setupCanvas} team={teamConfig} {installTeam} {setup} {saveSetup}
       connecting={!!token} ready={setupReady} expired={setupExpired} {setupHint} {syncDelayed} {retrySetupSync} />
   {:else if view === 'skills'}
     <div id="view-skills" class="vd-skills-page">
       <div class="vd-skills-head">
         <div class="vd-page-heading">
           <div style="display:flex;align-items:baseline;gap:9px">
-            <h2>全部技能</h2><span id="skills-count-badge" class="vd-count-badge">{skills.filter(s => s.ready).length} 个可用</span>
+            <h2 tabindex="-1" bind:this={viewHeading}>全部技能</h2>
+            {#if !showTeamGuide}<span id="skills-count-badge" class="vd-count-badge">{skills.filter(s => s.ready).length} 个可用</span>{/if}
           </div>
           <div class="vd-header-actions">
-            {@render refresh('page','技能列表')}
+            {#if !showTeamGuide}{@render refresh('page','技能列表')}{/if}
             <button id="page-close-btn" type="button" class="vd-icon-btn" title="返回对话" aria-label="返回对话" onclick={() => showView('chat')}>{@html icon('close')}</button>
           </div>
         </div>
-        <input id="page-search" type="text" class="vd-search-input" placeholder="搜索技能名称、作者、简介或 /命令…" bind:this={searchInput} bind:value={query} />
-        <div class="vd-segments" role="group" aria-label="筛选技能">
-          {#each [['all','全部'],['curated','仅精选'],['community','设计师贡献']] as [key,label]}
-            <button type="button" data-tier={key} class:is-active={tier===key} aria-pressed={tier===key} onclick={() => tier=key}>{label}</button>
-          {/each}
-        </div>
-      </div>
-      <DoubaoSkillList {skills} {skill} {favorites} {favorite} {choose} {query} {tier} bind:otherExpanded notice={teamStatusMessage} />
-      <div class="vd-skills-foot">
-        <span>{team?.packages?.[0]?.source === 'preview' ? '仅限开发环境' : '技能由豆包工作同步'}{team?.nativeUpdates && teamVersion ? ' · ' + teamVersion : ''}</span>
-        {#if team?.status === 'missing' && teamConfig && !teamConfig.enterpriseOnly && !knowledge}
-          <a href={teamConfig.installUrl} target="_blank" rel="noopener noreferrer" onclick={() => teamInstallPending = true}>安装团队技能</a>
+        {#if !showTeamGuide}
+          <input id="page-search" type="text" class="vd-search-input" placeholder="搜索技能名称、作者、简介或 /命令…" bind:this={searchInput} bind:value={query} />
+          <div class="vd-segments" role="group" aria-label="筛选技能">
+            {#each [['all','全部'],['curated','仅精选'],['community','设计师贡献']] as [key,label]}
+              <button type="button" data-tier={key} class:is-active={tier===key} aria-pressed={tier===key} onclick={() => tier=key}>{label}</button>
+            {/each}
+          </div>
         {/if}
       </div>
+      {#if showTeamGuide}
+        {@const syncing = !!skillSyncRequest}
+        {@const manualSync = canSyncTeam(capabilities)}
+        <div class="vd-team-guide vd-scroll">
+          {#if syncing || (team.issue === 'syncing' && !skillSyncError)}
+            <h3>{@html icon('skill', 16)}正在同步团队技能</h3>
+            <p role="status">技能就绪后会自动显示，可先返回对话。</p>
+          {:else if team.status === 'missing' || team.issue === 'disabled' || (manualSync && skillSyncError)}
+            <h3>{@html icon('skill', 16)}启用团队知识包</h3>
+            <p>{@render installTeam(team.issue === 'disabled')}</p>
+            {#if !manualSync}
+              <p>在「连接设置」更新连接器即可一键同步。旧版可在豆包工作新建任务并发送一条消息，再回来刷新。</p>
+            {/if}
+          {:else}
+            <p role="status">{teamStatusMessage || '暂时无法读取团队技能，请稍后刷新。'}</p>
+          {/if}
+          {#if manualSync}
+            {#if !syncing}
+              <p class="vd-sync-note">必要时会在独立的豆包会话里发一次「你好」。</p>
+            {/if}
+            {#if skillSyncError}<p role="status">{skillSyncError}</p>{/if}
+            <button type="button" class="vd-action is-compact is-signal" disabled={refreshBusy || refreshing || updating}
+              aria-busy={syncing} onclick={syncTeamAfterInstall}>
+              {@html icon('refresh', 14)}{syncing ? '正在同步技能…' : skillSyncError ? '重新同步' : team.issue === 'disabled' ? '已启用，同步技能' : '已安装，同步技能'}
+            </button>
+          {:else}
+            <button type="button" class="vd-action is-compact is-primary" disabled={refreshBusy || refreshing || updating}
+              onclick={() => refreshFrom('技能列表')}>{@html icon('refresh', 14)}{refreshBusy || refreshing ? '刷新中…' : '刷新技能'}</button>
+          {/if}
+        </div>
+      {:else}
+        <DoubaoSkillList {skills} {skill} {favorites} {favorite} {choose} {query} {tier} bind:otherExpanded notice={teamStatusMessage} />
+        <div class="vd-skills-foot">
+          <span>{team?.packages?.[0]?.source === 'preview' ? '仅限开发环境' : '技能由豆包工作同步'}{team?.nativeUpdates && teamVersion ? ' · ' + teamVersion : ''}</span>
+          {#if team?.status === 'missing' && teamConfig && !teamConfig.enterpriseOnly && !knowledge}
+            <a href={teamConfig.installUrl} target="_blank" rel="noopener noreferrer" onclick={() => teamInstallPending = true}>安装团队技能</a>
+          {/if}
+        </div>
+      {/if}
     </div>
   {:else if view === 'settings'}
     <section id="view-settings" class="vd-settings-page" aria-labelledby="settings-title">

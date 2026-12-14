@@ -14,6 +14,7 @@ import { mcpConfigFile } from './doubao-mcp-connection.js';
 import { VERSION } from './doubao-version.js';
 import { openUpdateDesktop } from './doubao-update-desktop.js';
 import { teamPackageManager, discoverManagedTeam, bindTeamWorkspace } from './doubao-team-package.js';
+import { syncTeamSkills } from './doubao-team-sync.js';
 import { loadTeamProvider } from './doubao-team-provider.js';
 import { applySkillMinimum } from '../src/doubao-team-config.js';
 import { isVersion } from '../src/doubao-updates.js';
@@ -198,6 +199,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
   const updater=connectorUpdater({root,ready:()=>healthy});
   const previewRoot = previewDirectory(root, port);
   const nativeFile = path.join(root, 'native-skills.json');
+  let teamSync;
   let enterpriseConfigured = !!previewRoot;
   const nativeOnly = () => enterpriseConfigured ||= fs.existsSync(nativeFile);
   const provider = nativeOnly() ? null : teamPackageOptions ?? await loadTeamProvider(root);
@@ -478,6 +480,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     }
     const permissionOptions = nativePermissionOption()?.options || [];
     return { version: VERSION, connected: healthy, models: catalog, preferred, permissionOptions, releaseManifestProtocol: 1, teamSkillProtocol: 1, teamConfigProtocol: 1, team,
+      ...(team.nativeUpdates && !previewRoot ? { teamSyncProtocol: 1 } : {}),
       ...(managed && !team.issue ? { teamUpdateProtocol: 1, teamUpdate: knowledge.status() } : {}),
       canvas: { protocol: CANVAS_PROTOCOL, backgroundWrites: false, message: '关闭 Figma 插件后画布工具尚不可用。' } };
   }
@@ -858,9 +861,9 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     if(permissionOption)turn.chat.permissionMode=mode;
     turn.chat.model=modelId;turn.chat.effort=effort;turn.chat.config=info.configOptions;
   }
-  async function checkAccount() {
+  async function checkAccount(signal) {
     if (identity) return;
-    const currentUser = await account(binary).catch(() => {
+    const currentUser = await account(binary, false, signal).catch(() => {
       void invalidatePrewarm();
       throw Object.assign(Error('无法确认豆包当前登录身份。请在豆包工作中确认已登录后重试。'), { accountIssue: 'account_unavailable' });
     });
@@ -1113,6 +1116,41 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         enterpriseConfigured = true;
         return send(200, await capabilities(skillPackage));
       }
+      if (url.pathname === '/team-plugin/sync') {
+        if (req.method !== 'POST' || !skillPackage || !body || Object.getPrototypeOf(body) !== Object.prototype || Object.keys(body).length) {
+          return send(400, {error:'技能同步请求无效。'});
+        }
+        if (teamSync || closing || maintenanceUntil > Date.now() || knowledge?.switching() || updater.status().phase === 'installing') {
+          return send(409, {error:'连接器正在同步或更新，请稍后重试。'});
+        }
+        const controller = teamSync = new AbortController();
+        const abort = () => controller.abort();
+        res.once('close', abort);
+        const timeout = setTimeout(abort, 75_000);
+        try {
+          const initial = await capabilities(skillPackage);
+          if (initial.team.issue === 'account_unavailable') return send(200, initial);
+          if (!initial.teamSyncProtocol) return send(404, {error:'当前团队不支持自动同步。'});
+          if (initial.team.status !== 'missing' && !(initial.team.status === 'unavailable' &&
+              (!initial.team.issue || ['disabled','syncing'].includes(initial.team.issue)))) return send(200, initial);
+          controller.signal.throwIfAborted();
+          await syncTeamSkills({
+            client: acpFactory({binary, cwd, ...preferred, sessionSetupTimeoutMs:30_000}), cwd,
+            readTeam: async () => (await teamCatalog(skillPackage)).team,
+            checkAccount: () => checkAccount(controller.signal), signal: controller.signal,
+          });
+          controller.signal.throwIfAborted();
+          return send(200, await capabilities(skillPackage));
+        } catch (error) {
+          if (res.destroyed) return;
+          if (error.accountIssue) throw error;
+          return send(503, {error:'未能完成技能同步，请稍后重试。'});
+        } finally {
+          res.off('close', abort);
+          clearTimeout(timeout);
+          teamSync = undefined;
+        }
+      }
       if(url.pathname==='/team-plugin/check' || url.pathname==='/team-plugin/update'){
         if(!isManaged(skillPackage))return send(404,{error:'此团队尚未配置知识服务。'});
         await checkAccount();
@@ -1144,7 +1182,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
           if(!body || typeof body.version!=='string' || Object.keys(body).some(k=>k!=='version'&&k!=='recovery'&&k!=='automatic') ||
              (Object.hasOwn(body,'automatic')&&(body.automatic!==true||port===4332||body.recovery)) ||
              (Object.hasOwn(body,'recovery')&&!validRecovery(body.recovery))) return send(400,{error:'更新请求无效。'});
-          const busy = [...store.chats.values()].some(c => activeStates.has(c.state))
+          const busy = !!teamSync || [...store.chats.values()].some(c => activeStates.has(c.state))
             || closing || maintenanceUntil > Date.now() || knowledge?.switching();
           return send(202, receipt(updater.start(body.version, busy, body.recovery, body.automatic)));
         } catch(error) {
@@ -1155,6 +1193,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       if(req.method==='GET'&&url.pathname==='/capabilities')return send(200,await capabilities(skillPackage));
       if(req.method==='POST'&&url.pathname==='/maintenance'){
         if(body.active===false){if(body.owner!==maintenanceOwner||body.instanceId!==instanceId)return send(409,{error:'维护许可不属于本实例或本次操作。'});maintenanceUntil=0;maintenanceOwner=null;return send(200,{maintenance:false});}
+        if(teamSync)return send(409,{code:'active_tasks',error:'团队技能正在同步，请稍后重试。'});
         if(knowledge?.switching())return send(409,{error:'知识包正在切换，请稍后重试。'});
         if(!validId(body.owner))return send(400,{error:'维护操作标识无效。'});
         if(maintenanceUntil>Date.now()&&maintenanceOwner!==body.owner)return send(409,{error:'另一个维护操作正在进行，请稍后重试。'});
@@ -1324,6 +1363,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
   return {server,store,get client(){return discoveryClient;},capabilities,close:async()=>{
     knowledge?.stop();
     closing=true;
+    teamSync?.abort();
     const standbyClosed=invalidatePrewarm();
     const activeTurns=[...turns.values()];
     for(const turn of activeTurns){

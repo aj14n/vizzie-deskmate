@@ -10,7 +10,7 @@ test('the copied Agent instruction includes only a public challenge and verified
   const text = preparationInstruction({ setup });
   assert.ok(text.includes(releaseFeed));
   assert.ok(!text.includes(setup.verifier));
-  assert.doesNotMatch(text, /pairingCode|配对码|--skill-package/);
+  assert.doesNotMatch(text, /pairingCode|配对码|--skill-package|团队技能|知识包|企业提供/);
   const digest = createHash('sha256').update(setup.verifier).digest('hex');
   assert.ok(text.includes('/bin/bash ./Install.command --agent --setup-challenge ' + digest));
   assert.ok(text.includes('cmd.exe /d /c Install.cmd --agent --setup-challenge ' + digest));

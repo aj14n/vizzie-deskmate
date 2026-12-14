@@ -88,7 +88,7 @@ export async function readExternalTeamConfig(filename) {
   return { config, directory: path.join(path.dirname(resolved), 'figma-team-release') };
 }
 
-export function teamPanel(panel, value, figmaVersion) {
+export function teamPanel(panel, value, figmaVersion, pluginLabel) {
   assertGenericPanel(panel);
   const config = parseTeamConfig(value);
   if (!config) throw Error('团队配置须指定有效的 skillPackage，并选择 enterpriseOnly 或 HTTPS installUrl。');
@@ -100,9 +100,12 @@ export function teamPanel(panel, value, figmaVersion) {
   }
   if (/<meta\s+name=["']vizzie-panel-version["']/i.test(html)) throw Error('面板已包含版本号，请使用未标记的构建。');
   const version = figmaVersion === undefined ? '' : `<meta name="vizzie-panel-version" content="Ver.${figmaVersion}" />\n`;
+  // Display copy stays out of the connector's versioned verification policy.
+  const label = config.enterpriseOnly && pluginLabel
+    ? `<meta name="vizzie-team-plugin" content="${pluginLabel.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;')}" />\n` : '';
   const json = JSON.stringify(config).replaceAll('<', '\\u003c');
   const script = `<script id="${TEAM_CONFIG_SCRIPT_ID}" type="application/json">${json}</script>\n`;
-  return { ...panel, 'index.html': Buffer.from(html.slice(0, headEnd) + version + script + html.slice(headEnd)) };
+  return { ...panel, 'index.html': Buffer.from(html.slice(0, headEnd) + version + label + script + html.slice(headEnd)) };
 }
 
 async function readNotices(directory) {
