@@ -1329,32 +1329,44 @@
     const pending = setup;
     setupHint = '';
     if (!pending || token) return;
+    const started = Date.now();
     const remind = setTimeout(() => {
-      setupHint = '请查看豆包工作进度。准备失败时，在原对话中重试。已完成仍未连接时，请检查 Figma 本地网络权限。';
+      setupHint = '错过扫码或安装完成后仍未连接？请在豆包工作原对话中重试完整安装指令。若仍未连接，请检查 Figma 本地网络权限。';
     }, 60000);
     let timer: ReturnType<typeof setTimeout>;
-    let controller: AbortController;
+    let controller: AbortController | undefined;
     async function poll() {
+      if (controller || disposed || pending !== setup || token) return;
+      clearTimeout(timer);
       if (!validSetup(pending)) {
         setup = undefined;
         setupExpired = true;
         save();
         return;
       }
-      controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), Math.min(syncReadTimeout, pending.expiresAt - Date.now()));
-      const authorized = await claimSetup(base, pending, controller.signal).catch(() => undefined);
+      const request = controller = new AbortController();
+      const timeout = setTimeout(() => request.abort(), Math.min(syncReadTimeout, pending.expiresAt - Date.now()));
+      const authorized = await claimSetup(base, pending, request.signal).catch(() => undefined);
       clearTimeout(timeout);
+      controller = undefined;
       if (disposed || pending !== setup || token) return;
       if (authorized && validSetup(pending)) {
         setup = undefined;
         await pair(authorized);
       } else {
-        timer = setTimeout(poll, Math.min(2000, Math.max(0, pending.expiresAt - Date.now())));
+        const interval = Date.now() - started < 5 * 60_000 ? 2000 : 30_000;
+        timer = setTimeout(poll, Math.min(interval, Math.max(0, pending.expiresAt - Date.now())));
       }
     }
+    function resume() {
+      if (!document.hidden) void poll();
+    }
+    window.addEventListener('focus', resume);
+    document.addEventListener('visibilitychange', resume);
     void poll();
     return () => {
+      window.removeEventListener('focus', resume);
+      document.removeEventListener('visibilitychange', resume);
       clearTimeout(remind);
       clearTimeout(timer);
       controller?.abort();

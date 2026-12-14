@@ -1,3 +1,4 @@
+import { bootstrapFiles } from '../src/doubao-bootstrap.js';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -15,7 +16,7 @@ const tagPattern = /^v(0|[1-9]\d{0,8})(\.(0|[1-9]\d{0,8})){2}$/;
 const commitPattern = /^[a-f0-9]{40}$/;
 
 export function setupAssets(mac, windows) {
-  const files = {};
+  const files = Object.fromEntries(Object.entries(bootstrapFiles).map(([name, script]) => [name, Buffer.from(script)]));
   const platforms = {};
   for (const [platform, bytes] of [['darwin-arm64', mac], ['win32-x64', windows]]) {
     if (!bytes.length) throw Error('初装包不能为空。');

@@ -20,8 +20,8 @@ const base = process.env.VIZZIE_INSTALL_ROOT || (process.platform === 'darwin'
   ? path.join(os.homedir(), 'Library', 'Application Support', 'Vizzie Deskmate')
   : path.join(process.env.LOCALAPPDATA || os.homedir(), 'Vizzie Deskmate'));
 
-async function install(action = 'setup') {
-  const child = spawn(process.execPath, [path.join(root, 'scripts/install-doubao.mjs'), action], {
+async function install(action = 'setup', progress) {
+  const child = spawn(process.execPath, [path.join(root, 'scripts/install-doubao.mjs'), action, ...(progress ? ['--agent'] : [])], {
     cwd: root, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true,
     env: { ...process.env, VIZZIE_SETUP_DIALOG: '1' },
   });
@@ -34,6 +34,7 @@ async function install(action = 'setup') {
     for await (const line of createInterface({ input: child.stdout })) {
       try {
         const reply = JSON.parse(line);
+        if (reply?.setupPhase === 'login') progress?.('login');
         if (reply?.pairingFile || reply?.needsLogin || reply?.verificationFailed || reply?.setupError) result = reply;
       } catch { /* Ignore progress from dependencies. */ }
     }
@@ -42,7 +43,7 @@ async function install(action = 'setup') {
   const [code, result] = await Promise.all([completion, receipt()]);
   if ((code === 0 && result?.pairingFile) || (code === 4 && result?.needsLogin)) return result;
   throw Object.assign(Error(result?.setupError || (result?.verificationFailed ? '暂时无法验证豆包登录。请检查网络后重试。' : '安装未完成，请检查网络与可用磁盘空间，然后重新打开安装器。')), {
-    issue: result?.verificationFailed ? 'verification' : 'installation',
+    issue: result?.loginFailed ? 'login' : result?.verificationFailed ? 'verification' : 'installation',
   });
 }
 
@@ -214,7 +215,7 @@ async function prepareKnowledge(connector, { source, skillPackage, minimumVersio
 
 async function installForAgent(action, progress) {
   progress('connector');
-  let result = await install(action);
+  let result = await install(action, progress);
   if (result.needsLogin) {
     progress('login');
     try { await loginForUpdate(result.command[0]); }
@@ -248,7 +249,7 @@ async function setupAgent({ values }) {
   }
   const source = path.resolve(values['team-source'] || path.join(root, 'team-source'));
   const progress = phase => console.error({ connector: '正在准备本机连接器…',
-    login: '豆包工作需要扫码登录，正在打开二维码…', knowledge: '正在检查团队知识包…' }[phase]);
+    login: '请用飞书或豆包 App 扫码，在手机上确认登录后将自动继续安装。', knowledge: '正在检查团队知识包…' }[phase]);
   let active = await verifiedConnector().catch(() => null);
   const previous = active;
   let connectorError, attemptedUpdate = false;
@@ -291,6 +292,9 @@ async function setupAgent({ values }) {
       result.connector = failure('authorization');
     }
   }
+  if (!result.approved && connectorError === 'login') {
+    result.next = '登录未完成。请在原对话中重试安装命令，用飞书或豆包 App 扫描新二维码并在手机上确认。';
+  }
   console.log(JSON.stringify(result));
   process.exitCode = result.approved ? 0 : 1;
 }
@@ -303,7 +307,7 @@ async function setup() {
   const action = hasTeam && previous && hasNewerRelease(previous.version, VERSION) ? 'update' : 'setup';
   let result = await install(action);
   if (result.needsLogin) {
-    if (ask('请用自己的账号登录豆包工作。扫码完成后，安装会自动继续。', '打开登录二维码') !== '打开登录二维码') return;
+    if (ask('请用飞书或豆包 App 扫码，在手机上确认登录后将自动继续安装。', '打开登录二维码') !== '打开登录二维码') return;
     const pending = JSON.parse(await fs.readFile(path.join(base, 'pending-installation.json'), 'utf8'));
     await loginForUpdate(pending.binary);
     result = await install(action);

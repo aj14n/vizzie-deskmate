@@ -707,7 +707,7 @@ test('the installer frees an unpublished candidate on disk or npm failure and pr
   t.after(()=>fs.rm(fixture,{recursive:true,force:true}));
   const source=path.join(fixture,'package'),base=path.join(fixture,'installed'),versions=path.join(base,'versions');
   for(const relative of ['scripts/install-doubao.mjs','scripts/setup/prepared-runtime.mjs','scripts/doubao-activation.mjs','scripts/doubao-service.js','bridge/doubao-command.js',
-    'bridge/doubao-python.js','bridge/doubao-update-issues.js','bridge/doubao-update-proof.js','src/doubao-updates.js']){
+    'bridge/doubao-python.js','bridge/doubao-update-login.js','bridge/doubao-update-issues.js','bridge/doubao-update-proof.js','src/doubao-updates.js']){
     const target=path.join(source,relative);await fs.mkdir(path.dirname(target),{recursive:true});
     await fs.copyFile(new URL('../'+relative,import.meta.url),target);
   }
@@ -772,4 +772,19 @@ test('a missing shell launcher reuses the verified user runtime without reinstal
   runtime.checkCurrent = () => { throw Error('invalid runtime'); };
   await assert.rejects(ensureCliRuntime(runtime, install), /invalid runtime/);
   assert.equal(installs, 1);
+});
+
+test('first login overlaps staging and releases the candidate only after account verification', async () => {
+  const { prepareDuringLogin } = await import('../scripts/install-doubao.mjs');
+  let finish, started = false, discarded = 0;
+  const runtime = { discard: async () => { discarded++; } };
+  const stage = () => new Promise(resolve => { started = true; finish = () => resolve(runtime); });
+  const login = async () => { assert.equal(started, true); finish(); };
+  assert.equal(await prepareDuringLogin(stage, login, () => true), runtime);
+  assert.equal(discarded, 0);
+  await assert.rejects(prepareDuringLogin(stage, login, () => false), { loginFailed: true });
+  await assert.rejects(prepareDuringLogin(stage, async () => { finish(); throw Error('cancelled'); },
+    () => assert.fail('cancelled login was accepted')), { loginFailed: true });
+  assert.equal(discarded, 2);
+  await assert.rejects(prepareDuringLogin(async () => { throw Error('stage failed'); }, async () => {}, () => true), /stage failed/);
 });

@@ -102,7 +102,7 @@
             <textarea readonly bind:this={field} aria-label="准备指令" onclick={e => e.currentTarget.select()}
               oncopy={() => setTimeout(() => manual = '', 0)} value={manual}></textarea>
           {:else if expired}
-            <p role="alert">请复制新指令，再发给豆包工作。</p>
+            <p role="alert">即使豆包工作已提示安装完成，也请发送新指令以重新授权。无需卸载。</p>
           {/if}
         </li>
         <li aria-current={waiting && !manual ? 'step' : undefined} class:delayed={syncDelayed}>
@@ -112,6 +112,7 @@
             <p role="status">暂未同步成功，请确认本机连接器正在运行。</p>
           {:else if waiting && !manual}
             <p class="connecting" role="status"><i class="spinner" aria-hidden="true"></i>连接中...</p>
+            {#if !connecting && !setupHint}<p>如弹出登录窗口，用飞书或豆包 App 扫码，在手机上确认后会自动继续。</p>{/if}
           {/if}
         </li>
       </ol>
