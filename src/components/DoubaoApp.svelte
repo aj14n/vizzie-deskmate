@@ -120,7 +120,7 @@
   let repairFor = $state.raw<RecoveryScope | undefined>(), copiedFor: RecoveryScope | undefined;
   let actionIssue = $state(''), copyMessage = $state(''), actionBusy = $state(false);
   let helperFailed = $state(false), reviewedCatalog = $state(false), connectorAhead = $state(false);
-  const copiedUpdateHelp = '已复制，发给豆包工作 Agent 修复';
+  const copiedUpdateHelp = '修复指令已复制';
   let catalogMessage = $state(''), storageOpened = $state(false);
   let updateRead: Promise<boolean | undefined> | undefined, updateRevision = 0;
   let installed = $state({ connector: '', manifest: false });
@@ -137,7 +137,7 @@
   const targetReached = $derived(!!connectorUpdate.version && (installed.connector === connectorUpdate.version || hasNewerRelease(connectorUpdate.version, installed.connector)));
   const verifyingUpdate = $derived(connectorUpdate.phase === 'done' && !connected && connection !== 'incompatible');
   const updateIncomplete = $derived(connectorUpdate.phase === 'done' && connected && !targetReached);
-  const needsMigration = $derived(!!token && !!installed.connector && !installed.manifest && !connectorAhead);
+  const needsMigration = $derived(!!token && !!installed.connector && !canCheckReleases() && !connectorAhead);
   const offlineWithoutCatalog = $derived(!!token && !releases.connector && (connection === 'offline' || connection === 'reconnecting'));
   const recoveryVersion = $derived(releases.connector?.version);
   const failure = $derived.by(() => {
@@ -737,7 +737,7 @@
       catalogPairing = undefined;
       releases = {};
       reviewedCatalog = releaseError = false;
-      if (manifest) void checkReleases();
+      if (canCheckReleases()) void checkReleases();
     }
   }
 
@@ -1002,12 +1002,15 @@
 
   async function copyUpdateHelp(issue: string) {
     const scope: RecoveryScope = repairFor || { pairing: token, version: migrationTarget || recoveryVersion, offline: offlineWithoutCatalog };
+    const repeated = copyMessage === copiedUpdateHelp;
     copiedFor = scope;
-    copyMessage = '';
     try {
       await copyRepairInstruction({ currentVersion: installed.connector, targetVersion: scope.version,
         phase: migrationTarget || helperFailed ? 'migration' : connection === 'offline' ? 'offline' : connectorUpdate.phase, issue });
-      if (!disposed && scope.pairing === token && copiedFor === scope) copyMessage = copiedUpdateHelp;
+      if (!disposed && scope.pairing === token && copiedFor === scope) {
+        copyMessage = copiedUpdateHelp;
+        if (repeated) toast('已重新复制修复指令');
+      }
     } catch {
       if (!disposed && scope.pairing === token && copiedFor === scope) copyMessage = '未能访问剪贴板，请再点一次复制。';
     }
@@ -1017,14 +1020,9 @@
     if (actionBusy) return;
     const pairing = token, version = recoveryVersion;
     actionBusy = true;
-    if (action !== 'agent') copyMessage = '';
+    if (action !== 'copy') copyMessage = '';
     try {
       if (action === 'copy') { await copyUpdateHelp(issue); return; }
-      if (action === 'agent') {
-        try { await openUpdateDestination('doubaoWork', updater === 'available' && connected ? api : undefined); }
-        catch { /* The instruction is already on the clipboard. */ }
-        return;
-      }
       if (action === 'releases' || action === 'storage') {
         await openUpdateDestination(action, updater === 'available' && connected ? api : undefined);
         if (action === 'storage' && !disposed && pairing === token) storageOpened = true;
@@ -1048,7 +1046,7 @@
       if (action === 'login' && issue === 'doubao_login') {
         const recovery = boundRecovery('doubao_login');
         if (recovery) await updateConnector(version, recovery);
-        else await openUpdateDestination('doubaoWork', updater === 'available' && connected ? api : undefined);
+        else setLocalIssue('repair', version);
       } else if (action === 'retry') await updateConnector(version);
     } catch {
       if (disposed || pairing !== token) return;
@@ -1058,9 +1056,10 @@
 
   async function migrateLegacy() {
     const pairing = token;
-    if (!needsMigration || updating || downloadingHelper) return;
+    const canMigrate = () => (needsMigration || (releaseError && !installed.manifest)) && !updating && !downloadingHelper;
+    if (!canMigrate()) return;
     const fresh = await readConnectorUpdate();
-    if (disposed || token !== pairing || !needsMigration || updating || downloadingHelper) return;
+    if (disposed || token !== pairing || !canMigrate()) return;
     if (!fresh) return setLocalIssue('repair', 'latest');
     await useMigrationHelper('latest');
   }
@@ -1077,20 +1076,25 @@
       repairFor = undefined;
       actionIssue = '';
       migrationTarget = version;
-      migrationHint = `解压后双击「${file}」。以后可直接在这里更新。`;
+      migrationHint = `解压后双击「${file}」运行更新助手。`;
     } catch (e) {
       if (disposed || pairing !== token) return;
       setLocalIssue('repair', version);
       helperFailed = true;
-      migrationHint = '未能下载更新助手，可以请豆包工作 Agent 帮忙修复。';
+      migrationHint = '更新助手下载失败，请用修复指令重试。';
     } finally {
       downloadingHelper = false;
     }
   }
 
+  function canCheckReleases() {
+    // These two releases already support the paired catalog and fall back to the
+    // release manifest on rate limits. New connectors advertise it explicitly.
+    return installed.manifest || installed.connector === '0.2.20' || installed.connector === '0.2.21';
+  }
+
   async function checkReleases(force = false) {
-    // Older connectors call the REST API even for a local catalog query.
-    if (!token || !installed.manifest) return;
+    if (!token || !canCheckReleases()) return;
     const pairing = token, now = Date.now();
     if (catalogPairing === pairing && (checkingReleases || now - checkedAt < (force ? updateRetryInterval : updateInterval))) return;
     catalogRequest?.abort();
@@ -1110,7 +1114,7 @@
       catalogMessage = '';
       return true;
     } catch {
-      if (!disposed && installed.manifest && token === pairing && catalogRequest === controller) {
+      if (!disposed && canCheckReleases() && token === pairing && catalogRequest === controller) {
         releases = {};
         releaseError = true;
         reviewedCatalog = false;
@@ -1817,68 +1821,84 @@
   <DoubaoPermission {message} {available} {choose} {permissionOptionLabel} />
 {/snippet}
 
+{#snippet repairPrompt(issue: string, prompt: string)}
+  {@const copied = copyMessage === copiedUpdateHelp}
+  <div class="vd-repair">
+    <div class="vd-repair-message" role="status">
+      {#if copied}
+        <strong><span aria-hidden="true">{@html icon('tick', 12)}</span>{copyMessage}</strong>
+        <p>请在豆包工作中粘贴并发送。</p>
+      {:else if copyMessage}
+        <p class="vd-copy-error">{copyMessage}</p>
+      {:else}
+        <p>{prompt}</p>
+      {/if}
+    </div>
+    <button type="button" class="vd-action is-compact" class:is-primary={!copied}
+      disabled={actionBusy} onclick={() => recoverUpdate('copy', issue)}>
+      {@html icon('copy', 13)}{copyMessage ? '重新复制' : '复制修复指令'}
+    </button>
+  </div>
+{/snippet}
+
 {#snippet recovery()}
   {#if token || installed.connector}
     <div class="vd-service">
-          {#if connectorAhead}
-            <button type="button" class="secondary" onclick={() => sendNative({ type: 'close-plugin' })}>关闭插件</button>
-          {:else if feedback}
-            <div class="update-feedback">
-              <p role="status">{feedback.message}</p>
-              {#if copyMessage === copiedUpdateHelp && feedback.action === 'copy'}
-                <button type="button" class="secondary" disabled={actionBusy} onclick={() => recoverUpdate('agent', feedback!.issue)}>打开豆包工作</button>
-              {:else if storageOpened && feedback.action === 'storage'}
-                <button type="button" class="secondary" disabled={actionBusy} onclick={() => recoverUpdate('retry', feedback!.issue)}>腾出空间后重试</button>
-              {:else}
-                <button type="button" class="secondary" disabled={actionBusy}
-                  onclick={() => recoverUpdate(feedback!.action, feedback!.issue)}>{feedback.label}</button>
-              {/if}
-              {#if feedback.issue === 'access_denied' && recoveryVersion}
-                <button type="button" class="text-action" disabled={actionBusy || downloadingHelper}
-                  onclick={() => recoverUpdate('helper', feedback!.issue)}>选择已下载的安装包</button>
-              {/if}
-              {#if feedback.action !== 'copy' && (connectorUpdate.failureCount || 0) >= 2}
-                <button type="button" class="text-action" disabled={actionBusy}
-                  onclick={() => recoverUpdate(copyMessage === copiedUpdateHelp ? 'agent' : 'copy', feedback!.issue)}>{copyMessage === copiedUpdateHelp ? '打开豆包工作' : '复制修复指令'}</button>
-              {/if}
-            </div>
-          {:else if needsMigration && !updating && !migrationTarget}
-            <button type="button" class="secondary" disabled={downloadingHelper} onclick={migrateLegacy}>下载一次性更新助手</button>
-          {:else if recoveryNeeded}
-            <p role="status">暂时连不上更新程序，正在重试。</p>
-            <button type="button" class="secondary" disabled={actionBusy}
-              onclick={() => recoverUpdate(copyMessage === copiedUpdateHelp ? 'agent' : 'copy', 'repair')}>{copyMessage === copiedUpdateHelp ? '打开豆包工作' : '复制修复指令'}</button>
-            {#if assistantFallback}
-              <button type="button" class="text-action" disabled={downloadingHelper} onclick={() => useMigrationHelper(recoveryVersion!)}>使用更新助手</button>
+      {#if connectorAhead}
+        <button type="button" class="vd-action is-compact" onclick={() => sendNative({ type: 'close-plugin' })}>关闭插件</button>
+      {:else if feedback}
+        {#if feedback.action === 'copy'}
+          {@render repairPrompt(feedback.issue, helperFailed ? migrationHint : feedback.message)}
+        {:else}
+          <p role="status">{feedback.message}</p>
+          <div class="vd-recovery-actions">
+            {#if storageOpened && feedback.action === 'storage'}
+              <button type="button" class="vd-action is-compact" disabled={actionBusy} onclick={() => recoverUpdate('retry', feedback!.issue)}>腾出空间后重试</button>
+            {:else}
+              <button type="button" class="vd-action is-compact" disabled={actionBusy}
+                onclick={() => recoverUpdate(feedback!.action, feedback!.issue)}>{feedback.label}</button>
             {/if}
-          {:else if assistantFallback}
-            <button type="button" class="secondary" disabled={downloadingHelper}
-              onclick={() => useMigrationHelper(recoveryVersion!)}>使用更新助手</button>
+            {#if feedback.issue === 'access_denied' && recoveryVersion}
+              <button type="button" class="vd-action is-compact" disabled={actionBusy || downloadingHelper}
+                onclick={() => recoverUpdate('helper', feedback!.issue)}>选择已下载的安装包</button>
+            {/if}
+          </div>
+          {#if (connectorUpdate.failureCount || 0) >= 2}
+            {@render repairPrompt(feedback.issue, '仍然无法更新？')}
           {/if}
-          {#if copyMessage}<p role="status">{copyMessage}</p>{/if}
-          {#if catalogMessage}<p role="status">{catalogMessage}</p>
-          {:else if reviewedCatalog && !releases.connector && connectorUpdate.phase === 'failed' && updateIssue(connectorUpdate) === 'release_changed'}
-            <p role="status">暂时没有可获取的正式版本。</p>
-          {/if}
-          {@render knowledgeControls()}
-          {#if updateNotice && !feedback}<p role="status">{updateNotice}</p>{/if}
-          {#if migrationHint}<p role="status">{migrationHint}</p>{/if}
-          {#if migrationTarget && !feedback}
-            <details class="helper-help">
-              <summary>助手未能完成？</summary>
-              <button type="button" class="secondary" disabled={actionBusy}
-                onclick={() => recoverUpdate(copyMessage === copiedUpdateHelp ? 'agent' : 'copy', 'repair')}>{copyMessage === copiedUpdateHelp ? '打开豆包工作' : '复制修复指令'}</button>
-            </details>
-          {/if}
-          {#if token && (connection === 'incompatible' || connectorUpdate.phase === 'waiting' || migrationTarget)}
-            {#key token}<DoubaoUpdateInteractions {api} {permissionCard} />{/key}
-          {/if}
-          {#if releaseError}<p role="status">未能检查更新，请稍后刷新。</p>
-          {:else if connection === 'incompatible' && !connectorAhead && reviewedCatalog && !availableUpdate && !feedback}
-            <p role="status">暂时没有可安装的兼容版本。</p>
-            <button type="button" class="text-action" disabled={actionBusy}
-              onclick={() => recoverUpdate(copyMessage === copiedUpdateHelp ? 'agent' : 'copy', 'repair')}>{copyMessage === copiedUpdateHelp ? '打开豆包工作' : '复制修复指令'}</button>
-          {/if}
+        {/if}
+      {:else if migrationTarget}
+        {#if !copyMessage}<p role="status">{migrationHint}</p>{/if}
+        {@render repairPrompt('repair', '助手未能完成？')}
+      {:else if recoveryNeeded}
+        {@render repairPrompt('repair', '暂时连不上更新程序，正在重试。')}
+        {#if assistantFallback}
+          <button type="button" class="vd-action is-compact" disabled={downloadingHelper} onclick={() => useMigrationHelper(recoveryVersion!)}>使用更新助手</button>
+        {/if}
+      {:else if (needsMigration || (releaseError && !installed.manifest)) && !updating}
+        <div class="vd-repair">
+          <p>{releaseError ? '暂时无法检查更新。' : '此版本需要更新助手。'}</p>
+          <button type="button" class="vd-action is-compact is-signal" disabled={downloadingHelper} onclick={migrateLegacy}>
+            {@html icon('download', 13)}{downloadingHelper ? '正在准备…' : '下载一次性更新助手'}
+          </button>
+        </div>
+      {:else if assistantFallback}
+        <button type="button" class="vd-action is-compact" disabled={downloadingHelper}
+          onclick={() => useMigrationHelper(recoveryVersion!)}>使用更新助手</button>
+      {:else if releaseError}
+        <p role="status">未能检查更新，请稍后刷新。</p>
+      {:else if connection === 'incompatible' && reviewedCatalog && !availableUpdate}
+        {@render repairPrompt('repair', '暂时没有可安装的兼容版本。')}
+      {/if}
+      {#if catalogMessage}<p role="status">{catalogMessage}</p>
+      {:else if reviewedCatalog && !releases.connector && connectorUpdate.phase === 'failed' && updateIssue(connectorUpdate) === 'release_changed'}
+        <p role="status">暂时没有可获取的正式版本。</p>
+      {/if}
+      {@render knowledgeControls()}
+      {#if updateNotice && !feedback}<p role="status">{updateNotice}</p>{/if}
+      {#if token && (connection === 'incompatible' || connectorUpdate.phase === 'waiting' || migrationTarget)}
+        {#key token}<DoubaoUpdateInteractions {api} {permissionCard} />{/key}
+      {/if}
     </div>
   {/if}
 {/snippet}
@@ -2102,7 +2122,7 @@
       </div>
       <div class="vd-settings-body vd-scroll">
         <DoubaoTopology {connected} {pending} detected={!!(detectedVersion || installed.connector || connected)} label={topoLabel}
-          connectorVersion={installed.connector || detectedVersion} availableVersion={availableUpdate?.version}
+          connectorVersion={installed.connector || detectedVersion} availableVersion={feedback || migrationTarget ? undefined : availableUpdate?.version}
           autoUpdate={needsMigration ? undefined : autoUpdate} {savingPreference} {toggleAutoUpdate}
           updating={updating || verifyingUpdate} update={updateConnector} {disconnect} {setupAction} {recovery}
           latest={!!releases.connector && !hasUpdate && !releaseError} phase={connectorUpdate.phase}

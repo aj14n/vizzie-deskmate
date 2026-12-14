@@ -839,10 +839,20 @@ body { overflow: hidden; background: #0f0f11; }
 .vd-frame a { color: var(--vd-accent); }
 .vd-frame .vd-notice { display:flex; gap:6px; align-items:center; margin:6px 12px; padding:6px 9px; border-radius:9px; color:var(--vd-danger); background:var(--vd-surface); font-size:12px; }
 .vd-notice span { flex:1; max-height:74px; overflow:auto; overflow-wrap:anywhere; }
+.vd-service { display:grid; min-width:0; gap:10px; padding:12px; font-size:12px; line-height:1.55; color:var(--vd-ink-2); overflow-wrap:anywhere; }
 .vd-service:not(:has(> *)) { display:none; }
-.vd-service { padding:0 12px 10px; font-size:11.5px; color:var(--vd-muted); overflow-wrap:anywhere; }
-.vd-service p { margin:6px 0; }
-.vd-service .secondary,.vd-service .text-action { color:var(--vd-signal); padding:5px; }
+.vd-settings-body > .vd-service { flex:none; border-radius:14px; background:var(--vd-surface); box-shadow:var(--vd-inner-hl),inset 0 0 0 1px var(--vd-line-strong); }
+.vd-module-card > .vd-service { margin:0 12px; padding:11px 0 12px; border-top:1px solid var(--vd-line); }
+.vd-service p { margin:0; }
+.vd-service .secondary { color:var(--vd-signal-text); padding:5px; }
+.vd-service .vd-action { justify-self:start; }
+.vd-recovery-actions, .vd-repair { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.vd-repair { justify-content:space-between; }
+.vd-repair > p, .vd-repair-message { flex:1 1 130px; min-width:0; }
+.vd-repair-message strong { display:flex; align-items:center; gap:6px; color:var(--vd-ink); font-size:12.5px; font-weight:600; }
+.vd-repair-message strong span { display:grid; place-items:center; width:16px; height:16px; background:var(--vd-signal); color:var(--vd-signal-ink); border-radius:50%; }
+.vd-repair-message strong + p { margin-top:4px; color:var(--vd-muted); font-size:11.5px; }
+.vd-repair-message .vd-copy-error { color:var(--vd-danger); }
 .knowledge-controls {display:flex;align-items:center;justify-content:space-between}
 .vd-segments:not(:has(.is-active))::before { display:none; }
 .vd-settings-body .vd-module-card {flex:none}

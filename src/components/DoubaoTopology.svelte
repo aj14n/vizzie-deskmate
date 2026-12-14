@@ -119,9 +119,11 @@
         </div>
       </div>
     {/if}
+    {@render recovery?.()}
   </div>
+{:else}
+  {@render recovery?.()}
 {/if}
-{@render recovery?.()}
 {#if connected}
   <div id="settings-pair-card" class="vd-module-card">
     <div class="vd-module-row">
