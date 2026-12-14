@@ -4,6 +4,7 @@ import os from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { loginForUpdate } from '../bridge/doubao-update-login.js';
 import { doubaoCommand } from '../bridge/doubao-command.js';
 import { activateInstallation, ownsService, recoverPendingActivation, validateTarget } from './doubao-activation.mjs';
 import { health } from './doubao-service.js';
@@ -83,6 +84,18 @@ export async function ensureCliRuntime(runtime, install) {
     return;
   }
   await install();
+}
+
+// A new installation has no active runtime to replace. Stage its local wheels
+// during the phone confirmation, but never activate them without verified login.
+export async function prepareDuringLogin(stage, login, verify) {
+  const [runtime, session] = await Promise.allSettled([stage(), login()]);
+  if (session.status === 'rejected' || !verify()) {
+    if (runtime.status === 'fulfilled') await runtime.value.discard?.();
+    throw Object.assign(Error('豆包登录未完成。'), { loginFailed: true });
+  }
+  if (runtime.status === 'rejected') throw runtime.reason;
+  return runtime.value;
 }
 
 async function main() {
@@ -186,7 +199,9 @@ async function main() {
   const cliHelp=spawnSync(helpCommand.file,helpCommand.args,{encoding:'utf8',windowsHide:true,timeout:30000});
   if(cliHelp.status!==0||!['acp serve','model list','--export','--permission-mode'].every(flag=>cliHelp.stdout.includes(flag)))throw Error('现有豆包 CLI 缺少所需 ACP/模型能力。请先结束豆包任务，按官方流程升级 CLI，再重新安装；repair 不会静默替换正在使用的 CLI。');
   const authCommand=doubaoCommand(binary,['auth','status','--verify']);
-  const authentication=spawnSync(authCommand.file,authCommand.args,{encoding:'utf8',windowsHide:true,timeout:30000});
+  const checkLogin=()=>spawnSync(authCommand.file,authCommand.args,{encoding:'utf8',windowsHide:true,timeout:30000});
+  const authentication=checkLogin();
+  let loginDuringSetup = false;
   if(authentication.status!==0){
     const needsLogin=/未登录|请[^\n]*登录|not logged in|login required|please log in/i.test((authentication.stdout||'')+'\n'+(authentication.stderr||''));
     const pendingPath=path.join(base,'pending-installation.json'),pendingTemp=pendingPath+'.'+randomUUID()+'.next';
@@ -196,7 +211,11 @@ async function main() {
       privateCandidate = undefined;
     } finally { await fs.rm(pendingTemp,{force:true}).catch(() => {}); }
     if (waitForTasks) throw updateFailure(needsLogin ? 'doubao_login' : 'local_problem');
-    console.log(JSON.stringify(needsLogin?{needsLogin:true,command:[binary,'login','--qr=png'],next:'扫码完成后，重新执行本安装命令。已有安装记录未改变。'}:{needsLogin:false,verificationFailed:true,next:'暂时无法验证豆包登录状态。请先重试安装；持续失败时用 doubao auth status --verify 检查，已有安装和登录未改变。'}));process.exit(needsLogin?4:5);
+    loginDuringSetup = needsLogin && setup && !previous && prepared && process.argv[3] === '--agent';
+    if (!loginDuringSetup) {
+      console.log(JSON.stringify(needsLogin?{needsLogin:true,command:[binary,'login','--qr=png'],next:'扫码完成后，重新执行本安装命令。已有安装记录未改变。'}:{needsLogin:false,verificationFailed:true,next:'暂时无法验证豆包登录状态。请先重试安装；持续失败时用 doubao auth status --verify 检查，已有安装和登录未改变。'}));
+      process.exit(needsLogin?4:5);
+    }
   }
   const {service,withServiceLock}=await import(pathToFileURL(path.join(destination,'scripts/doubao-service.js')));
   const next = {release:destination,binary,data,port,label,version:release.version};
@@ -213,9 +232,14 @@ async function main() {
         keepUninstalled = !status.registered;
       }
     }
+    const stage = () => stagePythonRuntime(data,path.join(destination,'scripts','doubao-python-requirements.txt'),{ prepared });
     const result = await activateInstallation({
       base, previous, next, repair, waitForTasks, keepUninstalled, maintenanceGuard,
-      prepareRuntime: () => stagePythonRuntime(data,path.join(destination,'scripts','doubao-python-requirements.txt'),{ prepared }),
+      prepareRuntime: () => {
+        if (!loginDuringSetup) return stage();
+        console.log(JSON.stringify({ setupPhase: 'login' }));
+        return prepareDuringLogin(stage, () => loginForUpdate(binary), () => checkLogin().status === 0);
+      },
       confirmRelease: waitForTasks && process.env.VIZZIE_UPDATE_PROOF
         ? () => confirmConnectorRelease(release.version,JSON.parse(process.env.VIZZIE_UPDATE_PROOF)) : undefined,
       onPhase,
@@ -235,7 +259,7 @@ if (process.argv[1] && pathToFileURL(await fs.realpath(process.argv[1]).catch(()
     if (process.env.VIZZIE_SETUP_DIALOG !== '1') throw error;
     const safe = typeof error.code === 'string' || error.stderr || error.cmd
       ? publicUpdateFailure(error).userMessage : error.message;
-    console.log(JSON.stringify({ setupError: safe || '安装未完成，请重试。' }));
+    console.log(JSON.stringify({ loginFailed: error.loginFailed, setupError: safe || '安装未完成，请重试。' }));
     process.exit(1);
   }
   const {issue,missingBytes} = publicUpdateFailure(error);

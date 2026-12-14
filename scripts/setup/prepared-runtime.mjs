@@ -62,27 +62,34 @@ export async function stagePreparedNode(source, base, platform = process.platfor
   const target = path.join(await fs.realpath(parent), prepared.digest);
   const nodeFiles = Object.entries(prepared.files).filter(([name]) => name.startsWith('node/'));
 
-  async function verifyExisting() {
-    for (const [name, digest] of nodeFiles) await verifiedFile(target, name, digest);
+  // npm contains thousands of small files. Bound open handles and wait for
+  // every in-flight write before cleaning up a failed staging directory.
+  async function processFiles(directory, staging = false) {
+    for (let i = 0; i < nodeFiles.length; i += 16) {
+      const batch = await Promise.allSettled(nodeFiles.slice(i, i + 16).map(async ([name, digest]) => {
+        const bytes = await verifiedFile(staging ? prepared.directory : directory, name, digest);
+        if (!staging) return;
+        const output = path.join(directory, name);
+        await fs.mkdir(path.dirname(output), { recursive: true, mode: 0o700 });
+        await fs.writeFile(output, bytes, { flag: 'wx', mode: name === relativeNode ? 0o700 : 0o600 });
+      }));
+      const failed = batch.find(result => result.status === 'rejected');
+      if (failed) throw failed.reason;
+    }
   }
 
   const exists = await fs.lstat(target).then(stat => {
     if (!stat.isDirectory()) throw invalid();
     return true;
   }).catch(error => { if (error.code === 'ENOENT') return false; throw error; });
-  if (exists) await verifyExisting();
+  if (exists) await processFiles(target);
   else {
     const staged = await fs.mkdtemp(path.join(path.dirname(target), '.staging-'));
     try {
-      for (const [name, digest] of nodeFiles) {
-        const output = path.join(staged, name);
-        const bytes = await verifiedFile(prepared.directory, name, digest);
-        await fs.mkdir(path.dirname(output), { recursive: true, mode: 0o700 });
-        await fs.writeFile(output, bytes, { flag: 'wx', mode: name === relativeNode ? 0o700 : 0o600 });
-      }
+      await processFiles(staged, true);
       await fs.rename(staged, target).catch(async error => {
         if (!['EEXIST', 'ENOTEMPTY', 'EPERM'].includes(error.code)) throw error;
-        await verifyExisting();
+        await processFiles(target);
       });
     } finally {
       await fs.rm(staged, { recursive: true, force: true });

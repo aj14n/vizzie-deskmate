@@ -124,7 +124,7 @@ export async function stagePythonRuntime(root, requirementsFile, { candidates = 
     await fs.rm(temporaryMarker, {force:true});
     await fs.rm(directory, {recursive:true,force:true});
   };
-  const createVenv = python => exec(python, ['-I', '-m', 'venv', venv], { timeout: 60000, windowsHide: true });
+  const createVenv = python => exec(python, ['-I', '-m', 'venv', ...(prepared ? ['--without-pip'] : []), venv], { timeout: 60000, windowsHide: true });
   try {
     const system = prepared ? null : await compatiblePython(candidates);
     let created = false;
@@ -132,9 +132,17 @@ export async function stagePythonRuntime(root, requirementsFile, { candidates = 
       created = await createVenv(system).then(() => true, () => false);
       if (!created) await fs.rm(venv, { recursive: true, force: true });
     }
-    if (!created) await createVenv(await extractPython(directory, prepared?.pythonArchive));
+    let installer = binary;
+    if (!created) {
+      const bundled = await extractPython(directory, prepared?.pythonArchive);
+      await createVenv(bundled);
+      // The pinned distribution already contains pip. Avoid installing a second
+      // copy in the isolated image environment just to unpack two local wheels.
+      if (prepared) installer = bundled;
+    }
     const index = prepared ? ['--no-index', '--find-links', prepared.wheelhouse] : ['--index-url', 'https://pypi.org/simple'];
-    await exec(binary, ['-I', '-m', 'pip', '--isolated', 'install', '--no-input', '--disable-pip-version-check',
+    await exec(installer, ['-I', '-m', 'pip', '--isolated', ...(prepared ? ['--python', binary] : []),
+      'install', '--no-input', '--disable-pip-version-check', ...(prepared ? ['--no-compile'] : []),
       ...index, '--require-hashes', '--only-binary=:all:', '--no-deps', '-r', requirementsFile,
     ], { timeout: 180000, windowsHide: true, env: { ...process.env, PIP_CONFIG_FILE: os.devNull } });
     if (!await verifyPackages(binary, versions)) throw Error('新环境无法导入发行包声明的 Pillow 与 NumPy。');
