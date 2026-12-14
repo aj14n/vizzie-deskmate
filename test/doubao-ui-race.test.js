@@ -1996,3 +1996,24 @@ test('page confirmation preserves the draft, takes a fresh snapshot and only con
   assert.equal(context.drafts.A.prompt,'');
   assert.equal(context.drafts.A.targetWarning,undefined);
 });
+
+test('the editor ignores a trailing IME caret break but preserves spaces and intentional line breaks',()=>{
+  const src=fs.readFileSync(new URL('../src/components/DoubaoEditor.svelte',import.meta.url),'utf8').split('</script>')[0].split('<script lang="ts">')[1];
+  const editor=ts.createSourceFile('Editor.ts',src,ts.ScriptTarget.ESNext,true,ts.ScriptKind.TS);
+  const read=editor.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name.text==='read');
+  const js=ts.transpileModule(read.getText(editor),{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
+  const draft={},node={nodeName:'DIV',querySelector:()=>null};
+  const context=vm.createContext({node,draft,Node:{TEXT_NODE:3},remember(){}});
+  vm.runInContext(js,context);
+  function prompt(...parts){
+    node.childNodes=parts.map(text=>text===null?{nodeName:'BR'}:{nodeType:3,textContent:text});
+    node.childNodes.forEach((child,i)=>child.nextSibling=node.childNodes[i+1]);
+    context.read();
+    return draft.prompt;
+  }
+  assert.equal(prompt(null,''),'');
+  assert.equal(prompt('你好',null,''),'你好');
+  assert.equal(prompt('你好',null,'','世界'),'你好\n世界');
+  assert.equal(prompt(null,null,''),'\n');
+  assert.equal(prompt('\u00a0'),' ');
+});
