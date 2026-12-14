@@ -54,6 +54,8 @@ test('desktop recovery supports only the two fixed operating system actions',asy
   await openUpdateDestination('storage',async (...args) => {sent=args;});
   assert.equal(sent[0],'/connector-update/open');
   assert.deepEqual(sent[1],{destination:'storage'});
+  assert.equal(hasUpdateDestination('doubaoWork'),false);
+  await assert.rejects(openUpdateDestination('doubaoWork'),/开通/);
   assert.equal(hasUpdateDestination('__proto__'),false);
   await assert.rejects(openUpdateDestination('https://example.com/'),/开通/);
 });

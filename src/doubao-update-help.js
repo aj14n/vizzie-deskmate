@@ -58,20 +58,20 @@ export async function copyInstruction(text, failureMessage = '复制失败，请
 }
 
 export function hasUpdateDestination(key) {
-  return key === 'doubaoWork' || key === 'storage' || Object.hasOwn(updateLinks,key);
+  return key === 'storage' || Object.hasOwn(updateLinks,key);
 }
 
 export async function openUpdateDestination(key, api) {
   if (!hasUpdateDestination(key)) throw Error('此入口尚未开通。');
   let url = updateLinks[key];
-  if (key === 'doubaoWork' || key === 'storage') {
+  if (key === 'storage') {
     if (api) {
       try {
         await api('/connector-update/open', {destination:key}, AbortSignal.timeout(4000));
         return;
       } catch { /* A legacy or offline installation can still use the OS-registered link. */ }
     }
-    url = key === 'doubaoWork' ? 'doubaoworkapp://' : /Windows/i.test(navigator.userAgent) ? 'ms-settings:storagesense' : 'x-apple.systempreferences:com.apple.settings.Storage';
+    url = /Windows/i.test(navigator.userAgent) ? 'ms-settings:storagesense' : 'x-apple.systempreferences:com.apple.settings.Storage';
   }
   const link = document.createElement('a');
   link.href = url;

@@ -49,9 +49,8 @@ $form.Controls.Add($layout)
 [Console]::Write($form.Tag)
 $form.Dispose()`;
 
-// AppleScript dialogs allow at most three buttons, including cancellation.
-export function ask(message, primary, alternate) {
-  const buttons = ['稍后再说', ...(alternate ? [alternate] : []), primary];
+export function ask(message, primary, cancel = '稍后再说') {
+  const buttons = [cancel, primary];
   const options = {encoding:'utf8', windowsHide:true};
   const result = process.platform === 'darwin'
     ? spawnSync('/usr/bin/osascript', ['-e',macDialog,'--',message,...buttons], options)
@@ -71,16 +70,15 @@ export async function offerRepair(details) {
   const copy = '复制修复指令';
   if (ask('连接器需要协助修复。复制指令后，请把它发给豆包工作 Agent。',copy) !== copy) return;
   const input = repairInstruction({...details,phase:'migration'});
-  const result = process.platform === 'darwin'
-    ? spawnSync('/usr/bin/pbcopy',[],{input,env:{...process.env,LC_ALL:'en_US.UTF-8'}})
-    : spawnSync('powershell.exe',['-NoProfile','-STA','-Command',"Add-Type -AssemblyName System.Windows.Forms; [Console]::InputEncoding=[Text.UTF8Encoding]::new($false); [Windows.Forms.Clipboard]::SetText([Console]::In.ReadToEnd())"],{input,windowsHide:true});
-  if (result.status !== 0) {
-    console.log('复制未完成。请回到插件的连接设置，点「复制修复指令」。');
-    return;
-  }
-  if (ask('指令已复制。打开豆包工作，粘贴并发给 Agent。','打开豆包工作') === '打开豆包工作') {
-    await openUpdateDesktop('doubaoWork').catch(() => console.log('请手动打开豆包工作，粘贴并发送已复制的指令。'));
-  }
+  do {
+    const result = process.platform === 'darwin'
+      ? spawnSync('/usr/bin/pbcopy',[],{input,env:{...process.env,LC_ALL:'en_US.UTF-8'}})
+      : spawnSync('powershell.exe',['-NoProfile','-STA','-Command',"Add-Type -AssemblyName System.Windows.Forms; [Console]::InputEncoding=[Text.UTF8Encoding]::new($false); [Windows.Forms.Clipboard]::SetText([Console]::In.ReadToEnd())"],{input,windowsHide:true});
+    if (result.status !== 0) {
+      console.log('复制未完成。请回到插件的连接设置，点「复制修复指令」。');
+      return;
+    }
+  } while (ask('修复指令已复制。请在豆包工作中粘贴并发送。', '重新复制', '关闭') === '重新复制');
 }
 
 export async function recoveryAction(problem, details, count) {

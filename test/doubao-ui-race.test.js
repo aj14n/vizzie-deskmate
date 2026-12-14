@@ -13,7 +13,7 @@ import { doubaoReplies, latestTurnOutcome } from '../bridge/doubao-reply.js';
 const source = fs.readFileSync(new URL('../src/components/DoubaoApp.svelte', import.meta.url), 'utf8').match(/<script lang="ts">([\s\S]*?)<\/script>/)[1];
 const ast = ts.createSourceFile('DoubaoApp.ts', source, ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS);
 const tested = [
-  'cancel', 'submit', 'snapshot', 'addFiles', 'remainingInputBytes', 'openChat', 'registerChatView', 'changePermissionMode', 'teamSkills', 'skillReady', 'checkReleases', 'pair', 'watchSetup', 'saveSetup', 'finishSetup',
+  'cancel', 'submit', 'snapshot', 'addFiles', 'remainingInputBytes', 'openChat', 'registerChatView', 'changePermissionMode', 'teamSkills', 'skillReady', 'canCheckReleases', 'checkReleases', 'pair', 'watchSetup', 'saveSetup', 'finishSetup',
   'canvasStatusLabel', 'permissionOptionLabel', 'togglePanel', 'applyPanelState', 'native', 'permission', 'connectEvents', 'receive', 'rememberEvents',
   'boundRecovery', 'recoverUpdate', 'copyUpdateHelp',
   'setLocalIssue', 'reachedVersion', 'clearVerifiedRecovery', 'decodeUpdate', 'noteUpdateDelay', 'readConnectorUpdate', 'updateConnector', 'migrateLegacy', 'useMigrationHelper', 'validateCapabilities', 'recordInstalled',
@@ -43,7 +43,7 @@ function view(overrides = {}) {
     lastNativeRefresh: 0, nativeSettleTimer: undefined, inventoryRevision: 0, readingInventory: 0, refreshing: false, teamRefreshPending: false, teamInstallPending: false,
     teamReturnTimer: undefined, teamConfig: null, knowledge: null, knowledgeRevision: 0, checkingKnowledge: false, knowledgeNotice: '', knowledgeUpdating: false, teamVersion: '',
     savingPreference: false, autoUpdate: undefined, updateRevision: 0, updateRead: undefined, updateNotice: '', statusUnavailableSince: 0,
-    repairFor: undefined, copiedFor: undefined, actionBusy: false, actionIssue: '', helperFailed: false, copyMessage: '', copiedUpdateHelp: '已复制，发给豆包工作 Agent 修复',
+    repairFor: undefined, copiedFor: undefined, actionBusy: false, actionIssue: '', helperFailed: false, copyMessage: '', copiedUpdateHelp: '修复指令已复制',
     storageOpened: false, catalogMessage: '', connectorAhead: false,
     updateFeedback, updateIssue, document: { hidden: false },
     reviewedCatalog: true, recoveryVersion: '0.2.15', releases: { connector: { version: '0.2.15' } },
@@ -217,7 +217,7 @@ test('copying repair instructions passes only bounded context and displays an ac
   });
   await context.recoverUpdate('copy', 'repair');
   assert.deepEqual(copied, { currentVersion: '0.2.13', targetVersion: '0.2.15', phase: 'migration', issue: 'repair' });
-  assert.equal(context.copyMessage, '已复制，发给豆包工作 Agent 修复');
+  assert.equal(context.copyMessage, '修复指令已复制');
 });
 
 test('checking a retired recommendation or an unpublished package does not submit the stale version', async () => {
@@ -239,36 +239,59 @@ const waitForAbort = signal => new Promise((_, reject) => {
   signal.addEventListener('abort', () => reject(signal.reason), { once: true });
 });
 
-test('only a paired connector advertising manifest reads may check releases', async () => {
+test('unpaired panels and unknown legacy versions do not query the release endpoint', async () => {
   const calls = [];
   const { context } = view({
     token: '', view: 'setup', teamConfig: { native: {} },
-    api: async (route, body, signal) => {
-      calls.push(route);
-      assert.equal(body, undefined);
-      assert.equal(signal.aborted, false);
-      return releaseCatalog;
-    },
+    api: async route => { calls.push(route); return releaseCatalog; },
   });
   await context.checkReleases();
   context.token = 'paired';
-  for (const version of ['0.2.19', '0.2.20', '0.2.21']) {
+  for (const version of ['0.2.19', '0.2.21-rc.1', '0.2.99', '']) {
     context.recordInstalled({ version });
     await context.checkReleases(true);
     assert.equal(context.releases.connector, undefined);
   }
   assert.deepEqual(calls, []);
-  context.recordInstalled({ version: '0.2.22', releaseManifestProtocol: 1 });
-  await settled();
-  assert.deepEqual(calls, ['/connector-release']);
-  assert.deepEqual(context.releases, releaseCatalog);
 });
 
-test('pre-manifest versions use the standalone helper without starting their API-based updater', async () => {
+test('0.2.20 and 0.2.21 can update in place through the same paired routes as manifest connectors', async () => {
+  for (const version of ['0.2.20', '0.2.21', '0.2.22']) {
+    const next = version === '0.2.22' ? '0.2.23' : '0.2.22';
+    const posts = [], lookups = [];
+    const { context } = view({
+      installed: {connector: '', manifest: false}, releases: {},
+      api: async (route, body, signal) => {
+        if (route === '/connector-release') {
+          assert.equal(body, undefined);
+          assert.equal(signal.aborted, false);
+          lookups.push(route);
+          return { connector: { ...releaseCatalog.connector, version: next, url: releaseCatalog.connector.url.replaceAll('0.2.16', next) } };
+        }
+        assert.equal(route, '/connector-update');
+        if (body) posts.push(JSON.parse(JSON.stringify(body)));
+        return { phase: posts.length ? 'preparing' : 'idle', version: next, updateProtocol: 2,
+          ...(version === '0.2.20' ? {} : { autoUpdate: true }) };
+      },
+      downloadMigrationHelper: () => assert.fail('unexpected helper'),
+    });
+    context.recordInstalled({ version, releaseManifestProtocol: version === '0.2.22' ? 1 : undefined });
+    await settled();
+    assert.deepEqual(lookups, ['/connector-release']);
+    assert.equal(context.releases.connector?.version, next);
+    await context.readConnectorUpdate();
+    assert.equal(context.autoUpdate, version === '0.2.20' ? undefined : true);
+    await context.updateConnector(next);
+    assert.deepEqual(posts, [{version:next}]);
+    assert.equal(context.connectorUpdate.phase, 'preparing');
+  }
+});
+
+test('older versions without a release lookup use the standalone helper only when idle', async () => {
   for (const phase of ['idle', 'waiting', 'installing']) {
     const downloads = [];
     const { context } = view({
-      installed: { connector: '0.2.21', manifest: false }, needsMigration: true,
+      installed: { connector: '0.2.19', manifest: false }, needsMigration: true,
       api: async (route, body) => {
         assert.equal(route, '/connector-update');
         assert.equal(body, undefined);
@@ -637,22 +660,43 @@ test('a verified local repair preserves a copy confirmation for a different upda
   assert.equal(context.copyMessage, context.copiedUpdateHelp);
 });
 
-test('a cold offline copy with no version clears on verified recovery even while the Agent is opening', async () => {
+test('copy can be repeated, including after a clipboard failure, without launching another app', async () => {
+  const writes = [], toasts = [], opened = [];
+  const {context} = view({
+    toast: text => toasts.push(text),
+    openUpdateDestination: async key => opened.push(key),
+    copyRepairInstruction: async info => {
+      writes.push(info);
+      if (writes.length === 3) throw Error('denied');
+    },
+  });
+  for (let i = 0; i < 4; i++) {
+    await context.recoverUpdate('copy','repair');
+    if (i === 2) assert.match(context.copyMessage, /剪贴板/);
+    else assert.equal(context.copyMessage, context.copiedUpdateHelp);
+  }
+  assert.deepEqual(opened, []);
+  assert.equal(writes.length, 4);
+  assert.deepEqual(writes[1], writes[0]);
+  assert.deepEqual(toasts, ['已重新复制修复指令']);
+});
+
+test('reconnecting during a repeated copy clears the offline acknowledgment', async () => {
   const { context, ws } = reconnectingPanel(route => route === '/chats' ? [] : { seq: 2, state: 'done', events: [] });
   context.offlineWithoutCatalog = true;
   context.recoveryVersion = undefined;
   context.copyRepairInstruction = async () => {};
-  await context.copyUpdateHelp('repair');
-  let opened;
-  context.openUpdateDestination = () => new Promise(resolve => { opened = resolve; });
-  const opening = context.recoverUpdate('agent', 'repair');
+  await context.recoverUpdate('copy','repair');
+  let finish;
+  context.copyRepairInstruction = () => new Promise(resolve => { finish = resolve; });
+  const copying = context.recoverUpdate('copy', 'repair');
   assert.equal(context.copyMessage, context.copiedUpdateHelp);
   context.offlineWithoutCatalog = false;
   ws.message({ type: 'ready' });
   await settled();
   assert.equal(context.connected, true);
-  opened();
-  await opening;
+  finish();
+  await copying;
   assert.equal(context.copyMessage, '');
 });
 
