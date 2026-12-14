@@ -452,3 +452,34 @@ test('message history retains attachment metadata and only reports explicit perm
   assert.equal(reply.outcome.canvas, null);
   assert.equal(reply.finishedAt - reply.sentAt, 10000);
 });
+
+test('closing pending questions and permissions preserves the final reply and canvas proof',()=>{
+  const t=transcript();
+  t.user('Continue');
+  t.append('question',{id:'input'});
+  t.append('permission',{id:'access',options:[]});
+  t.start('write',true);
+  t.end('write',{deliverables:[]});
+  t.answer('Four instances saved.','answer');
+  t.append('permission_resolved',{id:'access',outcome:'cancelled'});
+  t.append('question_resolved',{id:'input',action:'cancel'});
+  t.append('finished',{state:'done',stopReason:'end_turn'});
+  const [turn]=t.view('done');
+  assert.deepEqual(texts(turn.body),['Four instances saved.']);
+  assert.equal(turn.outcome.reply,'done');
+  assert.equal(turn.outcome.canvas,'verified');
+  assert.deepEqual(latestTurnOutcome(t.history,'done'),turn.outcome);
+  assert.equal(turn.questions[0].resolution.action,'cancel');
+});
+
+test('a normal end does not turn a partially verified checklist into a full delivery',()=>{
+  const t=transcript(),delivery={total:3,verified:1,review:1,remaining:1};
+  t.user('Three items');
+  t.append('delivery',delivery);
+  assert.deepEqual(latestTurnOutcome(t.history,'running').delivery,delivery);
+  t.answer('Some items are ready.','answer');
+  t.append('finished',{state:'done',stopReason:'end_turn'});
+  assert.equal(t.view('done')[0].outcome.reply,'done');
+  assert.deepEqual(t.view('done')[0].delivery,delivery);
+  assert.deepEqual(latestTurnOutcome(t.history,'done').delivery,delivery);
+});

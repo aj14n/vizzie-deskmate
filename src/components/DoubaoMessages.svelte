@@ -98,7 +98,7 @@
     </div>
   {/each}
 
-  {#if model || steps.length || permissions.length || reply.questions.length || reply.body.length || replyLabel || reply.notices.length || written || reply.images.length || reply.files.length || reply.exports.length}
+  {#if model || steps.length || permissions.length || reply.questions.length || reply.body.length || replyLabel || reply.notices.length || written || reply.delivery || reply.images.length || reply.files.length || reply.exports.length}
     <div class="vd-msg-assistant is-entering" style:--enter-i={Math.min(index * 2 + 1, 5)}>
       <div class="vd-msg-author">
         <span class="vd-avatar" class:is-live={live}>{@html mark(20)}</span>
@@ -126,6 +126,13 @@
           <DoubaoText text={message.text} {openNode} rich
             previewGeneratedImages={reply.done && !reply.images.some((asset: any) => asset.source === 'published')} />
         {/each}
+        {#if reply.delivery}
+          {@const progress = reply.delivery}
+          <div class="vd-delivery" role="status">
+            <progress max={progress.total} value={progress.verified} aria-label="已核验成品"></progress>
+            <span>{reply.done && progress.verified && progress.verified < progress.total ? '部分完成 · ' : ''}已核验 {progress.verified}/{progress.total} 件{progress.review ? ' · ' + progress.review + ' 件待核对' : ''}{progress.remaining ? ' · ' + progress.remaining + ' 件待完成' : ''}</span>
+          </div>
+        {/if}
         {#if replyLabel}
           <strong class:attention={reply.outcome.reply !== 'cancelled'}>{replyLabel}</strong>
         {/if}
@@ -176,4 +183,6 @@
   .vd-msg-user-wrap, .vd-msg-assistant { flex: none; min-width: 0; }
   .user-text { white-space: pre-wrap; }
   .attention { color: var(--vd-danger); }
+  .vd-delivery { display:grid; gap:5px; font-size:12px; margin:8px 0; }
+  .vd-delivery progress { width:100%; height:5px; accent-color:var(--vd-signal-strong); }
 </style>

@@ -75,6 +75,9 @@ figma.on('selectionchange', () => void changed());
 figma.on('currentpagechange', () => void changed());
 let canvasQueue: Promise<void> = Promise.resolve();
 const revoked = new Set<string>();
+// Only a send snapshot grants access after a page switch. Preview snapshots
+// and other panels must never expand the scope of an existing turn.
+const sentPages = new Map<string, { requestId: string; page: PageNode }>();
 const canvasReceiptPrefix = 'vizzie-doubao-tool-v2/';
 const isCallId = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9-]{36}$/i.test(value);
 
@@ -187,6 +190,11 @@ async function runCanvas(message: any) {
   const binding=message.binding;
   if(!binding||typeof message.operationKey!=='string'||!message.operationKey.endsWith('/'+binding.chatId+'/'+binding.requestId+'/'+message.callId))throw Error('画布调用绑定无效。');
   const scope=binding.chatId+'/'+binding.requestId;
+  const sent = sentPages.get(binding.chatId);
+  const boundPage = message.pinned && sent?.requestId === binding.requestId ? sent?.page : undefined;
+  if (message.pinned && (!boundPage || boundPage.removed || boundPage.id !== binding.pageId || figma.fileKey !== binding.fileKey)) {
+    throw Error('原页面绑定已失效，未执行本批操作。请在原页面重新发送。');
+  }
   const expiresAt=message.expiresAt;
   if(!Number.isSafeInteger(expiresAt)||expiresAt>Date.now()+60000)throw Error('画布截止时间无效，请更新连接程序和插件。');
   const active=()=>{if(revoked.has(scope))throw Error('本轮画布调用已撤销。');if(Date.now()>=expiresAt)throw Error('画布调用已过期，未执行剩余操作。请先回读目标。');};
@@ -204,7 +212,7 @@ async function runCanvas(message: any) {
   journal.push(key);
   while(journal.length>128){const old=journal.shift();if(old!==key)await storage(figma.clientStorage.deleteAsync(old));}
   await storage(figma.clientStorage.setAsync('vizzie-doubao-tool-journal',journal));
-  const result=await executeOperations(figma,binding,message.operations,()=>revoked.has(scope),{expiresAt},async(file,index)=>{
+  const result=await executeOperations(figma,binding,message.operations,()=>revoked.has(scope),{expiresAt,boundPage},async(file,index)=>{
     let asset: Record<string, unknown> | undefined;
     for(let offset=0;offset<file.bytes.length;offset+=EXPORT_CHUNK_BYTES){
       active();
@@ -234,7 +242,9 @@ figma.ui.onmessage = async (message: any) => {
     if (message.type === 'canvas_export_ack') {
       const pending=exportAcks.get(message.key);
       if(pending&&pending.digest===message.digest)pending.finish(message);
-    } else if (message.type === 'revoke_request') {
+    } else if (message.type === 'release-page' || message.type === 'revoke_request') {
+      if (sentPages.get(message.chatId)?.requestId === message.requestId) sentPages.delete(message.chatId);
+      if (message.type === 'release-page') return;
       revoked.add(message.chatId+'/'+message.requestId);
       for(const pending of exportAcks.values())if(pending.scope===message.chatId+'/'+message.requestId)pending.finish({error:'导出请求已撤销。'});
       figma.ui.postMessage({type:'request_revoked',revokeId:message.revokeId,chatId:message.chatId,requestId:message.requestId});
@@ -259,7 +269,12 @@ figma.ui.onmessage = async (message: any) => {
       figma.closePlugin();
       return;
     } else if (message.type === 'snapshot') {
-      figma.ui.postMessage({ type: 'snapshot', requestId: message.requestId, selection: await selection(true, message.previewBudget) });
+      const page = figma.currentPage;
+      const captured = await selection(true, message.previewBudget);
+      if (isCallId(message.chatId) && isCallId(message.requestId)) {
+        sentPages.set(message.chatId, { requestId: message.requestId, page });
+      }
+      figma.ui.postMessage({ type: 'snapshot', requestId: message.requestId, selection: captured });
     } else if (message.type === 'set-panel-minimized' && typeof message.minimized === 'boolean') {
       try {
         setPanelMinimized(message.minimized);

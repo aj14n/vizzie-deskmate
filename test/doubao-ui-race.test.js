@@ -58,7 +58,7 @@ function view(overrides = {}) {
     disposed: false, connection: 'online', synchronization: 'synced', chats: [], minimized: true, latestTurnOutcome,
     AbortSignal, AbortController, setTimeout, clearTimeout, syncReadTimeout: 5000,
     sending: false, canSend: true, state: 'running', error: '',
-    makeId: () => 'request', snapshots: new Map(),
+    makeId: () => 'request', nativeInitId:'a'.repeat(32), snapshots: new Map(),
     nativeSender: { source: null, origin: 'https://www.figma.com' },
     sendNative({ type, requestId }) {
       assert.equal(type, 'snapshot');
@@ -1426,9 +1426,15 @@ test('submitting a selected skill carries its version and digest through the sna
     capabilities: teamCapabilities('ready', [exampleSkill]),
     api: async (route, body, signal, scoped) => requests.push({ route, body, scoped }),
   });
+  let snapshot;
+  const send=context.sendNative;
+  context.sendNative=message=>{snapshot=message;send(message);};
   await context.submit();
   const { route, body, scoped } = requests[0];
   assert.equal(route, '/chats/A/turn');
+  assert.equal(snapshot.chatId,'A');
+  assert.equal(snapshot.requestId,body.requestId);
+  assert.equal(body.panelId,context.nativeInitId);
   assert.equal(scoped, true);
   assert.equal(body.skill, 'a');
   assert.equal(body.expectedTeamVersion, '0.2.3');
@@ -1966,4 +1972,27 @@ test('legacy and blocked panels never request a prompt, and late manual sync can
   await retry;
   assert.equal(panel.capabilities.team.status, 'missing');
   assert.equal(calls.length,2);
+});
+
+test('page confirmation preserves the draft, takes a fresh snapshot and only confirms on the explicit action',async()=>{
+  const requests=[];
+  const {context}=view({
+    fail:e=>context.error=e.message,
+    api:async (route,body)=>{
+      requests.push(body);
+      if(requests.length<3){
+        throw vm.runInContext("Object.assign(new Error('Page changed'),{confirmTarget:'confirm-this-page'})",context);
+      }
+    },
+  });
+  context.drafts.A.prompt='继续';
+  await context.submit();
+  assert.equal(context.drafts.A.prompt,'继续');
+  assert.equal(context.drafts.A.targetWarning.message,'Page changed');
+  await context.submit();
+  assert.equal(requests[1].confirmTarget,undefined);
+  await context.submit(context.drafts.A.targetWarning.token);
+  assert.equal(requests[2].confirmTarget,'confirm-this-page');
+  assert.equal(context.drafts.A.prompt,'');
+  assert.equal(context.drafts.A.targetWarning,undefined);
 });

@@ -860,6 +860,7 @@ body { overflow: hidden; background: #0f0f11; }
 .vd-frame a { color: var(--vd-accent); }
 .vd-frame .vd-notice { display:flex; gap:6px; align-items:center; margin:6px 12px; padding:6px 9px; border-radius:9px; color:var(--vd-danger); background:var(--vd-surface); font-size:12px; }
 .vd-notice span { flex:1; max-height:74px; overflow:auto; overflow-wrap:anywhere; }
+.vd-notice .vd-target-confirm { flex:none; color:var(--vd-ink); text-decoration:underline; }
 .vd-service { display:grid; min-width:0; gap:10px; padding:12px; font-size:12px; line-height:1.55; color:var(--vd-ink-2); overflow-wrap:anywhere; }
 .vd-service:not(:has(> *)) { display:none; }
 .vd-settings-body > .vd-service { flex:none; border-radius:14px; background:var(--vd-surface); box-shadow:var(--vd-inner-hl),inset 0 0 0 1px var(--vd-line-strong); }
