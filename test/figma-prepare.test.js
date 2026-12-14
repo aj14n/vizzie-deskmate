@@ -212,21 +212,26 @@ test('organization builds require a public verification policy and keep it out o
   await fs.writeFile(catalog, JSON.stringify(native));
   const { config } = await readExternalTeamConfig(file);
   assert.deepEqual(config, { ...team, configRevision: 1, native });
-  const setup = createSetup(), text = preparationInstruction({ setup, team: config });
-  const releases = 'https://github.com/aj14n/vizzie-deskmate/releases';
-  assert.ok(text.includes(releases + '/latest/download/vizzie-setup.json'));
-  assert.ok(text.includes(releases + '/download/v<版本>/vizzie-deskmate-first-use-<版本>-<平台>.zip'));
-  assert.doesNotMatch(text, /api\.github\.com|expanded_assets|tag_name|digest|vizzie-release\.json/);
-  assert.match(text, /curl -fsSL.*curl\.exe/);
-  assert.match(text, /darwin-arm64.*win32-x64/);
-  assert.match(text, /platforms.*name/);
-  assert.match(text, /解压前.*字节数.*SHA-256.*size 和 sha256/);
-  assert.match(text, /缺失.*不符.*停止/);
-  assert.equal(text.split('--setup-challenge ' + createHash('sha256').update(setup.verifier).digest('hex') + ' --panel-config').length, 3);
-  assert.match(text, /knowledge\.phase 为 pending/);
-  assert.match(text, /approved 为 true/);
-  assert.match(text, /--panel-config/);
-  for (const secret of [setup.verifier, team.skillPackage, native.updates.publicKey, '--skill-package', '--skill-version']) {
-    assert.ok(!text.includes(secret));
+  const setup = createSetup();
+  const assets = setupAssets(Buffer.from('mac'), Buffer.from('windows'));
+  const challenge = createHash('sha256').update(setup.verifier).digest('hex');
+  for (const [platform, file] of [['MacIntel', 'vizzie-setup.sh'], ['Win32', 'vizzie-setup.ps1']]) {
+    const text = preparationInstruction({ setup, team: config, platform });
+    assert.ok(text.includes('https://github.com/aj14n/vizzie-deskmate/releases/download/v' + VERSION + '/' + file));
+    assert.ok(text.includes(createHash('sha256').update(assets[file]).digest('hex')));
+    assert.equal(text.split(challenge).length, 2);
+    assert.equal(text.match(/curl(?:\.exe)? -qfsSL/g).length, 1);
+    assert.doesNotMatch(text, /<版本>|<平台>|api\.github\.com|vizzie-setup\.json/);
+    assert.ok(assets[file].includes(setupFeed));
+    assert.match(assets[file].toString(), /--agent --setup-challenge .* --panel-config/);
+    assert.match(text, /knowledge\.phase 为 pending/);
+    assert.match(text, /知识包为可选功能/);
+    assert.match(text, /飞书或豆包 App 扫码.*手机上确认/);
+    assert.doesNotMatch(text, /提醒我.*启用团队插件/);
+    assert.match(text, /approved 为 true/);
+    for (const secret of [setup.verifier, team.skillPackage, native.updates.publicKey, '--skill-package', '--skill-version']) {
+      assert.ok(!text.includes(secret));
+    }
   }
+  assert.throws(() => preparationInstruction({ setup, team: config, platform: 'Linux' }), /桌面版/);
 });

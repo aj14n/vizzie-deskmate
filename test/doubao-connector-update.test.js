@@ -1,4 +1,6 @@
 import test from 'node:test';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import http from 'node:http';
@@ -227,17 +229,39 @@ test('disk deficits are measured and broad filesystem permission failures do not
 
 test('explicit Doubao login shows only the official local PNG and retains no raw CLI diagnostics', async t => {
   const {loginForUpdate}=await import('../bridge/doubao-update-login.js');
-  const {spawn}=await import('node:child_process');
   const info=await installation(t),png=path.join(info.base,'official-login.png');
   await fs.writeFile(png,Buffer.from('89504e470d0a1a0a','hex'));
   const shown=[];
+  let child;
   const launch=(file,args,options)=>{
     assert.deepEqual(args,['login','--qr=png']);
     assert.deepEqual(options.stdio,['ignore','pipe','pipe']);
-    return spawn(process.execPath,['-e',"console.error('private-token');console.log('QR_IMAGE='+process.argv[1])",png],options);
+    child=new EventEmitter();
+    child.stdout=new PassThrough();
+    child.stderr=new PassThrough();
+    child.kill=()=>child.emit('close',null);
+    child.stderr.write('private-token\n');
+    child.stdout.write('QR_IMAGE='+png+'\n');
+    return child;
   };
-  await loginForUpdate(process.execPath,{launch,show:async file=>shown.push(file)});
-  assert.deepEqual(shown,[png]);
+  const show=bytes=>{
+    const viewer=new EventEmitter();
+    viewer.kill=()=>{viewer.closed=true;viewer.emit('close');};
+    viewer.bytes=bytes;
+    shown.push(viewer);
+    if (shown.length===1) child.stderr.write('QR_IMAGE='+png+'\n');
+    else setImmediate(()=>child.emit('close',0));
+    return viewer;
+  };
+  await loginForUpdate(process.execPath,{launch,show});
+  assert.equal(shown.length,2);
+  assert.ok(shown.every(viewer=>viewer.closed && viewer.bytes.equals(Buffer.from('89504e470d0a1a0a','hex'))));
+  await assert.rejects(loginForUpdate(process.execPath,{launch,show:()=>{
+    const viewer=new EventEmitter();
+    viewer.kill=()=>{};
+    setImmediate(()=>viewer.emit('close'));
+    return viewer;
+  }}),{issue:'doubao_login'});
   await fs.writeFile(png,'private-token');
   await assert.rejects(loginForUpdate(process.execPath,{launch,show:()=>assert.fail('bad PNG opened')}),error=>{
     assert.equal(error.issue,'doubao_login');

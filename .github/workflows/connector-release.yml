@@ -81,6 +81,8 @@ jobs:
             "$connector"
             vizzie-release.json
             vizzie-setup.json
+            vizzie-setup.sh
+            vizzie-setup.ps1
             "vizzie-deskmate-first-use-$version-darwin-arm64.zip"
             "vizzie-deskmate-first-use-$version-win32-x64.zip"
             "vizzie-deskmate-figma-$version.zip"
