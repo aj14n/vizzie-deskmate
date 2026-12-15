@@ -18,6 +18,7 @@ import { teamPackageManager, discoverManagedTeam, bindTeamWorkspace } from './do
 import { syncTeamSkills } from './doubao-team-sync.js';
 import { loadTeamProvider } from './doubao-team-provider.js';
 import { applySkillMinimum } from '../src/doubao-team-config.js';
+import { updateIdleDelay } from '../scripts/doubao-service.js';
 import { isVersion } from '../src/doubao-updates.js';
 import { connectorUpdater, validRecovery } from './doubao-connector-update.js';
 import { publicUpdateFailure } from './doubao-update-issues.js';
@@ -1316,15 +1317,9 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         try {await openUpdateDesktop(body.destination);return send(200,{opened:true});}
         catch {return send(503,{error:body.destination==='storage'?'请从系统设置打开存储空间。':'请从电脑上打开豆包工作。'});}
       }
-      if (url.pathname === '/connector-update/preference') {
-        if (port === 4332 || req.method !== 'POST' || typeof body?.autoUpdate !== 'boolean'
-            || Object.keys(body).length !== 1) return send(400, { error: '自动更新设置无效。' });
-        updater.setAutoUpdate(body.autoUpdate);
-        return send(200, { autoUpdate: updater.autoUpdate() });
-      }
       if(url.pathname==='/connector-update'){
         try {
-          const receipt = status => ({ ...status, updateProtocol: 2, ...(port === 4332 ? {} : { autoUpdate: updater.autoUpdate() }) });
+          const receipt = status => ({ ...status, updateProtocol: 2, backgroundUpdate: port !== 4332 && healthy });
           if(req.method==='GET')return send(200,receipt(updater.status()));
           if(req.method!=='POST')return send(405,{error:'此操作不可用。'});
           if(!body || typeof body.version!=='string' || Object.keys(body).some(k=>k!=='version'&&k!=='recovery'&&k!=='automatic') ||
@@ -1342,11 +1337,17 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       if(req.method==='POST'&&url.pathname==='/maintenance'){
         if(body.active===false){if(body.owner!==maintenanceOwner||body.instanceId!==instanceId)return send(409,{error:'维护许可不属于本实例或本次操作。'});maintenanceUntil=0;maintenanceOwner=null;return send(200,{maintenance:false});}
         if(teamSync)return send(409,{code:'active_tasks',error:'团队技能正在同步，请稍后重试。'});
-        if(knowledge?.switching())return send(409,{error:'知识包正在切换，请稍后重试。'});
+        if(knowledge?.switching())return send(409,{code:'active_tasks',error:'知识包正在切换，请稍后重试。'});
         if(!validId(body.owner))return send(400,{error:'维护操作标识无效。'});
         if(maintenanceUntil>Date.now()&&maintenanceOwner!==body.owner)return send(409,{error:'另一个维护操作正在进行，请稍后重试。'});
         if([...store.chats.values()].some(c=>activeStates.has(c.state)))return send(409,{code:'active_tasks',error:'仍有豆包任务运行，请完成任务，或在设计同桌插件中将其终止，再重试。'});
-        maintenanceOwner=body.owner;maintenanceUntil=Date.now()+60000;void invalidatePrewarm();return send(200,{maintenance:true,expiresAt:maintenanceUntil,instanceId});
+        // Check in the same turn as taking the lease so a follow-up always wins
+        // during the grace period, even if it came from a different panel.
+        if (body.update === true && updateIdleDelay(store.chats.values())) {
+          return send(409, { code: 'active_tasks', error: '等待对话空闲后更新。' });
+        }
+        maintenanceOwner=body.owner;maintenanceUntil=Date.now()+60000;void invalidatePrewarm();
+        return send(200,{maintenance:true,expiresAt:maintenanceUntil,instanceId, idleChecked:body.update === true});
       }
       if(req.method==='POST'&&url.pathname==='/refresh')return send(200,await capabilities(skillPackage,true));
       if(req.method==='GET'&&url.pathname==='/chats')return send(200,store.list());

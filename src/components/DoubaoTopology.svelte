@@ -3,14 +3,12 @@
   import { icon } from '../v7-icons.js';
 
   let {
-    connected, pending, detected, label, connectorVersion, availableVersion, updating,
-    update, disconnect, setupAction, recovery, updateDisabled, disconnectDisabled,
-    autoUpdate, savingPreference, toggleAutoUpdate,
+    connected, pending, detected, label, connectorVersion, updating,
+    disconnect, setupAction, recovery, disconnectDisabled,
     latest = false, phase = 'idle',
   } = $props();
 
   const pluginVersion = DEV_SETUP ? '开发版' : document.querySelector('meta[name=vizzie-panel-version]')?.content || '本地版';
-  const hasUpdate = $derived(connected && !!availableVersion && !updating);
   const address = $derived(connected ? `localhost:${CONNECTOR_PORT}` : detected ? `localhost:${CONNECTOR_PORT} · 就绪` : `端口 ${CONNECTOR_PORT} · 未启动`);
   const connectionDot = $derived(pending ? 'is-waiting' : connected ? 'is-online' : 'is-offline');
   const leftTag = $derived(connected || label === '正在连接豆包工作' ? '已授权' : detected ? '待授权' : '未连接');
@@ -55,7 +53,7 @@
       <div class="vd-node-tile-wrap">
         {#if detected}<span class="vd-hub-ring"></span>{/if}
         <div class="vd-node-tile is-hub" class:is-dim={!detected}>{@html icon('topo-hub')}</div>
-        <span class="vd-node-ver" class:has-up={hasUpdate} title="连接器版本">{connectorVersion?.replace(/^v/, '') || '未检测'}</span>
+        <span class="vd-node-ver" title="连接器版本">{connectorVersion?.replace(/^v/, '') || '未检测'}</span>
       </div>
       <span class="vd-node-title">本机连接器</span>
     </div>
@@ -88,23 +86,13 @@
 {#if connected || updating}
   <div id="settings-connector-card" class="vd-module-card" aria-live="polite">
     <div class="vd-module-row">
-      {@render moduleLead('mod-bridge', hasUpdate, '本机连接器', connectorVersion && formatVersion(connectorVersion), true)}
+      {@render moduleLead('mod-bridge', false, '本机连接器', connectorVersion && formatVersion(connectorVersion), true)}
       {#if updating}
-        <span class="vd-status-pill is-pending">{phase === 'waiting' ? '等待任务结束后更新' : '更新中'}</span>
-      {:else if hasUpdate}
-        <button id="settings-update-btn" type="button" class="vd-action is-compact is-signal" disabled={updateDisabled} onclick={() => update(availableVersion)}>
-          更新至 {formatVersion(availableVersion)}
-        </button>
+        <span class="vd-status-pill is-pending">{phase === 'waiting' ? '等待空闲后安装' : '更新中'}</span>
       {:else if latest && connectorVersion}
         <span class="vd-status-pill is-online">✓ 已是最新</span>
       {/if}
     </div>
-    {#if connected && autoUpdate !== undefined}
-      <button class="vd-auto-update" type="button" role="switch" aria-checked={autoUpdate}
-        disabled={updating || savingPreference} onclick={toggleAutoUpdate}>
-        空闲时自动更新连接器<span aria-hidden="true"></span>
-      </button>
-    {/if}
     {#if updating}
       <div class="vd-progress-wrap">
         <div class="vd-progress-track" aria-hidden="true">

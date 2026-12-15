@@ -434,6 +434,34 @@ test('one-click update waits for old and new busy replies, but refuses other mai
   assert.equal(waits,1);
 });
 
+test('first upgrade from a legacy service releases maintenance during the grace period and rechecks', async t => {
+  const { createServer } = await import('node:http');
+  const { acquireMaintenance } = await import('../scripts/doubao-service.js');
+  const data = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-idle-'));
+  t.after(() => fs.rm(data, {recursive:true, force:true}));
+  await fs.writeFile(path.join(data,'pairing-token'), 'fixture');
+  let reads = 0, releases = 0, waits = 0;
+  const server = createServer(async (req,res) => {
+    const send = value => res.end(JSON.stringify(value));
+    if (req.url === '/health') return send({product:'vizzie-deskmate'});
+    assert.equal(req.headers.authorization, 'Bearer fixture');
+    if (req.url === '/chats') {
+      assert.equal(releases, reads);
+      reads++;
+      return send([{state:'idle', updatedAt:Date.now()}, {state:'done', updatedAt:Date.now() - (reads < 3 ? 29900 : 30000)}]);
+    }
+    let text = ''; for await (const bytes of req) text += bytes;
+    if (JSON.parse(text).active === false) { releases++; return send({maintenance:false}); }
+    send({maintenance:true,instanceId:'legacy'});
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const release = await acquireMaintenance(data, server.address().port, {update:true, onWaiting:() => waits++});
+  assert.deepEqual([reads, releases, waits], [3, 2, 1]);
+  await release();
+  assert.equal(releases, 3);
+});
+
 async function registerFixture(record) {
   await fs.mkdir(record.data,{recursive:true});
   await fs.writeFile(path.join(record.data,'service-installation.json'),JSON.stringify({
@@ -670,6 +698,7 @@ test('isolated OS service rolls back a wrong version, then accepts the retried u
         function send(status, body) { res.writeHead(status,{'content-type':'application/json'}); res.end(JSON.stringify(body)); }
         if (req.url === '/health') return send(200,{product:'vizzie-deskmate',connected:true,version:${JSON.stringify(reported)}});
         if (req.headers.authorization !== 'Bearer fixture') return send(401,{});
+        if (req.url === '/chats') return send(200,[]);
         let input = ''; for await (const chunk of req) input += chunk;
         if (JSON.parse(input).active === false) return send(200,{maintenance:false});
         if (fs.existsSync(path.join(root,'busy'))) return send(409,{code:'active_tasks'});
