@@ -146,7 +146,7 @@ export async function activateInstallation({
   const oldRuntime = (await optional(fs.readFile(runtimeMarker)))?.toString('base64') ?? null;
   const opts = {root:next.data, binary:next.binary, port:next.port, label:next.label, maintenanceGuard};
   const state = waitForTasks ? onPhase : undefined;
-  const waiting = state && (() => state('waiting'));
+  const waiting = waitForTasks ? () => state?.('waiting') : undefined;
   const staging = await fs.mkdtemp(path.join(base, '.activation-'));
   const changes = [], entries = [];
   let preparedRuntime;

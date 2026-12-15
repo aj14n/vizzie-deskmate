@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { updateFeedback, updateIssue } from '../src/components/connector-update-feedback.js';
-import { hasNewerRelease, parseConnectorCatalog } from '../src/doubao-updates.js';
+import { hasNewerRelease, parseConnectorCatalog, retryableConnectorFailure } from '../src/doubao-updates.js';
 import { readUpdateInteractions } from '../src/doubao-update-interactions.js';
 import { applySkillMinimum } from '../src/doubao-team-config.js';
 import { createSetup, validSetup } from '../src/doubao-onboarding.js';
@@ -17,7 +17,7 @@ const tested = [
   'cancel', 'submit', 'snapshot', 'addFiles', 'remainingInputBytes', 'openChat', 'registerChatView', 'changePermissionMode', 'teamSkills', 'skillReady', 'canCheckReleases', 'checkReleases', 'pair', 'watchSetup', 'saveSetup', 'finishSetup',
   'canvasStatusLabel', 'permissionOptionLabel', 'togglePanel', 'applyPanelState', 'native', 'permission', 'connectEvents', 'receive', 'rememberEvents',
   'boundRecovery', 'recoverUpdate', 'copyUpdateHelp',
-  'setLocalIssue', 'reachedVersion', 'clearVerifiedRecovery', 'decodeUpdate', 'noteUpdateDelay', 'readConnectorUpdate', 'updateConnector', 'migrateLegacy', 'useMigrationHelper', 'validateCapabilities', 'recordInstalled',
+  'setLocalIssue', 'reachedVersion', 'clearVerifiedRecovery', 'decodeUpdate', 'noteUpdateDelay', 'readConnectorUpdate', 'scheduleConnectorUpdate', 'updateConnector', 'migrateLegacy', 'useMigrationHelper', 'validateCapabilities', 'recordInstalled',
   'readCapabilities', 'hasUnloadedTeamSkills', 'syncInstalled', 'refreshConnection', 'refreshTeamOnReturn', 'refreshFrom', 'watchNativeInstall', 'awaitingNativeSkills', 'syncTeamAfterInstall', 'canSyncTeam',
   'readKnowledge', 'updateKnowledge', 'shouldRefreshTeamOnReturn', 'blockChangedAccount', 'teamGuidance', 'connect',
   'showEvents', 'eventState', 'stopSynchronization', 'synchronizeEvents', 'historyWithEvents', 'mergeHistory',
@@ -25,6 +25,10 @@ const tested = [
 const functions = ast.statements
   .filter(node => ts.isFunctionDeclaration(node) && tested.includes(node.name?.text))
   .map(node => node.getText(ast)).join('\n');
+const updateGuards = new Map(ast.statements.filter(ts.isVariableStatement)
+  .flatMap(statement => [...statement.declarationList.declarations])
+  .filter(node => node.initializer && ts.isCallExpression(node.initializer) && node.initializer.expression.getText(ast) === '$derived')
+  .map(node => [node.name.getText(ast), node.initializer.arguments[0].getText(ast)]));
 const compiled = ts.transpileModule(functions, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 const lifecycle = ast.statements
   .filter(node => ts.isExpressionStatement(node) && ts.isCallExpression(node.expression) &&
@@ -44,7 +48,7 @@ function view(overrides = {}) {
     skillSyncRequest: undefined, skillSyncError: '', refreshBusy: false,
     lastNativeRefresh: 0, nativeSettleTimer: undefined, inventoryRevision: 0, readingInventory: 0, refreshing: false, teamRefreshPending: false, teamInstallPending: false,
     teamReturnTimer: undefined, teamConfig: null, knowledge: null, knowledgeRevision: 0, checkingKnowledge: false, knowledgeNotice: '', knowledgeUpdating: false, teamVersion: '',
-    savingPreference: false, autoUpdate: undefined, updateRevision: 0, updateRead: undefined, updateNotice: '', statusUnavailableSince: 0,
+    retryableConnectorFailure, feedback: null, failure: null, updateRevision: 0, updateRead: undefined, updateNotice: '', statusUnavailableSince: 0,
     repairFor: undefined, copiedFor: undefined, actionBusy: false, actionIssue: '', helperFailed: false, copyMessage: '', copiedUpdateHelp: '修复指令已复制',
     storageOpened: false, catalogMessage: '', connectorAhead: false,
     updateFeedback, updateIssue, window: new EventTarget(), document: Object.assign(new EventTarget(), { hidden: false }),
@@ -74,6 +78,11 @@ function view(overrides = {}) {
     ['synchronized', () => context.connected && context.synchronization === 'synced'],
     ['updating', () => context.submittingUpdate || context.awaitingUpdateReceipt || ['preparing', 'waiting', 'installing'].includes(context.connectorUpdate.phase)],
   ]) Object.defineProperty(context, name, { get });
+  // Evaluate the actual scheduling guards with the same state as the panel.
+  for (const name of ['availableUpdate', 'autoEnabled', 'retryPending', 'canAutoUpdate']) {
+    const expression = updateGuards.get(name);
+    Object.defineProperty(context, name, { get: () => vm.runInContext(expression, context) });
+  }
   vm.runInContext(compiled, context);
   if (Object.hasOwn(overrides, 'connect')) context.connect = overrides.connect;
   if (overrides.snapshot) context.snapshot = overrides.snapshot;
@@ -257,9 +266,9 @@ test('unpaired panels and unknown legacy versions do not query the release endpo
   assert.deepEqual(calls, []);
 });
 
-test('0.2.20 and 0.2.21 can update in place through the same paired routes as manifest connectors', async () => {
-  for (const version of ['0.2.20', '0.2.21', '0.2.22']) {
-    const next = version === '0.2.22' ? '0.2.23' : '0.2.22';
+test('launch schedules background downloads across paired versions, even with the former preference disabled', async () => {
+  for (const version of ['0.2.20', '0.2.21', '0.2.22', '0.2.24', '0.2.25']) {
+    const next = '0.2.26';
     const posts = [], lookups = [];
     const { context } = view({
       installed: {connector: '', manifest: false}, releases: {},
@@ -273,20 +282,63 @@ test('0.2.20 and 0.2.21 can update in place through the same paired routes as ma
         assert.equal(route, '/connector-update');
         if (body) posts.push(JSON.parse(JSON.stringify(body)));
         return { phase: posts.length ? 'preparing' : 'idle', version: next, updateProtocol: 2,
-          ...(version === '0.2.20' ? {} : { autoUpdate: true }) };
+          ...(version === '0.2.20' ? {} : version === '0.2.25' ? {backgroundUpdate:true} : {autoUpdate:false}) };
       },
       downloadMigrationHelper: () => assert.fail('unexpected helper'),
     });
-    context.recordInstalled({ version, releaseManifestProtocol: version === '0.2.22' ? 1 : undefined });
+    context.recordInstalled({ version, releaseManifestProtocol: version >= '0.2.22' ? 1 : undefined });
     await settled();
     assert.deepEqual(lookups, ['/connector-release']);
     assert.equal(context.releases.connector?.version, next);
     await context.readConnectorUpdate();
-    assert.equal(context.autoUpdate, version === '0.2.20' ? undefined : true);
-    await context.updateConnector(next);
-    assert.deepEqual(posts, [{version:next}]);
+    let scheduled;
+    context.setTimeout = (fn, delay) => { assert.equal(delay, 0); scheduled = fn; };
+    context.scheduleConnectorUpdate();
+    await scheduled();
+    assert.deepEqual(posts, [version === '0.2.25' ? {version:next, automatic:true} : {version:next}]);
     assert.equal(context.connectorUpdate.phase, 'preparing');
   }
+});
+
+test('a paired protocol mismatch updates without a synced socket, then returns to the chat', async () => {
+  const posts = [], connections = [];
+  let protocol = 3;
+  const { context } = view({
+    installed: {connector:'',manifest:false}, releases:{}, connection:'connecting',
+    connect: back => connections.push(back),
+    api: async (route, body) => {
+      if (route === '/capabilities') return { ...liveCapabilities(), version:'0.2.16', canvas:{protocol}, releaseManifestProtocol:1 };
+      if (route === '/connector-release') return releaseCatalog;
+      assert.equal(route, '/connector-update');
+      if (body) posts.push(body.version);
+      return {phase:posts.length ? 'preparing' : 'idle', version:'0.2.16', updateProtocol:2, autoUpdate:false};
+    },
+  });
+  assert.throws(() => context.validateCapabilities({version:'0.2.15', releaseManifestProtocol:1, canvas:{protocol}}));
+  await context.readConnectorUpdate();
+  assert.equal(context.synchronized, false);
+  assert.equal(context.canAutoUpdate, true);
+  await context.updateConnector('0.2.16', undefined, true);
+  assert.deepEqual(posts, ['0.2.16']);
+  protocol = 4;
+  await context.syncInstalled();
+  assert.deepEqual(connections, [true]);
+  assert.equal(context.drafts.A.prompt, 'task');
+});
+
+test('background jobs avoid dev, newer protocols and duplicate work, and defer transient retries', () => {
+  for (const overrides of [{CONNECTOR_PORT:4332}, {connectorAhead:true}, {updater:'legacy'},
+    {connectorUpdate:{phase:'installing'}}, {connectorUpdate:{phase:'idle',backgroundUpdate:false}}]) {
+    const { context } = view({updater:'available', ...overrides});
+    assert.equal(context.canAutoUpdate, false);
+  }
+  const failure = {phase:'failed', issue:'network', failureCount:1, version:'0.2.16'};
+  const { context } = view({updater:'available', installed:{connector:'0.2.15'}, releases:releaseCatalog,
+    connectorUpdate:failure, failure, setTimeout: (_, ms) => { assert.equal(ms, 60_000); return 1; }});
+  assert.equal(context.retryPending, true);
+  assert.equal(typeof context.scheduleConnectorUpdate(), 'function');
+  failure.failureCount++;
+  assert.equal(context.retryPending, false);
 });
 
 test('older versions without a release lookup use the standalone helper only when idle', async () => {
@@ -302,7 +354,7 @@ test('older versions without a release lookup use the standalone helper only whe
       downloadMigrationHelper: async version => { downloads.push(version); return '更新助手'; },
     });
     await context.migrateLegacy();
-    assert.equal(context.autoUpdate, undefined);
+    assert.equal(context.canAutoUpdate, false);
     assert.equal(context.updater, 'legacy');
     assert.equal(context.reachedVersion('latest', '0.2.21'), false);
     context.installed = { connector: '0.2.22', manifest: true };

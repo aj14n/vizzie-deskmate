@@ -2111,7 +2111,7 @@ test('bridge shutdown waits for a completed ACP turn to finish recording its res
 test('connector maintenance has a paired version-only endpoint independent from chats and canvas', async t => {
   const {request,url,b,root}=await fixture(t);
   assert.equal((await fetch(url+'/connector-update')).status,401);
-  assert.deepEqual(await (await request('/connector-update')).json(),{phase:'idle',updateProtocol:2,autoUpdate:false});
+  assert.deepEqual(await (await request('/connector-update')).json(),{phase:'idle',updateProtocol:2,backgroundUpdate:true});
   assert.equal((await fetch(url+'/connector-update/open',{method:'POST',body:JSON.stringify({destination:'storage'})})).status,401);
   assert.equal((await request('/connector-update/open')).status,405);
   assert.equal((await request('/connector-update/open',{destination:'https://example.com/'})).status,400);
@@ -2473,17 +2473,39 @@ test('only the paired panel can install a scoped enterprise policy, older panels
   assert.equal(JSON.parse(await fs.readFile(file)).minimumSkillVersion, '1.0.1');
 });
 
-test('connector preferences are paired, strictly boolean and independent of manual updates', async t => {
+test('automatic updates cannot be disabled via old preferences', async t => {
   const { request, url } = await fixture(t);
   const route = '/connector-update/preference';
   assert.equal((await fetch(url + route, { method: 'POST' })).status, 401);
-  assert.equal((await request(route, { autoUpdate: 'true' })).status, 400);
-  assert.equal((await request(route, { autoUpdate: true, version: '1.1.1' })).status, 400);
-  for (const autoUpdate of [true, false]) {
-    assert.equal((await request(route, { autoUpdate })).status, 200);
-    assert.equal((await (await request('/connector-update')).json()).autoUpdate, autoUpdate);
+  assert.equal((await request(route, { autoUpdate: false })).status, 404);
+  assert.equal((await (await request('/connector-update')).json()).backgroundUpdate, true);
+});
+
+test('update maintenance respects every chat and resets the full grace period on a follow-up', async t => {
+  const { b, request } = await fixture(t);
+  const chat = b.store.create(), other = b.store.create();
+  const owner = randomUUID();
+  const lease = () => request('/maintenance', { owner, update: true });
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  for (const state of ['connecting', 'running', 'waiting_permission', 'waiting_input', 'cancelling', 'finishing']) {
+    other.state = state;
+    other.updatedAt = now - 60_000;
+    assert.equal((await (await lease()).json()).code, 'active_tasks');
   }
-  assert.equal((await (await request('/connector-update', { version: '1.0.0', automatic: true })).json()).phase, 'idle');
+  other.state = 'done';
+  other.updatedAt = now - 29_999;
+  assert.equal((await lease()).status, 409);
+  other.updatedAt--;
+  chat.state = 'cancelled';
+  chat.updatedAt = now;
+  assert.equal((await lease()).status, 409);
+  chat.updatedAt -= 30_000;
+  b.store.create();
+  const granted = await (await lease()).json();
+  assert.equal(granted.idleChecked, true);
+  assert.equal((await request('/chats/' + chat.id + '/turn', body())).status, 503);
+  await request('/maintenance', {owner, instanceId: granted.instanceId, active:false});
 });
 
 test('invalid input batches are rejected before accepting a turn or charging chat storage', async t => {

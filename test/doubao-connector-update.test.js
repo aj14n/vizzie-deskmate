@@ -276,18 +276,11 @@ test('a failed loopback health check is a local recovery issue',async t=>{
   await assert.rejects(verifiedInstallation(info.base,info.root,info.current),{issue:'local_problem'});
 });
 
-test('automatic updates require a persisted opt-in and idle service, never retry a failed release', async t => {
+test('automatic download ignores the former opt-out and starts once even during a turn', async t => {
   const info = await installation(t), launches = [];
+  await fs.writeFile(path.join(info.root, 'connector-preferences.json'), '{"autoUpdate":false}');
   const controller = () => connectorUpdater({ ...info, ready: () => true, launch: (...args) => launches.push(args) });
-  const start = (busy = false) => controller().start('0.2.16', busy, undefined, true);
-  assert.equal(controller().autoUpdate(), false);
-  assert.equal(start().phase, 'idle');
-  controller().setAutoUpdate(true);
-  assert.equal(controller().autoUpdate(), true);
-  assert.equal(start(true).phase, 'idle');
-  controller().setAutoUpdate(false);
-  assert.equal(start().phase, 'idle');
-  controller().setAutoUpdate(true);
+  const start = () => controller().start('0.2.16', true, undefined, true);
   assert.equal(start().phase, 'preparing');
   assert.equal(start().phase, 'preparing');
   recordUpdate(info.root, launches[0][2][3], { phase: 'failed', issue: 'doubao_login' });
@@ -295,4 +288,18 @@ test('automatic updates require a persisted opt-in and idle service, never retry
   assert.equal(launches.length, 1);
   assert.equal(controller().start('0.2.16').phase, 'preparing');
   assert.equal(launches.length, 2);
+});
+
+test('a transient download failure can retry once, a newer release is independent', async t => {
+  const info = await installation(t);
+  const updater = connectorUpdater({ ...info, ready: () => true, launch() {} });
+  const start = (version = '0.2.16') => updater.start(version, false, undefined, true);
+  for (let n = 1; n <= 2; n++) {
+    const job = start();
+    assert.equal(job.phase, 'preparing');
+    recordUpdate(info.root, job.attemptId, {phase:'failed',issue:'network'});
+    assert.equal(updater.status().failureCount, n);
+  }
+  assert.equal(start().phase, 'failed');
+  assert.equal(start('0.2.17').phase, 'preparing');
 });

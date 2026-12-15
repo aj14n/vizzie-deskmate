@@ -10,6 +10,11 @@ export function hasNewerRelease(installed, released) {
   return index !== -1 && next[index] > current[index];
 }
 
+export function retryableConnectorFailure(status) {
+  return status.phase === 'failed' && status.failureCount === 1 &&
+    ['network', 'interrupted', 'package_pending', 'release_changed'].includes(status.issue);
+}
+
 export const releasesPage = 'https://github.com/aj14n/vizzie-deskmate/releases';
 export const releaseFeed = 'https://github.com/aj14n/vizzie-deskmate/releases/latest/download/vizzie-release.json';
 export const setupFeed = 'https://github.com/aj14n/vizzie-deskmate/releases/latest/download/vizzie-setup.json';

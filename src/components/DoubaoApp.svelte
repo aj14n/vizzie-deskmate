@@ -21,7 +21,7 @@
   import { claimSetup, validSetup } from '../doubao-onboarding.js';
   import { updateFeedback, updateIssue } from './connector-update-feedback.js';
   import { downloadMigrationHelper } from '../doubao-migration.js';
-  import { hasNewerRelease, parseConnectorCatalog } from '../doubao-updates.js';
+  import { hasNewerRelease, parseConnectorCatalog, retryableConnectorFailure } from '../doubao-updates.js';
   import { applySkillMinimum, readTeamConfig } from '../doubao-team-config.js';
   import { PLUGIN_ID, CONNECTOR_PORT } from '../doubao-plugin-config.js';
 
@@ -110,12 +110,10 @@
   type Release = { version: string; url: string; sha256: string; commit: string; size: number };
   let releases = $state<{connector?: Release}>({});
   type UpdateStatus = { phase: 'idle' | 'preparing' | 'waiting' | 'installing' | 'done' | 'failed'; version?: string; error?: string; issue?: string;
-    attemptId?: string; failureCount?: number; missingBytes?: number };
+    backgroundUpdate?: boolean; attemptId?: string; failureCount?: number; missingBytes?: number };
   type Recovery = { issue: 'doubao_login'; attemptId: string };
   type RecoveryScope = { pairing: string; version?: string; offline?: boolean; receiptError?: boolean; missingBytes?: number };
   let connectorUpdate = $state<UpdateStatus>({ phase: 'idle' });
-  let autoUpdate = $state<boolean | undefined>();
-  let savingPreference = $state(false);
   let updater = $state<'unknown' | 'available' | 'legacy'>('unknown');
   let submittingUpdate = $state(false), awaitingUpdateReceipt = $state(false), updateNotice = $state('');
   let migrationHint = $state(''), migrationTarget = $state(''), downloadingHelper = $state(false);
@@ -150,10 +148,14 @@
     if (reviewedCatalog && connectorUpdate.version !== releases.connector?.version) return null;
     return connectorUpdate;
   });
-  const feedback = $derived(failure && updateFeedback(failure, hasUpdateDestination));
+  const autoEnabled = $derived(CONNECTOR_PORT === 4322 && connectorUpdate.backgroundUpdate !== false && !connectorAhead);
+  const retryPending = $derived(autoEnabled && !!availableUpdate && failure === connectorUpdate && retryableConnectorFailure(connectorUpdate));
+  const feedback = $derived(!retryPending && failure && updateFeedback(failure, hasUpdateDestination));
   const assistantFallback = $derived(token && recoveryVersion && !feedback &&
     (recoveryNeeded || !updating && connection === 'offline'));
-  const hasUpdate = $derived(needsMigration || recoveryNeeded || !!feedback || updating || verifyingUpdate || updateIncomplete || connection === 'incompatible' || !!availableUpdate);
+  const needsHelper = $derived(needsMigration || updater === 'legacy' && !!availableUpdate);
+  const hasUpdate = $derived(needsHelper || recoveryNeeded || !!feedback || !!updateNotice || connectorAhead);
+  const switching = $derived(connectorUpdate.phase === 'installing' || verifyingUpdate);
   let minimized = $state(false), resizingPanel = $state(false);
   let addingFiles = $state(false), sending = $state(false), openingChat = $state(''), creatingChat = $state(false);
   let sendingPermission = $state(''), stopping = $state(false), awayFromLatest = $state(false);
@@ -211,7 +213,7 @@
   const draft = $derived(drafts[chatId]);
   const skill = $derived(draft?.skill || '');
   const permissionMode = $derived(draft?.permissionMode ?? savedPermissionMode);
-  const canSend = $derived(synchronized && !busy && !sending && !addingFiles && !openingChat && !selectionOverflow && (!skill || !!selectedSkill) && !!selectedModel &&
+  const canSend = $derived(synchronized && !switching && !busy && !sending && !addingFiles && !openingChat && !selectionOverflow && (!skill || !!selectedSkill) && !!selectedModel &&
     !!draft && !!(draft.prompt.trim() || skill || draft.attachments.length));
 
   function teamSkills(team: any): TeamSkill[] {
@@ -253,7 +255,7 @@
       case 'unavailable':
         switch (team.issue) {
           case 'config_conflict': return '团队配置不一致，请联系管理员检查组织插件版本。';
-          case 'connector_update': return '请在「连接设置」更新本机连接器，更新后会自动加载团队技能。';
+          case 'connector_update': return '连接器更新后会自动加载团队技能。请在「连接设置」查看进度。';
           case 'account_unavailable': return '暂时无法确认豆包账号。请确认已登录豆包工作，再点「刷新」。';
           case 'permission': return '当前账号没有团队插件权限，请联系管理员开通后刷新。';
           case 'local_access': return '请检查本机连接器对豆包工作技能目录的读取权限，再点「刷新」。';
@@ -274,8 +276,11 @@
   const mini = $derived(miniStatus(miniState));
   const modelTitle = $derived((selectedModel?.name || selectedModel?.id || '暂无模型') +
     (selectedModel?.efforts?.includes(effort) ? ' · ' + (effortLabels[effort] || effort) : ''));
-  const pending = $derived(connecting || connection === 'reconnecting' || updating || verifyingUpdate || (connected && !synchronized));
-  const topoLabel = $derived(verifyingUpdate || connection === 'reconnecting' ? '正在重新连接' : updating ? '正在更新连接器' :
+  const pending = $derived(connecting || connection === 'reconnecting' || switching || (connected && !synchronized));
+  const upgradingToConnect = $derived(connection === 'incompatible' && autoEnabled && !hasUpdate
+    && (checkingReleases || !!availableUpdate || updating));
+  const topoLabel = $derived(verifyingUpdate || connection === 'reconnecting' ? '正在重新连接' :
+    upgradingToConnect ? '正在更新设计同桌…' : switching ? '正在更新连接器' :
     pending ? '正在连接豆包工作' : connected ? '已连接豆包工作' : connection === 'incompatible' ? '版本不兼容' :
     detectedVersion ? '等待授权' : '未检测到连接器');
   const pageTitle = $derived([selection?.fileName, selection?.pageName].filter(Boolean).join(' / '));
@@ -361,6 +366,7 @@
     const scoped = !!teamConfig && !negotiate && connected && capabilities?.teamSkillProtocol === 1;
     const signal = AbortSignal.timeout(syncReadTimeout);
     const next = await api('/capabilities', undefined, signal, scoped);
+    if (current() && negotiate) recordInstalled(next);
     if (current() && !scoped && teamConfig && next.teamSkillProtocol === 1 && next.connected
         && next.canvas?.protocol === executorProtocol) {
       if (teamConfig.native && next.teamConfigProtocol === 1) {
@@ -770,7 +776,9 @@
       else {
         recordInstalled(next);
         if (connection === 'offline' && next.canvas?.protocol !== executorProtocol) validateCapabilities(next);
-        if ((connection === 'incompatible' || connection === 'offline') && next.canvas?.protocol === executorProtocol && next.connected) void connect();
+        if ((connection === 'incompatible' || connection === 'offline') && next.canvas?.protocol === executorProtocol && next.connected) {
+          void connect(connection === 'incompatible');
+        }
       }
       if (connected && reloadTeam && hasUnloadedTeamSkills(next)) await refreshConnection(true);
     } catch (e: any) {
@@ -891,7 +899,6 @@
         // Observe an older updater's active job before offering migration.
         const next: UpdateStatus = legacy && !['preparing', 'waiting', 'installing'].includes(status?.phase)
           ? { phase: 'idle' } : decodeUpdate(status);
-        if (!savingPreference) autoUpdate = !legacy && typeof status.autoUpdate === 'boolean' ? status.autoUpdate : undefined;
         updater = legacy ? 'legacy' : 'available';
         const changed = connectorUpdate.phase !== next.phase || connectorUpdate.version !== next.version
           || connectorUpdate.attemptId !== next.attemptId;
@@ -904,7 +911,7 @@
           statusUnavailableSince = 0;
           recoveryNeeded = false;
         }
-        if (awaitingUpdateReceipt && next.phase === 'idle') updateNotice = '未能确认更新请求，请重试。';
+        if (awaitingUpdateReceipt && next.phase === 'idle') setLocalIssue('network', recoveryVersion);
         awaitingUpdateReceipt = false;
         if (next.phase === 'done' && connected && next.version !== installed.connector) void syncInstalled();
         if (changed && ['preparing', 'waiting', 'installing', 'done'].includes(next.phase)) {
@@ -930,42 +937,31 @@
     return updateRead;
   }
 
-  async function toggleAutoUpdate() {
-    if (savingPreference || autoUpdate === undefined || !connected || updating) return;
-    const pairing = token, enabled = !autoUpdate;
-    savingPreference = true;
-    try {
-      const result = await api('/connector-update/preference', { autoUpdate: enabled }, AbortSignal.timeout(syncReadTimeout));
-      if (!disposed && token === pairing && result.autoUpdate === enabled) autoUpdate = enabled;
-    } catch {
-      if (!disposed && token === pairing) toast('设置未保存，请重试');
-    } finally {
-      savingPreference = false;
-      if (!disposed && token === pairing) void readConnectorUpdate();
-    }
-  }
+  // Downloads may overlap a turn. The installer owns the cross-file idle check.
+  const canAutoUpdate = $derived(autoEnabled && (connected || connection === 'incompatible')
+    && !updating && !feedback && !recoveryNeeded && !migrationTarget && !checkingReleases
+    && !updateNotice && !downloadingHelper && updater === 'available');
 
-  const canAutoUpdate = $derived(!skillSyncRequest && autoUpdate && !savingPreference && synchronized && !busy && !sending
-    && !openingChat && !creatingChat && !updating && !feedback && !recoveryNeeded && !migrationTarget
-    && !knowledgeUpdating && !checkingReleases && !updateNotice && !downloadingHelper && updater === 'available');
-
-  $effect(() => {
+  $effect(scheduleConnectorUpdate);
+  function scheduleConnectorUpdate() {
     const version = availableUpdate?.version;
     if (!canAutoUpdate || !version) return;
-    // A different file may still be busy. The service checks all chats and the
-    // persisted opt-in again before accepting this request.
-    const timer = setInterval(() => {
-      if (!document.hidden) void updateConnector(version, undefined, true);
-    }, 30_000);
-    return () => clearInterval(timer);
-  });
+    const timer = setTimeout(async () => {
+      if (retryPending && await checkReleases(true) === false) return;
+      await updateConnector(version, undefined, true);
+    }, retryPending ? updateRetryInterval : 0);
+    return () => clearTimeout(timer);
+  }
 
   async function updateConnector(version: string, recovery?: Recovery, automatic = false) {
     if (!token || updating || releases.connector?.version !== version) return;
-    const requestedPairing = token;
+    const requestedPairing = token, attempt = connectorUpdate.attemptId;
     const fresh = await readConnectorUpdate();
     if (disposed || token !== requestedPairing || releases.connector?.version !== version) return;
-    if (automatic && (!fresh || !canAutoUpdate || document.hidden)) return;
+    if (automatic) {
+      if (!fresh) { updater = 'unknown'; return; }
+      if (!canAutoUpdate || connectorUpdate.attemptId !== attempt || availableUpdate?.version !== version) return;
+    }
     if (recovery && (!fresh || connectorUpdate.phase !== 'failed' || connectorUpdate.version !== version ||
       connectorUpdate.attemptId !== recovery.attemptId || connectorUpdate.issue !== recovery.issue)) {
       if (!fresh) updateNotice = '暂时无法检查更新状态，请稍后再试。';
@@ -998,7 +994,11 @@
     submittingUpdate = true;
     updateNotice = '';
     try {
-      const status = await api('/connector-update', automatic ? { version, automatic } : recovery ? { version, recovery } : { version }, AbortSignal.timeout(syncReadTimeout));
+      // Protocol 2 predates the automatic flag. Its version-only request also
+      // works on 0.2.20 and installations with the former preference disabled.
+      const request = automatic && connectorUpdate.backgroundUpdate ? { version, automatic }
+        : recovery ? { version, recovery } : { version };
+      const status = await api('/connector-update', request, AbortSignal.timeout(syncReadTimeout));
       if (!disposed && pairing === token && revision === updateRevision) connectorUpdate = decodeUpdate(status);
     } catch (e: any) {
       if (disposed || pairing !== token || revision !== updateRevision) return;
@@ -1074,7 +1074,7 @@
 
   async function migrateLegacy() {
     const pairing = token;
-    const canMigrate = () => (needsMigration || (releaseError && !installed.manifest)) && !updating && !downloadingHelper;
+    const canMigrate = () => (needsMigration || updater === 'legacy' || (releaseError && !installed.manifest)) && !updating && !downloadingHelper;
     if (!canMigrate()) return;
     const fresh = await readConnectorUpdate();
     if (disposed || token !== pairing || !canMigrate()) return;
@@ -1161,7 +1161,7 @@
       socket = null;
       void showView('settings', false);
       connectorAhead = next.canvas?.protocol > executorProtocol;
-      throw Error(connectorAhead ? '关闭并重新打开插件后即可使用新版设计同桌。' : '更新本机连接器后即可继续使用设计同桌。');
+      throw Error(connectorAhead ? '关闭并重新打开插件后即可使用新版设计同桌。' : '当前连接器需要更新。');
     }
     if (!next.connected) throw Error('未能连接豆包工作。请确认已登录，再重启连接程序。');
     if (teamConfig?.native && (next.team?.issue === 'config_conflict' ||
@@ -1418,7 +1418,6 @@
       submittingUpdate = false;
       awaitingUpdateReceipt = false;
       connectorUpdate = { phase: 'idle' };
-      autoUpdate = undefined;
       updater = 'unknown';
       updateNotice = '';
       copyMessage = '';
@@ -1667,7 +1666,12 @@
   onMount(() => {
     window.addEventListener('message', native);
     const updateTimer = setInterval(() => {
-      if (!document.hidden && connection !== 'initial') void checkReleases();
+      // The first lookup happens after mount. Use its timestamp to avoid
+      // skipping the first 30-minute check by a few milliseconds.
+      if (connection !== 'initial') void checkReleases(releaseError);
+      if (availableUpdate && (updater === 'unknown' || connectorUpdate.backgroundUpdate === false)) void readConnectorUpdate();
+    }, updateRetryInterval);
+    const inventoryTimer = setInterval(() => {
       if (connected) void syncInstalled();
     }, updateInterval);
     const knowledgeTimer = setInterval(() => {
@@ -1687,7 +1691,7 @@
       }
     }, 2000);
     sendNative({ type: 'init', requestId: nativeInitId });
-    return () => { clearInterval(progressTimer); clearInterval(updateTimer); clearInterval(knowledgeTimer); catalogRequest?.abort(); };
+    return () => { clearInterval(progressTimer); clearInterval(updateTimer); clearInterval(inventoryTimer); clearInterval(knowledgeTimer); catalogRequest?.abort(); };
   });
   $effect(() => {
     if (!connected) skillSyncRequest?.abort();
@@ -1971,7 +1975,7 @@
         {#if assistantFallback}
           <button type="button" class="vd-action is-compact" disabled={downloadingHelper} onclick={() => useMigrationHelper(recoveryVersion!)}>使用更新助手</button>
         {/if}
-      {:else if (needsMigration || (releaseError && !installed.manifest)) && !updating}
+      {:else if (needsHelper || (releaseError && !installed.manifest)) && !updating}
         <div class="vd-repair">
           <p>{releaseError ? '暂时无法检查更新。' : '此版本需要更新助手。'}</p>
           <button type="button" class="vd-action is-compact is-signal" disabled={downloadingHelper} onclick={migrateLegacy}>
@@ -2066,7 +2070,7 @@
       <span class="vd-header-sep" aria-hidden="true"></span>
       <span id="conn-status" class="vd-conn">
         <span class="vd-status-dot" class:is-online={!pending && connected} class:is-waiting={pending} class:is-running={!!setup} aria-hidden="true"></span>
-        <span id="conn-label">{updating ? '正在更新' : connectionLabel}</span>
+        <span id="conn-label">{switching ? '正在更新' : connectionLabel}</span>
       </span>
       <button id="settings-btn" type="button" class="vd-icon-btn" class:has-update={hasUpdate || knowledgeAttention} class:is-active={view==='settings'}
         aria-label="连接设置" title={hasUpdate || knowledgeAttention ? '连接设置，有更新状态' : '连接设置'}
@@ -2077,7 +2081,7 @@
         disabled={connection==='initial' || resizingPanel} onclick={togglePanel}>{@html icon('minimize')}</button>
     </div>
   </div>
-  {#if error}
+  {#if error && !upgradingToConnect}
     <div class="vd-notice" role="alert">
       <span>{error}</span>
       {#if view==='chat' && draft?.targetWarning?.message===error}
@@ -2226,7 +2230,7 @@
             <h3>{@html icon('skill', 16)}启用团队知识包</h3>
             <p>{@render installTeam(team.issue === 'disabled')}</p>
             {#if !manualSync}
-              <p>在「连接设置」更新连接器即可一键同步。旧版可在豆包工作新建任务并发送一条消息，再回来刷新。</p>
+              <p>连接器更新后即可一键同步。旧版可在豆包工作新建任务并发送一条消息，再回来刷新。</p>
             {/if}
           {:else}
             <p role="status">{teamStatusMessage || '暂时无法读取团队技能，请稍后刷新。'}</p>
@@ -2268,11 +2272,9 @@
       </div>
       <div class="vd-settings-body vd-scroll">
         <DoubaoTopology {connected} {pending} detected={!!(detectedVersion || installed.connector || connected)} label={topoLabel}
-          connectorVersion={installed.connector || detectedVersion} availableVersion={feedback || migrationTarget ? undefined : availableUpdate?.version}
-          autoUpdate={needsMigration ? undefined : autoUpdate} {savingPreference} {toggleAutoUpdate}
-          updating={updating || verifyingUpdate} update={updateConnector} {disconnect} {setupAction} {recovery}
-          latest={!!releases.connector && !hasUpdate && !releaseError} phase={connectorUpdate.phase}
-          updateDisabled={!token || downloadingHelper || !!feedback || !!migrationTarget || connectorAhead || !!assistantFallback}
+          connectorVersion={installed.connector || detectedVersion}
+          updating={updating || verifyingUpdate} {disconnect} {setupAction} {recovery}
+          latest={!!releases.connector && !availableUpdate && !hasUpdate && !releaseError} phase={connectorUpdate.phase}
           disconnectDisabled={busy || sending || updating || !!openingChat || creatingChat} />
       </div>
     </section>
