@@ -1,3 +1,4 @@
+export const AXIS_SIZING_FIELDS: string[];
 export const READABLE_FIELDS: string[];
 export const EDITABLE_FIELDS: string[];
 export const OPERATION_KINDS: string[];

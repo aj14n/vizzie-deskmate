@@ -24,7 +24,7 @@ export function mcpConfigFile(root, chatId, connectionId) {
   return path.join(root, chatId, connectionId + '.json');
 }
 
-export async function withTurnMcp(root, chatId, connectionId, use) {
+export async function withTurnMcp(root, chatId, connectionId, use, transport='native') {
   const file = mcpConfigFile(root, chatId, connectionId);
   let config, url;
   try {
@@ -49,7 +49,7 @@ export async function withTurnMcp(root, chatId, connectionId, use) {
     await client.connect(new StreamableHTTPClientTransport(url, {
       requestInit: {
         redirect: 'error',
-        headers: { Authorization: 'Bearer ' + config.token, 'X-Vizzie-Request-Id': config.requestId },
+        headers: { Authorization: 'Bearer ' + config.token, 'X-Vizzie-Request-Id': config.requestId, 'X-Vizzie-Transport': transport },
       },
     }));
     return await use(client);

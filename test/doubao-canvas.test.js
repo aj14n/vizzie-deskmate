@@ -637,3 +637,210 @@ test('snapshot skips exports at zero budget and allocates remaining bytes in sel
   const partial = sent.at(-1).selection;
   assert.deepEqual(Array.from(partial.nodes, node => !!node.previewDataUrl), [true, false, true, false]);
 });
+
+test('send snapshots pin parallel turns to their own pages without changing focus', async () => {
+  const r=runtime(), home=r.host.currentPage;
+  let loads=0;
+  home.loadAsync=async()=>{loads++;};
+  const visible={...home,id:'9:0',children:[],selection:[]};
+  const snapshot=async()=>{
+    const chatId=randomUUID(),requestId=randomUUID();
+    await r.host.ui.onmessage({type:'snapshot',chatId,requestId});
+    return {chatId,requestId,pageId:r.host.currentPage.id};
+  };
+  const run=async (turn,operations,pinned=true)=>{
+    const msg=r.message(operations);
+    Object.assign(msg.binding,turn);
+    msg.pinned=pinned;
+    msg.operationKey=['user',turn.chatId,turn.requestId,msg.callId].join('/');
+    await r.host.ui.onmessage(msg);
+    return r.sent.find(result=>result.callId===msg.callId);
+  };
+  const component=r.create('COMPONENT');
+  const first=await snapshot();
+  r.setPage(visible);
+  const second=await snapshot();
+  const [a,b]=await Promise.all([
+    run(first,[{op:'instance',nodeId:component.id,props:{name:'A'}},{op:'inspect',nodeId:'page',children:true}]),
+    run(second,[{op:'create',type:'FRAME',props:{name:'B'}}]),
+  ]);
+  assert.equal(a.result.pageId,home.id);
+  assert.equal(a.result.results[1].children.length,2);
+  assert.equal(b.result.pageId,visible.id);
+  assert.equal(loads,1);
+  assert.equal(r.host.currentPage,visible);
+  assert.deepEqual(visible.children.map(n=>n.name),['B']);
+  assert.deepEqual(home.children.map(n=>n.name),['COMPONENT','A']);
+  const create=[{op:'create',type:'FRAME'}];
+  const count=r.creations();
+  assert.match((await run(first,[{...create[0],parentId:visible.children[0].id}])).error,/不属于/);
+  assert.match((await run(first,create,false)).error,/页面已改变/);
+  assert.match((await run({...first,pageId:visible.id},create)).error,/绑定已失效/);
+  assert.match((await run({...first,requestId:randomUUID()},create)).error,/绑定已失效/);
+  await r.host.ui.onmessage({type:'release-page',...first});
+  assert.match((await run(first,create)).error,/绑定已失效/);
+  assert.equal(r.creations(),count);
+});
+
+test('a removed original page and failed insertion never leave new nodes on the visible page',async()=>{
+  const r=runtime(), original=r.host.currentPage;
+  original.loadAsync=async()=>{};
+  const visible={...original,id:'9:0',children:[]};
+  r.setPage(visible);
+  const create=()=>executeOperations(r.host,binding,[{op:'create',type:'FRAME'}],()=>false,{boundPage:original});
+  original.appendChild=()=>{throw Error('read-only');};
+  await assert.rejects(create(),/只读/);
+  assert.equal(visible.children.length,0);
+  original.removed=true;
+  await assert.rejects(create(),/页面已改变/);
+  assert.equal(r.creations(),1);
+});
+
+test('parallel production verifies three editable posters and 174 keyed instances across a checkpoint',async()=>{
+  const {trackDelivery,invalidateDelivery}=await import('../bridge/doubao-delivery.js');
+  const r=runtime(),frames=r.host.currentPage;
+  frames.loadAsync=async()=>{};
+  const posters={...frames,id:'9:0',children:[]};
+  const visible={...frames,id:'9:9',children:[]};
+  const masters=['light','full'].map(name=>{
+    const master=r.create('COMPONENT');
+    master.name=name;
+    master.appendChild(Object.assign(r.create('TEXT'),{characters:'sample'}));
+    return master;
+  });
+  r.setPage(visible);
+  const task=page=>{
+    let chat={events:[]};
+    const scope={...binding,pageId:page.id,chatId:randomUUID(),requestId:randomUUID()};
+    const execute=ops=>executeOperations(r.host,scope,ops,()=>false,{boundPage:page});
+    const delivery=args=>trackDelivery(chat,scope,args,{read:execute,active(){},save:plan=>chat.delivery=plan});
+    const write=async ops=>{
+      const callId=randomUUID(),requestId=scope.requestId;
+      if(chat.delivery)invalidateDelivery(chat.delivery,ops);
+      chat.events.push({kind:'canvas_started',requestId,data:{binding:{...scope},callId,writes:true}});
+      const result=await execute(ops);
+      chat.events.push({kind:'canvas_finished',requestId,data:{callId,state:'done',result}});
+      return result;
+    };
+    return {delivery,write,restart:()=>{chat=JSON.parse(JSON.stringify(chat));scope.requestId=randomUUID();}};
+  };
+  const daily=task(posters),variants=task(frames);
+  async function makePosters(){
+    const items=['day1','day2','day3'].map(key=>({key,name:key,type:'FRAME',text:key}));
+    await daily.delivery({action:'plan',items});
+    const links=[];
+    for(const item of items){
+      const result=await daily.write([
+        {op:'create',type:'FRAME',as:'poster',props:{name:item.key},deliverable:true},
+        {op:'create',type:'TEXT',parentId:'@poster',props:{characters:item.key}},
+      ]);
+      links.push({key:item.key,nodeId:result.deliverables[0].nodeId});
+    }
+    assert.equal((await daily.delivery({action:'verify',links})).summary.verified,3);
+    await daily.write([{op:'set',nodeId:posters.children[0].children[0].id,props:{characters:'user edit'}}]);
+    assert.equal((await daily.delivery({action:'status'})).summary.review,3);
+    posters.children[1].children[0].visible=false;
+    posters.children[2].remove();
+    const changed=await daily.delivery({action:'verify'});
+    assert.deepEqual(changed.items.map(i=>i.state),['changed','changed','missing']);
+  }
+  async function makeVariants(){
+    const items=Array.from({length:87},(_,i)=>masters.map(m=>({key:i+'-'+m.name,name:String(i),type:'INSTANCE'}))).flat();
+    await variants.delivery({action:'plan',items});
+    let count=0;
+    while(count<items.length){
+      const batch=items.slice(count,count+(count===0?4:34));
+      const result=await variants.write(batch.map((item,i)=>({op:'instance',nodeId:masters[i%2].id,
+        props:{name:item.name},deliverable:true})));
+      const links=batch.map((item,i)=>({key:item.key,nodeId:result.deliverables[i].nodeId,mainComponentId:masters[i%2].id}));
+      count+=batch.length;
+      const check=await variants.delivery({action:'verify',links});
+      assert.equal(check.summary.verified,count);
+      if(count===4){
+        variants.restart();
+        const resumed=await variants.delivery({action:'verify'});
+        assert.equal(resumed.summary.remaining,170);
+        await assert.rejects(variants.delivery({action:'verify',links:[{...links[0],key:items[4].key}]}),/重复计入/);
+        await assert.rejects(variants.delivery({action:'verify',links:[{...links[0],mainComponentId:masters[1].id}]}),/关联/);
+      }
+    }
+    const final=await variants.delivery({action:'verify'});
+    assert.deepEqual(final.summary,{total:174,verified:174,remaining:0,review:0});
+    assert.equal(new Set(final.items.map(i=>i.nodeId)).size,174);
+    assert.equal(frames.children.filter(n=>n.type==='INSTANCE').length,174);
+  }
+  await Promise.all([makePosters(),makeVariants()]);
+  assert.equal(r.host.currentPage,visible);
+  assert.equal(visible.children.length,0);
+});
+
+test('bitmap wrappers, hidden text, incorrect masters and incorrect layer names cannot verify',async()=>{
+  const {trackDelivery}=await import('../bridge/doubao-delivery.js');
+  const r=runtime(),chat={events:[]},frame=r.create('FRAME');
+  frame.appendChild(Object.assign(r.create('RECTANGLE'),{fills:[{type:'IMAGE'}]}));
+  const master=r.create('COMPONENT');
+  master.appendChild(Object.assign(r.create('TEXT'),{characters:'real'}));
+  const instance=master.createInstance();
+  const call=args=>trackDelivery(chat,binding,args,{
+    read:ops=>executeOperations(r.host,binding,ops,()=>false),active(){},save:plan=>chat.delivery=plan,
+  });
+  const items=[{key:'poster',name:frame.name,type:'FRAME'},{key:'sample',name:instance.name,type:'INSTANCE'}];
+  await call({action:'plan',items});
+  const links=[{key:'poster',nodeId:frame.id,existing:true},{key:'sample',nodeId:instance.id,existing:true,mainComponentId:master.id}];
+  instance.getMainComponentAsync=async()=>null;
+  assert.equal((await call({action:'verify',links})).summary.verified,0);
+  instance.getMainComponentAsync=async()=>master;
+  instance.name='different';
+  assert.equal((await call({action:'verify'})).summary.verified,0);
+  instance.name=items[1].name;
+  assert.equal((await call({action:'verify'})).summary.verified,1);
+});
+
+test('invalid structured properties and queries are checked before any new node exists', async () => {
+  for (const [bad, reason] of [
+    [{op:'create', type:'TEXT', props:{character:'wrong key'}}, /characters/],
+    [{op:'inspect', fields:['unsupported']}, /读取字段/],
+    [{op:'inspect', children:true, offset:-1}, /offset/],
+  ]) {
+    const r=runtime();
+    await assert.rejects(executeOperations(r.host,binding,[{op:'create',type:'FRAME'},bad],()=>false),reason);
+    assert.equal(r.creations(),0);
+  }
+});
+
+test('paged reads keep the original page and include matching results beyond the first 200',async()=>{
+  const r=runtime(),page=r.host.currentPage;
+  const list=Object.assign(r.create('FRAME'),{primaryAxisSizingMode:'FIXED',counterAxisSizingMode:'AUTO'});
+  const expected=[];
+  for(let i=0;i<240;i++){
+    const row=Object.assign(r.create('TEXT'),{name:'Row',characters:i===223?'needle':'regular'});
+    list.appendChild(row);
+    expected.push(row.id);
+    if(i%3===0)list.appendChild(r.create('RECTANGLE'));
+  }
+  page.loadAsync=async()=>{};
+  const visible={...page,id:'9:0',children:[]};
+  r.setPage(visible);
+  const run=operations=>executeOperations(r.host,binding,operations,()=>false,{boundPage:page});
+  const query={op:'inspect',nodeId:list.id,children:true,fields:['primaryAxisSizingMode','counterAxisSizingMode']};
+  const match={op:'find',nodeId:list.id,name:'Row'};
+  const {results:[first,last,all,rest,empty,filtered]}=await run([
+    query,{...query,offset:200},{...match,offset:0},{...match,offset:200},
+    {...match,offset:240},{...match,textContains:'needle',offset:0},
+  ]);
+  assert.equal(first.primaryAxisSizingMode,'FIXED');
+  assert.equal(first.counterAxisSizingMode,'AUTO');
+  for(const [a,b,key,ids] of [[first,last,'children',list.children.map(n=>n.id)],[all,rest,'nodes',expected]]){
+    assert.equal(a.next,200);
+    assert.equal(b.next,null);
+    assert.equal(a.total,ids.length);
+    assert.equal(b.total,ids.length);
+    assert.deepEqual([...a[key],...b[key]].map(n=>n.id),ids);
+  }
+  assert.deepEqual(empty,{nodes:[],total:240,next:null});
+  assert.equal(filtered.total,1);
+  assert.equal(filtered.nodes[0].id,expected[223]);
+  for(const offset of [-1,1.5,'10',null])await assert.rejects(run([{...match,offset}]),/offset/);
+  assert.equal(r.host.currentPage,visible);
+  assert.equal(visible.children.length,0);
+});

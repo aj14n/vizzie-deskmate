@@ -33,7 +33,7 @@
   type ReadSnapshot = { events: any[]; state: string; seq: number };
   type SyncRun = { request?: AbortController; timer?: ReturnType<typeof setTimeout> };
   type Attachment = { id: string; name: string; mimeType: string; bytes: number; data: string };
-  type Draft = { prompt: string; skill?: string; skillOffset?: number; attachments: Attachment[]; permissionMode?: string };
+  type Draft = { prompt: string; skill?: string; skillOffset?: number; attachments: Attachment[]; permissionMode?: string; targetWarning?: {message:string; token:string} };
   type TeamSkill = { name: string; displayName?: string; available: boolean; verified: boolean; packageHash?: string };
 
   const pluginName = 'Vizzie Deskmate Local 设计同桌';
@@ -180,7 +180,7 @@
 
   let socket: WebSocket | null = null, reconnect: ReturnType<typeof setTimeout> | null = null, disposed = false;
   let viewGeneration = 0, socketGeneration = 0, executorProtocol = 0;
-  let executorReceiptLookup = 0, receiptLookup: { id: string; socket: WebSocket } | undefined;
+  let pagedReads = 0, executorReceiptLookup = 0, receiptLookup: { id: string; socket: WebSocket } | undefined;
   let syncRun: SyncRun | undefined, cachePairing: string | undefined;
   const eventCache = new Map<string, EventStream>();
   const nativeInitId = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
@@ -353,7 +353,7 @@
       throw Object.assign(Error(route.endsWith('/turn')
         ? '没有收到发送结果。请先查看对话，避免重复发送。' : '无法读取连接程序的回复，请重新连接。'), { status: response.status });
     }
-    if (!response.ok) throw Object.assign(Error(result?.error || '操作未完成，请查看连接状态。'), { status: response.status, issue: result?.issue, missingBytes: result?.missingBytes });
+    if (!response.ok) throw Object.assign(Error(result?.error || '操作未完成，请查看连接状态。'), { status: response.status, issue: result?.issue, missingBytes: result?.missingBytes, confirmTarget: result?.confirmTarget });
     return result;
   }
 
@@ -707,6 +707,7 @@
           // Events are replayed after the new endpoint's business protocol is verified.
           return;
         } else if (message.type === 'event') {
+          if (message.event.kind === 'finished') sendNative({type:'release-page', chatId:message.chatId, requestId:message.event.requestId});
           receive(message.event, message.chatId);
           if (message.summary?.id === message.chatId && message.summary.seq === message.event.seq) {
             mergeHistory([message.summary]);
@@ -733,7 +734,7 @@
 
   function registerTarget() {
     if (connected && socket?.readyState === WebSocket.OPEN && selection) {
-      socket.send(JSON.stringify({ type: 'target', fileKey: selection.fileKey, pageId: selection.pageId, protocol: executorProtocol, receiptLookup: executorReceiptLookup }));
+      socket.send(JSON.stringify({ type: 'target', fileKey: selection.fileKey, pageId: selection.pageId, protocol: executorProtocol, pagedReads, receiptLookup: executorReceiptLookup, panelId: nativeInitId }));
     }
   }
 
@@ -1447,15 +1448,14 @@
     return files.reduce((remaining, file) => remaining - file.bytes, MAX_INPUT_BYTES);
   }
 
-  function snapshot(previewBudget = MAX_INPUT_BYTES) {
+  function snapshot(previewBudget = MAX_INPUT_BYTES, requestId = makeId(), chatId?: string) {
     return new Promise<any>((resolve, reject) => {
-      const requestId = makeId();
       const timer = setTimeout(() => {
         snapshots.delete(requestId);
         reject(Error('未能读取 Figma 选区，消息未发送。请回到画布后再发送。'));
       }, 15000);
       snapshots.set(requestId, { resolve, reject, timer });
-      sendNative({ type: 'snapshot', requestId, previewBudget });
+      sendNative({ type: 'snapshot', requestId, previewBudget, chatId });
     });
   }
 
@@ -1464,11 +1464,12 @@
     if (currentDraft) currentDraft.permissionMode = value;
   }
 
-  async function submit() {
+  async function submit(confirmTarget?: string) {
     if (!canSend) return;
     const targetId = chatId, currentDraft = drafts[targetId];
     const endpoint = socketGeneration, pairing = token;
     const text = currentDraft.prompt, files = [...currentDraft.attachments];
+    delete currentDraft.targetWarning;
     const choice = { model, effort, skill, permissionMode: currentDraft.permissionMode ?? savedPermissionMode,
       minimumSkillVersion: skill ? teamConfig?.minimumSkillVersion : undefined,
       expectedSkillSource: skill && capabilities?.team?.nativeUpdates ? capabilities.team.packages[0]?.source : undefined,
@@ -1477,11 +1478,13 @@
     sending = true;
     error = '';
     try {
-      const captured = await snapshot(remainingInputBytes(files));
+      const requestId = makeId();
+      const captured = await snapshot(remainingInputBytes(files), requestId, targetId);
       if (!synchronized || endpoint !== socketGeneration || pairing !== token) {
         throw Error('消息未发送。请等连接和同步完成后再试。');
       }
-      await api(`/chats/${targetId}/turn`, { requestId: makeId(), prompt: text, selection: captured, attachments: files, ...choice },
+      await api(`/chats/${targetId}/turn`, { requestId, panelId: nativeInitId, prompt: text, selection: captured, attachments: files,
+        ...(typeof confirmTarget==='string'?{confirmTarget}:{}), ...choice },
         undefined, !!choice.skill && capabilities?.teamSkillProtocol === 1);
       if (currentDraft.prompt === text) currentDraft.prompt = '';
       if (currentDraft.skill === choice.skill) currentDraft.skill = '';
@@ -1491,6 +1494,9 @@
       catch { if (socket && connected && !syncRun) synchronizeEvents(socket); }
     } catch (e) {
       if (chatId === targetId && pairing === token) {
+        if (e instanceof Error && 'confirmTarget' in e && typeof e.confirmTarget==='string') {
+          currentDraft.targetWarning={message:e.message,token:e.confirmTarget};
+        }
         fail(e);
         if (socket && connected && !syncRun) synchronizeEvents(socket);
       }
@@ -1617,6 +1623,7 @@
       selection = m.selection;
       favorites = Array.isArray(m.favorites) ? m.favorites : [];
       executorProtocol = m.protocol || 0;
+      pagedReads = m.pagedReads === 1 ? 1 : 0;
       executorReceiptLookup = m.receiptLookup === 1 ? 1 : 0;
       token = m.config.token || '';
       chatId = m.config.chatId || '';
@@ -2072,7 +2079,11 @@
   </div>
   {#if error}
     <div class="vd-notice" role="alert">
-      <span>{error}</span><button type="button" class="vd-icon-btn is-small" aria-label="关闭提示" onclick={() => error=''}>{@html icon('close')}</button>
+      <span>{error}</span>
+      {#if view==='chat' && draft?.targetWarning?.message===error}
+        <button type="button" class="vd-target-confirm" disabled={!canSend} onclick={()=>submit(draft.targetWarning?.token)}>在当前页发送</button>
+      {/if}
+      <button type="button" class="vd-icon-btn is-small" aria-label="关闭提示" onclick={() => error=''}>{@html icon('close')}</button>
     </div>
   {/if}
   <div id="view-chat" class="vd-body" class:vd-hidden={view !== 'chat'} inert={drawer}>
@@ -2301,6 +2312,9 @@
                         </svg>
                       {/if}
                     </span>
+                  {/if}
+                  {#if chat.latestOutcome?.delivery}
+                    <span>已核验 {chat.latestOutcome.delivery.verified}/{chat.latestOutcome.delivery.total}</span>
                   {/if}
                   <span>{historyTime(chat.updatedAt)}</span>
                 </span>

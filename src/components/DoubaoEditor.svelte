@@ -3,7 +3,8 @@
 
   let { draft, selected, submit, slash, picker, dismiss, disabled, hasSkills } = $props();
   let node: HTMLDivElement;
-  let composing = false, caret: Range | null = null, prefix: Range | null = null;
+  let composing = $state(false);
+  let caret: Range | null = null, prefix: Range | null = null;
 
   function tokenFor(name: string, label: string) {
     const token = document.createElement('span');
@@ -51,7 +52,13 @@
     function collect(el: Node) {
       if (el === token) { draft.skillOffset = text.length; return; }
       if (el.nodeType === Node.TEXT_NODE) { text += el.textContent; return; }
-      if (el.nodeName === 'BR') { if (el.nextSibling) text += '\n'; return; }
+      if (el.nodeName === 'BR') {
+        // Chromium can leave an empty text node after its trailing caret break.
+        let next = el.nextSibling;
+        while (next?.nodeType === Node.TEXT_NODE && !next.textContent) next = next.nextSibling;
+        if (next) text += '\n';
+        return;
+      }
       if (el !== node && el.nodeName === 'DIV' && el.previousSibling) text += '\n';
       el.childNodes.forEach(collect);
     }
@@ -136,7 +143,7 @@
 </script>
 
 <svelte:document onselectionchange={remember} />
-<div id="prompt-editor" class="vd-editor" class:is-empty={!draft?.skill && !draft?.prompt?.trim()} bind:this={node}
+<div id="prompt-editor" class="vd-editor" class:is-empty={!composing && !draft?.skill && !draft?.prompt} bind:this={node}
   contenteditable={disabled ? 'false' : 'true'} role="textbox" tabindex="0" aria-label="设计需求" aria-multiline="true"
   data-placeholder={hasSkills ? '描述你的设计需求，或键入 / 选择技能…' : '描述你的设计需求…'} onkeydown={keydown} oninput={input}
   oncompositionstart={() => composing = true} oncompositionend={() => { composing = false; input(); }}

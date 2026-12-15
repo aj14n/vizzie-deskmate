@@ -16,6 +16,6 @@ const result = await withTurnMcp(configRoot, chatId, expectedRequest, async clie
   }
   const input = Buffer.concat(chunks).toString('utf8');
   return client.callTool(toolCallParams(tool, JSON.parse(input || '{}')));
-});
+}, 'local');
 console.log(JSON.stringify(result));
 if (result.isError) process.exitCode = 1;

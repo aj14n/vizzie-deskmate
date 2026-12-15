@@ -1,4 +1,4 @@
-import { READABLE_FIELDS, EDITABLE_FIELDS, DELIVERABLE_OPERATIONS, MAX_TEXT_LENGTH } from '../bridge/doubao-operation-contract.js';
+import { OPERATION_KINDS, READABLE_FIELDS, EDITABLE_FIELDS, DELIVERABLE_OPERATIONS, MAX_TEXT_LENGTH } from '../bridge/doubao-operation-contract.js';
 import { exportSettings, exportFile, type SaveExport } from './doubao-export.js';
 type Binding = { fileKey: string; pageId: string; requestId: string; chatId: string; nodes: {id:string}[] };
 type Operation = {op:string;[key:string]:any};
@@ -70,11 +70,41 @@ function safeValue(value:any,depth=0):void {
 }
 
 /** Structured host operations only. No eval, Function, source strings or native objects cross this boundary. */
-export async function executeOperations(host:PluginAPI,binding:Binding,operations:Operation[],isRevoked:()=>boolean,limits:{waitMs?:number;totalMs?:number;expiresAt?:number}={},saveExport?:SaveExport) {
+export async function executeOperations(host:PluginAPI,binding:Binding,operations:Operation[],isRevoked:()=>boolean,limits:{waitMs?:number;totalMs?:number;expiresAt?:number;boundPage?:PageNode}={},saveExport?:SaveExport) {
   if(!Array.isArray(operations)||operations.length<1||operations.length>100)throw Error('每次调用需要 1–100 项操作。');
   safeValue(operations);
+  // A misspelled field in a later operation must not leave earlier creations behind.
+  for (const op of operations) {
+    if (!op || typeof op.op !== 'string') throw Error('画布操作无效。');
+    if (op.op !== 'check_delivery' && !OPERATION_KINDS.includes(op.op)) throw Error('不支持的画布操作 ' + op.op);
+    if (op.props !== undefined) {
+      if (!op.props || typeof op.props !== 'object' || Array.isArray(op.props)) throw Error('props 必须是对象。');
+      for (const key of Object.keys(op.props)) {
+        if (!editable.has(key)) throw Error('不支持修改属性 ' + key + (key === 'character' ? '，文字内容请用 characters。' : ''));
+      }
+    }
+    if (op.op === 'inspect' && op.fields !== undefined &&
+        (!Array.isArray(op.fields) || op.fields.length > readable.size || op.fields.some((f:any) => !readable.has(f)))) {
+      throw Error('读取字段不在允许范围。可用字段：' + [...readable].join(', '));
+    }
+    if (op.offset !== undefined && (!Number.isSafeInteger(op.offset) || op.offset < 0 ||
+        !(op.op === 'find' || op.op === 'inspect' && op.children === true))) {
+      throw Error('offset 只能用于 find 或 inspect children，且须为非负整数。');
+    }
+    if (op.deliverable !== undefined) {
+      const ancestor = (op.op === 'text_edit' || op.op === 'replace_image_fill') && typeof op.deliverable === 'string' && op.deliverable.length > 0 && op.deliverable.length <= 300;
+      if (typeof op.deliverable !== 'boolean' && !ancestor) throw Error('交付节点标记无效。');
+      if (op.deliverable && !deliverableOperations.has(op.op)) throw Error('只有成功写入的节点可以标记为交付物。');
+    }
+  }
   const deadline=Math.min(Date.now()+(limits.totalMs??45000),limits.expiresAt??Infinity);
-  const check=()=>{if(isRevoked())throw Error('本轮请求已撤销，剩余操作未执行。');if(Date.now()>=deadline)throw Error('本批画布操作超时，剩余操作未执行。');if(host.fileKey!==binding.fileKey||host.currentPage.id!==binding.pageId)throw Error('文件或页面已改变，剩余操作未执行。');};
+  const page = limits.boundPage ?? host.currentPage;
+  const check=()=>{
+    if(isRevoked())throw Error('本轮请求已撤销，剩余操作未执行。');
+    if(Date.now()>=deadline)throw Error('本批画布操作超时，剩余操作未执行。');
+    if(host.fileKey!==binding.fileKey || page.removed || page.id!==binding.pageId ||
+      (!limits.boundPage && host.currentPage.id!==binding.pageId))throw Error('文件或页面已改变，剩余操作未执行。');
+  };
   async function wait<T>(operation:Promise<T>,label:string,waitMs=10000):Promise<T>{
     check();let timer:ReturnType<typeof setTimeout>;
     try{const result=await Promise.race([operation,new Promise<T>((_,reject)=>{timer=setTimeout(()=>reject(Error(label+'超时，请检查 Figma 状态后先回读已有结果。')),Math.max(1,Math.min(limits.waitMs??waitMs,deadline-Date.now())));})]);check();return result;}finally{clearTimeout(timer!);}
@@ -107,7 +137,9 @@ export async function executeOperations(host:PluginAPI,binding:Binding,operation
       throw Error('文本节点仍报告字体缺失（' + labels + '）。');
     }
   }
-  check();const page=host.currentPage,aliases=new Map<string,SceneNode>(),created:string[]=[];
+  check();
+  if (page.id !== host.currentPage.id) await wait(page.loadAsync(), '读取发送时的页面');
+  const aliases=new Map<string,SceneNode>(),created:string[]=[];
   const deliverables = new Map<string, SceneNode>();
   function inScope(node:BaseNode){let p:BaseNode|null=node;while(p&&p.type!=='PAGE')p=p.parent;if(p?.id!==binding.pageId)throw Error('节点不属于本轮目标页面。');return node;}
   async function get(id:any):Promise<any>{check();if(id==='page')return page;if(typeof id!=='string')throw Error('缺少节点 ID。');const n=id.startsWith('@')?aliases.get(id.slice(1)):await wait(host.getNodeByIdAsync(id),'节点读取');check();if(!n||n.removed)throw Error('目标节点不存在。');return inScope(n);}
@@ -119,7 +151,6 @@ export async function executeOperations(host:PluginAPI,binding:Binding,operation
   function remember(op:Operation,node:SceneNode){created.push(node.id);if(op.as)aliases.set(op.as,node);return node;}
   function snapshot(node:any,fields?:string[]){
     const list=fields||['id','name','type','x','y','width','height','characters'];
-    if(!Array.isArray(list)||list.length>40||list.some(f=>!readable.has(f)))throw Error('读取字段不在允许范围。可用字段：'+READABLE_FIELDS.join(', '));
     const data:Record<string,any>={id:node.id,type:node.type,parentId:node.parent?.type==='PAGE'?node.parent.id:node.parent?.type==='DOCUMENT'?undefined:node.parent?.id};
     for(const key of list){
       if(!(key in node)) continue;
@@ -135,10 +166,9 @@ export async function executeOperations(host:PluginAPI,binding:Binding,operation
     return data;
   }
   async function properties(node: any, props: any, resizeText = false) {
-    if (props !== undefined && (!props || typeof props !== 'object' || Array.isArray(props))) throw Error('props 必须是对象。');
     const entries = Object.entries(props ?? {});
     for (const [key] of entries) {
-      if (!editable.has(key) || !(key in node)) throw Error('不支持修改属性 ' + key);
+      if (!(key in node)) throw Error('不支持修改属性 ' + key);
     }
     if (isText(node)) {
       if (props?.characters !== undefined && (typeof props.characters !== 'string' || props.characters.length > MAX_TEXT_LENGTH)) {
@@ -232,21 +262,90 @@ export async function executeOperations(host:PluginAPI,binding:Binding,operation
     if (typeof index !== 'number' || paint?.type !== 'IMAGE') throw Error('指定位置没有图片填充。');
     return { node, fills, index, paint };
   }
-  async function parent(node:SceneNode,id:any){const p=await get(id||'page');if(!('appendChild'in p)||p.type==='INSTANCE')throw Error('目标不能承载新图层。');check();p.appendChild(node);}
-  for(const n of binding.nodes||[])await get(n.id);
+  async function destination(id:any){
+    const p=await get(id||'page');
+    if(!('appendChild'in p)||p.type==='INSTANCE')throw Error('目标不能承载新图层。');
+    return p;
+  }
+  // Figma creates nodes on the visible page. Resolve the parent before creation
+  // and move the fresh node synchronously, even if another page is visible.
+  function insert(op: Operation, target: any, create: () => SceneNode) {
+    check();
+    inScope(target);
+    const node=create();
+    try { target.appendChild(node); }
+    catch (error) { node.remove(); throw error; }
+    return remember(op,node);
+  }
+  async function checkDelivery(op:Operation) {
+    if(typeof op.nodeId!=='string'||!op.nodeId)throw Error('缺少核验节点。');
+    const root=await wait(host.getNodeByIdAsync(op.nodeId),'成品回读');
+    if(!root||root.removed)return {id:op.nodeId,missing:true};
+    inScope(root);
+    if(root.type==='PAGE'||root.type==='DOCUMENT')throw Error('请指定实际成品图层。');
+    const main=root.type==='INSTANCE'?await wait(root.getMainComponentAsync(),'母组件回读'):null;
+    check();inScope(root);
+    let native=false, editableText=false, matches=false, count=0;
+    // A compact change detector for resuming work, not an authentication token.
+    let hash=2166136261;
+    function visit(node:SceneNode) {
+      if(++count>5000)throw Error('成品层级过大，请拆分后核验。');
+      check();
+      const text=isText(node)?node.characters:'';
+      const value=JSON.stringify([node.id,node.type,node.name,node.visible,node.width,node.height,
+        node.x,node.y,text,'fills' in node?node.fills:null]);
+      for(let i=0;i<value.length;i++)hash=Math.imul(hash^value.charCodeAt(i),16777619);
+      if(node.visible===false||('opacity' in node && node.opacity===0))return;
+      if(text.trim()) {
+        editableText=true;
+        native=true;
+        if(op.text && text.includes(op.text))matches=true;
+      }
+      if(['VECTOR','LINE','ELLIPSE','STAR','POLYGON','BOOLEAN_OPERATION'].includes(node.type))native=true;
+      if('children' in node)for(const child of node.children)visit(child);
+    }
+    visit(root);
+    return {id:root.id,type:root.type,name:root.name,mainComponentId:main?.id,
+      native,editableText,matches,signature:(hash>>>0).toString(16)};
+  }
+  if(!operations.every(op=>op?.op==='check_delivery'))for(const n of binding.nodes||[])await get(n.id);
   const results:any[]=[];
   try { for(const op of operations){
     check();
-    if (!op || typeof op.op !== 'string') throw Error('画布操作无效。');
-    if (op.deliverable !== undefined) {
-      const ancestor = (op.op === 'text_edit' || op.op === 'replace_image_fill') && typeof op.deliverable === 'string' && op.deliverable.length > 0 && op.deliverable.length <= 300;
-      if (typeof op.deliverable !== 'boolean' && !ancestor) throw Error('交付节点标记无效。');
-      if (op.deliverable && !deliverableOperations.has(op.op)) throw Error('只有成功写入的节点可以标记为交付物。');
-    }
-    if(op.op==='inspect'){const n=await get(op.nodeId||'page');const result:any=snapshot(n,op.fields);if(op.children&&'children'in n)result.children=n.children.slice(0,200).map((c:any)=>snapshot(c,op.fields));results.push(result);}
-    else if(op.op==='find'){
-      const root=await get(op.nodeId||'page');if(!('children'in root))throw Error('查找根节点没有子层。');const found:any[]=[];let count=0;
-      const visit=(n:any)=>{if(++count>5000)throw Error('查找超过 5000 个节点，请缩小范围。');const match=(!op.type||n.type===op.type)&&(!op.name||n.name===op.name)&&(!op.nameContains||n.name.includes(op.nameContains))&&(!op.textContains||isText(n)&&n.characters.includes(op.textContains));if(match&&found.length<200)found.push(snapshot(n));if('children'in n)for(const c of n.children)visit(c);};for(const n of root.children)visit(n);results.push({nodes:found});
+    const offset = op.offset ?? 0;
+    if(op.op==='check_delivery')results.push(await checkDelivery(op));
+    else if (op.op === 'inspect') {
+      const n = await get(op.nodeId || 'page');
+      const result: any = snapshot(n, op.fields);
+      if (op.children && 'children' in n) {
+        const children = n.children;
+        result.children = children.slice(offset, offset + 200).map((c:SceneNode) => snapshot(c, op.fields));
+        if (op.offset !== undefined || children.length > 200) {
+          result.total = children.length;
+          result.next = offset + result.children.length < result.total ? offset + result.children.length : null;
+        }
+      }
+      results.push(result);
+    } else if (op.op === 'find') {
+      const root = await get(op.nodeId || 'page');
+      if (!('children' in root)) throw Error('查找根节点没有子层。');
+      const nodes: ReturnType<typeof snapshot>[] = [];
+      let visited = 0, total = 0;
+      const visit = (n: SceneNode) => {
+        if (visited % 100 === 0) check();
+        if (++visited > 5000) throw Error('查找超过 5000 个节点，请缩小范围。');
+        const match = (!op.type || n.type === op.type) && (!op.name || n.name === op.name) &&
+          (!op.nameContains || n.name.includes(op.nameContains)) &&
+          (!op.textContains || isText(n) && n.characters.includes(op.textContains));
+        if (match) {
+          if (total >= offset && nodes.length < 200) nodes.push(snapshot(n));
+          total++;
+        }
+        if ('children' in n) for (const child of n.children) visit(child);
+      };
+      for (const child of root.children) visit(child);
+      const next = offset + nodes.length < total ? offset + nodes.length : null;
+      results.push(op.offset !== undefined || total > 200 ? {nodes, total, next} : {nodes});
     }else if(op.op==='fonts'){const fonts=await wait(host.listAvailableFontsAsync(),'字体目录读取');check();results.push({fonts:fonts.filter(f=>!op.family||f.fontName.family===op.family).slice(0,300).map(f=>f.fontName)});}
     else if (op.op === 'text_ranges' || op.op === 'text_edit') {
       const n = await get(op.nodeId);
@@ -263,8 +362,7 @@ export async function executeOperations(host:PluginAPI,binding:Binding,operation
       checkAlias(op);
       if(op.type==='TEXT'&&op.props?.fontName!==undefined)await fontReady(requestedFont(op.props.fontName));
       check();
-      const n=remember(op,creators[op.type]());
-      await parent(n,op.parentId);
+      const n=insert(op,await destination(op.parentId),creators[op.type]);
       if(op.width!==undefined||op.height!==undefined)resize(n,op);
       await properties(n,op.props);
       recordWrite(op,n);
@@ -289,8 +387,9 @@ export async function executeOperations(host:PluginAPI,binding:Binding,operation
       if (op.op === 'instance' && source.type !== 'COMPONENT') throw Error('实例需要主组件。');
       checkAlias(op);
       check();
-      const n = remember(op, op.op === 'clone' ? source.clone() : source.createInstance());
-      await parent(n, op.parentId);
+      const target = await destination(op.parentId);
+      inScope(source);
+      const n = insert(op, target, () => op.op === 'clone' ? source.clone() : source.createInstance());
       await properties(n, op.props);
       recordWrite(op, n);
     }
@@ -298,8 +397,7 @@ export async function executeOperations(host:PluginAPI,binding:Binding,operation
       checkAlias(op);
       const { image, size } = await registeredImage(op);
       check();
-      const n = remember(op, host.createRectangle()) as RectangleNode;
-      await parent(n, op.parentId);
+      const n = insert(op, await destination(op.parentId), () => host.createRectangle()) as RectangleNode;
       check();
       n.resize(op.width || size.width, op.height || size.height);
       await properties(n, op.props);
@@ -323,7 +421,12 @@ export async function executeOperations(host:PluginAPI,binding:Binding,operation
     }
     else if(op.op==='instance_properties'){const n=await get(op.nodeId);if(n.type!=='INSTANCE')throw Error('节点不是实例。');if(!op.values||typeof op.values!=='object'||Array.isArray(op.values)||!Object.keys(op.values).length)throw Error('请提供要写入的实例属性。');check();n.setProperties(op.values);recordWrite(op,n,snapshot(n,['componentProperties']));}
     else if(op.op==='main_component'){const n=await get(op.nodeId);if(n.type!=='INSTANCE')throw Error('节点不是实例。');const main=await wait<ComponentNode|null>(n.getMainComponentAsync(),'主组件读取');check();results.push({nodeId:n.id,mainComponentId:main?.id||null});}
-    else if(op.op==='reparent'){const n=await get(op.nodeId);if(n.type==='PAGE')throw Error('不能移动页面。');await parent(n,op.parentId);recordWrite(op,n);}
+    else if(op.op==='reparent'){
+      const n=await get(op.nodeId);
+      if(n.type==='PAGE')throw Error('不能移动页面。');
+      const target=await destination(op.parentId);
+      check();inScope(n);inScope(target);target.appendChild(n);recordWrite(op,n);
+    }
     else if(op.op==='remove'){const n=await get(op.nodeId);if(n.type==='PAGE')throw Error('不能删除页面。');check();n.remove();results.push({removed:op.nodeId});}
     else if(op.op==='export'){
       const n=await get(op.nodeId);

@@ -563,7 +563,7 @@ img.stamp {object-fit:contain}
 .vd-composer { position: relative; display: flex; flex-direction: column; border-radius: 15px; background: var(--vd-raised); box-shadow: 0 0 0 1px var(--vd-line-strong), var(--vd-inner-hl), var(--vd-composer-shadow); transition: box-shadow .3s var(--ease-soft); }
 .vd-composer:focus-within { box-shadow: 0 0 0 1px var(--vd-signal-line), 0 0 0 4px var(--vd-signal-wash), var(--vd-inner-hl), var(--vd-composer-shadow); }
 .vd-editor { min-height: 46px; max-height: 120px; overflow-y: auto; padding: 12px 13px 2px; font-size: 13px; line-height: 1.6; color: var(--vd-ink); outline: none; white-space: pre-wrap; word-break: break-word; position: relative; caret-color: var(--vd-signal-strong); }
-.vd-editor.is-empty::before { content: attr(data-placeholder); color: var(--vd-faint); pointer-events: none; }
+.vd-editor.is-empty::before { content: attr(data-placeholder); position: absolute; inset: 0 0 auto; padding: inherit; color: var(--vd-faint); pointer-events: none; user-select: none; }
 .vd-composer-tools { display: flex; align-items: center; gap: 2px; padding: 6px; min-width: 0; }
 .vd-tool-icon { width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center; flex: none; color: var(--vd-muted); transition: background-color .18s, color .18s, transform .25s var(--ease-spring); }
 .vd-tool-icon:hover, .vd-tool-icon[aria-expanded="true"] { background: var(--vd-hover); color: var(--vd-ink); }
@@ -860,6 +860,7 @@ body { overflow: hidden; background: #0f0f11; }
 .vd-frame a { color: var(--vd-accent); }
 .vd-frame .vd-notice { display:flex; gap:6px; align-items:center; margin:6px 12px; padding:6px 9px; border-radius:9px; color:var(--vd-danger); background:var(--vd-surface); font-size:12px; }
 .vd-notice span { flex:1; max-height:74px; overflow:auto; overflow-wrap:anywhere; }
+.vd-notice .vd-target-confirm { flex:none; color:var(--vd-ink); text-decoration:underline; }
 .vd-service { display:grid; min-width:0; gap:10px; padding:12px; font-size:12px; line-height:1.55; color:var(--vd-ink-2); overflow-wrap:anywhere; }
 .vd-service:not(:has(> *)) { display:none; }
 .vd-settings-body > .vd-service { flex:none; border-radius:14px; background:var(--vd-surface); box-shadow:var(--vd-inner-hl),inset 0 0 0 1px var(--vd-line-strong); }

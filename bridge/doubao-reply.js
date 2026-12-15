@@ -9,7 +9,7 @@ const toolNames = new Map(Object.entries({
   read: '读取文件', read_file: '读取文件', read_text_file: '读取文件',
   write: '写入文件', write_file: '写入文件', edit: '编辑文件',
   glob: '查找文件', grep: '搜索文件内容',
-  figma_context: '读取 Figma 选区', figma_operations: '操作 Figma 画布',
+  figma_context: '读取 Figma 选区', figma_operations: '操作 Figma 画布', figma_delivery: '核验画布成品',
   publish_image: '展示图片', publish_file: '提供文件下载', local_runtime: '查找本地工作目录',
 }));
 const toolKinds = new Map(Object.entries({
@@ -225,6 +225,8 @@ function collectTurns(history, currentState) {
     } else if (kind === 'native') {
       turn.promptActivity = true;
       updateNative(turn, data, seq);
+    } else if (kind === 'delivery') {
+      turn.delivery = data;
     } else if (kind === 'canvas_started') {
       insertCanvasCall(turn, data, seq);
     } else if (kind === 'canvas_finished') {
@@ -255,7 +257,8 @@ function collectTurns(history, currentState) {
         ]);
         step.resolution = data.outcome === 'cancelled' ? '确认已失效' : decisions.get(kind) || '已处理';
       }
-      turn.lastWork = seq;
+      // Closing a turn expires outstanding prompts after the final text.
+      if (data.outcome !== 'cancelled') turn.lastWork = seq;
     } else if (kind === 'question') {
       turn.promptActivity = true;
       turn.questions.set(data.id, { ...data });
@@ -263,7 +266,10 @@ function collectTurns(history, currentState) {
     } else if (kind === 'question_resolved') {
       const question = turn.questions.get(data.id);
       if (question) question.resolution = data;
-      turn.lastWork = seq;
+      // An explicit user cancellation resumes the turn. Automatic cleanup
+      // doesn't, and must not turn the final answer into a progress message.
+      const next = history[index + 1];
+      if (data.action !== 'cancel' || (next?.requestId === event.requestId && next?.kind === 'state')) turn.lastWork = seq;
     } else if (kind === 'finished' || kind === 'state') {
       if (kind === 'finished' || terminalStates.has(data.state) && !turn.finished) {
         turn.done = true;
@@ -311,7 +317,8 @@ function replyBoundary(turn, answers) {
 
 function turnOutcome(turn) {
   const { requestId, done, terminalState, stopReason, finished, hasUser, started, promptActivity, calls } = turn;
-  if (!done) return { requestId, reply: null, canvas: null };
+  const progress=turn.delivery ? {delivery:turn.delivery} : {};
+  if (!done) return { requestId, reply: null, canvas: null, ...progress };
   let reply;
   if (terminalState === 'cancelled') reply = terminalState;
   else if (stopReason === 'max_tokens' || stopReason === 'max_turn_requests') reply = 'incomplete';
@@ -334,7 +341,7 @@ function turnOutcome(turn) {
     else uncertain = true;
   }
   const canvas = uncertain ? verified ? 'mixed' : 'uncertain' : verified ? 'verified' : null;
-  return { requestId, reply, canvas };
+  return { requestId, reply, canvas, ...progress };
 }
 
 export function latestTurnOutcome(history, currentState) {
@@ -426,6 +433,7 @@ function presentTurn(turn, files) {
   }
   return {
     requestId, done, outcome, headers, notices, body, steps: history, current, permissions,
+    delivery:turn.delivery,
     sentAt: turn.sentAt, finishedAt: turn.finishedAt,
     questions: [...turn.questions.values()],
     canvas: outcome.canvas ? {

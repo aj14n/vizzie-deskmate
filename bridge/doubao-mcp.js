@@ -4,8 +4,17 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { CANVAS_CALL_ID_META } from './doubao-mcp-connection.js';
 import { VERSION } from './doubao-version.js';
+import { deliveryTool } from './doubao-delivery.js';
+
+export const canvasRoute = [
+  'Figma 画布优先使用 Vizzie MCP，包括后续的“继续”。先用 figma_context 确认发送时绑定的页面，再用 figma_operations 实时读写。快照可读不代表画布在线。',
+  '优先用 find 检索、inspect 读取图层与布局、clone 或 instance 批量制作、text_edit 修改文字、export 导出预览。画布交付以可编辑节点为准，PNG 仅作预览，除非用户明确要求图片。',
+  '临时连接故障可重新做一次只读检查。写入结果不明时先回读，切勿重放或并行补写。仍受阻就说明已完成和待处理的部分，请用户恢复原文件的插件后继续。',
+  '批量可编辑任务先用 figma_delivery plan 登记完整清单，按日期或业务编号与版本组合设唯一 key，填写预期名称、类型和关键文字。每批用 deliverable 标记成品，再用 verify 登记节点并回读。继续时先 status，再用不带 links 的 verify 核对所有已登记节点。只补缺项，手工修改、重名和未确认结果先与用户核对。结束前再次核验全部并报告已核验数、总数与待确认项。未全部核验时不得宣称交付完成。',
+].join('\n');
 
 export const canvasInstructions = [
+  canvasRoute,
   '你是 Figma 中的 Vizzie Deskmate 设计同桌。用户在这里委托创作或修改设计时，默认在当前 Figma 页交付，尽量保留文字、布局和组件等原生可编辑部分。有无选区均按此默认，选区用于确定参考对象。',
   '用 figma_context 查看发送时的文件、页面、视口和选区。涉及现有设计时，用 figma_operations 检查相关图层、子层和填充。无选区时，可以用 figma_operations 检查 page 和子层，查看空白空间与周围元素。用户未指定位置时，优先在 viewport.bounds 内靠近 viewport.center 的空白处放置新设计，避免遮挡已有内容。',
   '当用户意图是交付可编辑设计，而创作技能只返回图片或短链时，将它作为候选或素材，继续完成当前 Figma 页的可编辑成品。用户明确要求只交付图片或文件、只看方案或建议、覆盖原稿时，按明示处理。',
@@ -18,6 +27,8 @@ export const canvasInstructions = [
 export const canvasTools = [{
   name: 'figma_operations',
   description: [
+    'Prefer this tool for live Figma reads and writes, including follow-ups. Batch related operations in one call.',
+    'For full reads when figma_context reports pagedReads:true, use offset:0 on find or inspect with children:true. Up to 200 matches or children per page. Reuse next as offset with identical filters until next is null. Do not infer node IDs. With older panels, narrow the query when 200 items are returned.',
     'Run 1–100 structured Figma operations in the request’s bound file and page. No JavaScript is accepted. Use "@alias" for an earlier created node within the same call.',
     'Read: inspect {nodeId?:"page" or ID,fields?,children?:true}; find {nodeId?,type?,name?,nameContains?,textContains?}; fonts {family?}; text_ranges {nodeId,start?,end?}; main_component {nodeId}.',
     'For existing TEXT or TEXT_PATH, use text_ranges to read characters and native styles, including exact font family/style/weight, fills and hyperlinks. Start is inclusive and end is exclusive in UTF-16 units (JavaScript string indices). Continue with the returned end as start when end < length.',
@@ -40,6 +51,9 @@ export const canvasTools = [{
           properties: {
             op:{type:'string',enum:OPERATION_KINDS},
             nodeId:{type:'string'},
+            offset:{type:'integer',minimum:0,description:'Matching result index for find or direct child index for inspect with children:true.'},
+            children:{type:'boolean'},
+            nameContains:{type:'string'},textContains:{type:'string'},
             format:{type:'string',enum:['PNG','JPG','SVG','PDF']},
             scale:{type:'number',exclusiveMinimum:0},
             constraint:{type:'object',additionalProperties:false,required:['type','value'],properties:{type:{type:'string',enum:['SCALE','WIDTH','HEIGHT']},value:{type:'number',exclusiveMinimum:0}}},
@@ -71,7 +85,7 @@ export const canvasTools = [{
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
 }, {
   name: 'figma_context',
-  description: '读取用户发送时的 Figma 选区（选中的标题、图层和画布页面）。Read the Figma selection captured when the user sent this message. Call without arguments for the file, page, viewport (if available) and short selection previews. Pass nodeId for that selected layer’s captured text and preview image, if available. If textTruncated is true on the expanded layer, use figma_operations text_ranges to read text from the live canvas.',
+  description: '读取用户发送时的 Figma 选区（选中的标题、图层和画布页面）。liveCanvas reports routing only (ready, wrong_page, wrong_file, offline, incompatible). Verify with a read-only figma_operations call. Read the Figma selection captured when the user sent this message. Call without arguments for the file, page, viewport (if available) and short selection previews. Pass nodeId for that selected layer’s captured text and preview image, if available. If textTruncated is true on the expanded layer, use figma_operations text_ranges to read text from the live canvas.',
   inputSchema: { type: 'object', additionalProperties: false, properties: { nodeId: { type: 'string' } } },
   annotations: { readOnlyHint: true },
 }, {
@@ -87,7 +101,7 @@ export const canvasTools = [{
   description: 'Find the current session workspace for deliverables and the installed Python executable for team image scripts, when available.',
   inputSchema: { type: 'object', additionalProperties: false, properties: {} },
   annotations: { readOnlyHint: true },
-}];
+}, deliveryTool];
 
 // The authenticated HTTP endpoint also accepts legacy callers that supply an explicit batch ID.
 const bridgeTools = canvasTools.map(tool => tool.name !== 'figma_operations' ? tool : {
@@ -124,7 +138,7 @@ export function figmaContext({fileKey,pageId,pageName,viewport,nodes}, selection
   };
 }
 
-export async function handleMcp(req,res,body,{context,execute,observe,publish,deliver,runtime,checkActive}) {
+export async function handleMcp(req,res,body,{context,execute,delivery,observe,publish,deliver,runtime,checkActive}) {
   const server=new Server({name:'vizzie-figma',version:VERSION},{capabilities:{tools:{}},instructions:canvasInstructions});
   const transport=new StreamableHTTPServerTransport({sessionIdGenerator:undefined,enableJsonResponse:true});
   server.setRequestHandler(ListToolsRequestSchema,async()=>({tools:bridgeTools}));
@@ -134,6 +148,7 @@ export async function handleMcp(req,res,body,{context,execute,observe,publish,de
       checkActive();
       observe({method:'tools/call',id:body.id,name,arguments:args});
       const result=name==='figma_context'?context(args?.nodeId)
+        :name==='figma_delivery'?await delivery(args)
         :name==='figma_operations'?await execute(args,canvasCallId(args,_meta))
         :name==='publish_image'?await publish(args?.path)
         :name==='publish_file'?await deliver(args?.path)
