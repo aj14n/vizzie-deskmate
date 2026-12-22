@@ -734,7 +734,8 @@ test('parallel production verifies three editable posters and 174 keyed instance
     const delivery=args=>trackDelivery(chat,scope,args,{read:execute,active(){},save:plan=>chat.delivery=plan});
     const write=async ops=>{
       const callId=randomUUID(),requestId=scope.requestId;
-      if(chat.delivery)invalidateDelivery(chat.delivery,ops);
+      const targets=new Set(ops.flatMap(op=>[op.nodeId,op.parentId,op.deliverable]));
+      if(chat.delivery)invalidateDelivery(chat.delivery,targets);
       chat.events.push({kind:'canvas_started',requestId,data:{binding:{...scope},callId,writes:true}});
       const result=await execute(ops);
       chat.events.push({kind:'canvas_finished',requestId,data:{callId,state:'done',result}});

@@ -93,6 +93,8 @@ export function permissionSummary(tool, selection) {
 }
 
 const noticeLabels = new Map([
+  ['Internal error: Execution could not be confirmed stopped. This session is history-only.', '豆包连接中断。此对话只能查看历史记录。'],
+  ['Internal error: MCP server startup failed.', 'Figma 工具暂不可用，请稍后重试。'],
   ['此对话已达事件保存上限，已请求终止本轮。请核对已有结果后新建对话。', '对话已达到长度上限，请新建对话。'],
   ['本地连接已重启。请核对豆包原会话后继续，不会自动重发任务。', '本地连接已重启。'],
   ['连接中断，请核对本轮结果。', '连接中断。'],
@@ -109,11 +111,7 @@ const noticeLabels = new Map([
 
 function noticeLabel(text) {
   if (typeof text !== 'string') return '';
-  if (text.startsWith('Network unavailable:')) return '豆包连接中断。';
-  if (text === 'Internal error: Execution could not be confirmed stopped. This session is history-only.')
-    return '豆包连接中断。此对话只能查看历史记录。';
-  if (text === 'Internal error: MCP server startup failed.') return 'Figma 工具暂不可用，请稍后重试。';
-  if (/^豆包 ACP 连接已结束 \([^)]+\)。$/.test(text)) return '豆包连接中断。';
+  if (text.startsWith('Network unavailable:') || /^豆包 ACP 连接已结束 \([^)]+\)。$/.test(text)) return '豆包连接中断。';
   if (/^豆包 (?:initialize|session\/(?:new|load|set_config_option)) 超时；不会自动重发任务。$/.test(text)) {
     return '连接豆包超时，请稍后重试。';
   }
@@ -154,10 +152,8 @@ function standaloneFigmaLink(text) {
 const filePathLine = /^\s*Path:\s*((?:\/(?!\/)|[A-Za-z]:[\\/])[^\r\n]{0,4095})\s*$/i;
 const fileNameLine = /^(?:\x60([^\x60]+)\x60|\*\*([^*]+)\*\*|([^<>]+))$/;
 
-function replyText(text, { verified = [], collect = false, published, deliverables, imagePaths, imageNames } = {}) {
+function replyText(text, { imagePaths, imageNames, deliverables, targets, references, published, listed }) {
   const lines = text.split(/\r?\n/);
-  const references = [];
-  const targets = [];
   const removed = new Set();
   let fence = '';
   for (let i = 0; i < lines.length; i++) {
@@ -171,8 +167,8 @@ function replyText(text, { verified = [], collect = false, published, deliverabl
     const value = lines[i].trim();
     const imagePreview = value.match(/^!\[[^\]]*\]\((.*)\)$/)?.[1];
     const path = value.match(filePathLine)?.[1].trim();
-    if (imagePaths?.has(value) || imagePaths?.has(imagePreview) || imagePaths?.has(path)) {
-      if (path && !lines[i - 1]?.trim() && imageNames?.has(lines[i - 2]?.trim())) removed.add(i - 2);
+    if (imagePaths.has(value) || imagePaths.has(imagePreview) || imagePaths.has(path)) {
+      if (path && !lines[i - 1]?.trim() && imageNames.has(lines[i - 2]?.trim())) removed.add(i - 2);
       removed.add(i);
       continue;
     }
@@ -183,20 +179,19 @@ function replyText(text, { verified = [], collect = false, published, deliverabl
       targets.push(target);
       continue;
     }
-    if (!path) continue;
-    if (i < 2 || lines[i - 1].trim()) continue;
+    if (!path || i < 2 || !standalone || lines[i - 3]?.trim()) continue;
     const match = lines[i - 2].trim().match(fileNameLine);
     const name = match && (match[1] || match[2] || match[3])?.trim();
     if (!name || name !== path.split(/[\\/]/).at(-1) || name.length > 160) continue;
-    if (i > 2 && lines[i - 3].trim() || i + 1 < lines.length && lines[i + 1].trim()) continue;
     removed.add(i);
-    if (collect) references.push({ name, path });
-    if (collect && (published?.has(path) || verified.some(file => file.name === name && file.reference === references.length))) {
+    if (!references) continue;
+    references.push({ name, path });
+    if (published.has(path) || listed.get(references.length) === name) {
       removed.add(i - 1);
       removed.add(i - 2);
     }
   }
-  return { text: lines.filter((_, index) => !removed.has(index)).join('\n').trim(), references, targets };
+  return lines.filter((_, index) => !removed.has(index)).join('\n').trim();
 }
 
 function makeTurn(requestId) {
@@ -204,11 +199,6 @@ function makeTurn(requestId) {
     requestId, headers: [], notices: [], steps: [], tools: new Map(), calls: new Map(),
     permissions: new Map(), questions: new Map(), answers: new Map(), images: [], exports: new Map(), publishedFiles: [], lastStart: 0, lastWork: 0, done: false,
   };
-}
-
-function boundResult(call, data) {
-  return data.state === 'done' && !data.error
-    && data.result?.fileKey === call.fileKey && data.result?.pageId === call.pageId;
 }
 
 function insertCanvasCall(turn, data, seq) {
@@ -230,8 +220,9 @@ function insertCanvasCall(turn, data, seq) {
 function finishCanvasCall(turn, data, seq) {
   const call = turn.calls.get(data.callId);
   if (!call || call.result) return;
-  const result = boundResult(call, data) ? data.result : undefined;
-  const partial=data.state==='partial' && call.writes && data.result?.fileKey===call.fileKey && data.result?.pageId===call.pageId;
+  const bound = data.result?.fileKey === call.fileKey && data.result?.pageId === call.pageId;
+  const result = bound && data.state === 'done' && !data.error ? data.result : undefined;
+  const partial = bound && data.state === 'partial' && call.writes;
   // Older failed writes without explicit proof can still have changed the canvas.
   const notApplied = data.state === 'failed' && data.notApplied === true && !call.partial && !data.result;
   if (call.finished && !result && !partial && !notApplied) return;
@@ -290,17 +281,17 @@ function collectTurns(history, currentState) {
     if (kind === 'user') {
       if (latest && latest !== turn) latest.done = true;
       latest = turn;
-      turn.hasUser = true;
       turn.sentAt = event.at;
-      turn.headers.push({ id: 'user:' + seq, role: 'user', text: data.text, selection: data.selection, skill: data.skill,
+      const user = { id: 'user:' + seq, role: 'user', text: data.text, selection: data.selection, skill: data.skill,
         ...(Number.isSafeInteger(data.skillOffset) ? { skillOffset:data.skillOffset } : {}),
         ...(data.retryOf ? { retryOf:data.retryOf } : {}),
-        ...(data.attachments?.length ? { attachments: data.attachments } : {}) });
+        ...(data.attachments?.length ? { attachments: data.attachments } : {}) };
+      turn.user ||= user;
+      turn.headers.push(user);
     } else if (kind === 'started') {
       turn.started = true;
       turn.sessionId = data.sessionId;
-      const user = turn.headers.find(header => header.role === 'user');
-      if (user && data.attachments?.length) user.attachments = data.attachments;
+      if (turn.user && data.attachments?.length) turn.user.attachments = data.attachments;
       turn.headers.push({ id: 'started:' + seq, role: 'status', model: data.modelName, effort: data.effort });
     } else if (kind === 'native') {
       turn.promptActivity = true;
@@ -360,7 +351,7 @@ function collectTurns(history, currentState) {
         step.withdrawn = data.outcome === 'cancelled';
         step.resolution = step.withdrawn ? '确认已失效' : decisions.get(kind) || '已处理';
         if (!step.withdrawn) {
-          const summary = permissionSummary(step.tool, turn.headers.find(row => row.role === 'user')?.selection);
+          const summary = permissionSummary(step.tool, turn.user?.selection);
           step.text = [summary.text, summary.detail].filter(Boolean).join(' · ');
         }
       }
@@ -425,18 +416,16 @@ function replyBoundary(turn, answers) {
     ? lastStart : lastWork;
 }
 
-function turnOutcome(turn) {
-  const { requestId, done, terminalState, stopReason, finished, hasUser, started, promptActivity, calls } = turn;
+function turnOutcome(turn, answers = [...turn.answers.values()], boundary = replyBoundary(turn, answers)) {
+  const { requestId, done, terminalState, stopReason, finished, user, started, promptActivity, calls } = turn;
   const progress=turn.delivery ? {delivery:turn.delivery} : {};
   if (!done) return { requestId, reply: null, canvas: null, ...progress };
   let reply;
   if (terminalState === 'cancelled') reply = terminalState;
-  else if (turn.rejected && hasUser) reply = 'not_sent';
+  else if (turn.rejected && user) reply = 'not_sent';
   else if (stopReason === 'max_tokens' || stopReason === 'max_turn_requests') reply = 'incomplete';
   else if (stopReason === 'refusal') reply = 'refused';
   else if (terminalState === 'done' && stopReason === 'end_turn') {
-    const answers = [...turn.answers.values()];
-    const boundary = replyBoundary(turn, answers);
     const output = turn.publishedFiles.length || turn.exports.size
       || turn.images.some(({ asset }) => asset.source === 'published');
     reply = output || answers.some(row => row.updated > boundary && row.text.trim()) ? 'done' : 'missing_reply';
@@ -444,7 +433,7 @@ function turnOutcome(turn) {
   else if (started || promptActivity) reply = 'missing_reply';
   // The connector records `started` before dispatch. A restart snapshot alone
   // is not evidence of a confirmed failure in session preparation.
-  else if (finished && terminalState === 'failed' && hasUser) reply = 'not_sent';
+  else if (finished && terminalState === 'failed' && user) reply = 'not_sent';
   else reply = 'unknown';
 
   if (turn.checkingReply && reply === 'missing_reply') reply = null;
@@ -468,10 +457,12 @@ export function latestTurnOutcome(history, currentState) {
 
 function presentTurn(turn, files) {
   const { requestId, done, headers, notices, steps, calls, lastWork } = turn;
-  const outcome = turnOutcome(turn);
+  const answerRows = [...turn.answers.values()];
+  const boundary = replyBoundary(turn, answerRows);
+  const outcome = turnOutcome(turn, answerRows, boundary);
   const body = [], filesToCheck = [], inlineTargets = [], images = new Map(), deliverables = new Map();
   const uncertain = new Set();
-  const byAsset = new Map(), writtenAt = new Map();
+  const byAsset = new Map();
   const imagePaths = new Set(), imageNames = new Set();
   for (const call of calls.values()) {
     if (call.writes) {
@@ -479,8 +470,7 @@ function presentTurn(turn, files) {
       const outputs=(call.result || call.partial)?.deliverables;
       for (const item of Array.isArray(outputs) ? outputs : []) {
         if (item?.fileKey === call.fileKey && typeof item.nodeId === 'string' && item.nodeId && typeof item.name === 'string') {
-          deliverables.set(nodeKey(item), item);
-          writtenAt.set(nodeKey(item), call.seq);
+          deliverables.set(nodeKey(item), { item, seq: call.seq });
         }
       }
     }
@@ -502,15 +492,16 @@ function presentTurn(turn, files) {
       : byAsset.get(asset.id)?.find(item => item.seq < seq && item.finished > seq);
     const exported = call?.result?.results?.find?.(result => result?.asset?.id === asset.id && result.fillIndex === undefined);
     const target = exported && nodeKey({ fileKey: call.fileKey, nodeId: exported.nodeId });
-    const owner = target && call.seq >= writtenAt.get(target) && deliverables.get(target);
+    const output = deliverables.get(target);
     if (asset.source === 'published') {
       images.set(asset.id, asset);
-    } else if (owner) {
+    } else if (output && call.seq >= output.seq) {
       // Inspecting a source layer also exports screenshots. Only promote a preview
       // captured for this turn's confirmed output, after the corresponding edit.
       const ext = asset.name?.match(/\.(?:png|jpe?g|webp)$/i)?.[0] || '';
+      const { name } = output.item;
       if (!images.has(asset.id)) images.set(asset.id, {
-        ...asset, name: owner.name.toLowerCase().endsWith(ext.toLowerCase()) ? owner.name : owner.name + ext,
+        ...asset, name: name.toLowerCase().endsWith(ext.toLowerCase()) ? name : name + ext,
       });
     } else if (call) {
       call.step.images ||= [];
@@ -519,45 +510,29 @@ function presentTurn(turn, files) {
       images.set(asset.id, asset);
     }
   }
-  const answerRows = [...turn.answers.values()];
-  const published = new Set(turn.publishedFiles.map(file => file.path));
+  const permissions = done ? [] : [...turn.permissions.values()].filter(step => !step.resolution);
+  const questions = [...turn.questions.values()];
   const workInProgress = !done && (steps.some(step => step.role === 'tool' && runningToolStates.has(step.status))
-    || [...turn.permissions.values()].some(step => !step.resolution)
-    || [...turn.questions.values()].some(question => !question.resolution) || !lastWork && turn.planning);
-  const boundary = replyBoundary(turn, answerRows);
+    || permissions.length || questions.some(question => !question.resolution) || !lastWork && turn.planning);
+  const listed = new Map(files.map(file => [file.reference, file.name]));
+  const published = new Map();
+  for (const { path, name } of turn.publishedFiles) if (!published.has(path)) published.set(path, name);
+  const previews = { imagePaths, imageNames };
+  const outputs = { ...previews, deliverables, targets: inlineTargets, references: done ? filesToCheck : null, published, listed };
   for (const row of answerRows) {
-    if (workInProgress || row.updated <= boundary) {
-      const { text } = replyText(row.text, { imagePaths, imageNames });
-      // A stop can arrive after an answer and before the next tool finishes.
-      // Keep the original message copyable without turning it into file authorization.
-      if (text && outcome.reply === 'cancelled') body.push({ ...row, text });
-      else if (text) steps.push({ ...row, role: 'progress', text });
-      continue;
-    }
-    const shiftedFiles = files.filter(file => file.reference > filesToCheck.length)
-      .map(file => ({ ...file, reference: file.reference - filesToCheck.length }));
-    const parsed = replyText(row.text, { verified: shiftedFiles, collect: done, published, deliverables, imagePaths, imageNames });
-    filesToCheck.push(...parsed.references);
-    inlineTargets.push(...parsed.targets);
-    if (parsed.text) body.push({ ...row, text: parsed.text });
+    const final = !workInProgress && row.updated > boundary;
+    const text = replyText(row.text, final ? outputs : previews);
+    if (!text) continue;
+    // Stopped text remains copyable without authorizing files from progress messages.
+    if (final || outcome.reply === 'cancelled') body.push({ ...row, text });
+    else steps.push({ ...row, role: 'progress', text });
   }
   if (done) {
-    // Existing records are numbered by occurrence. Keep those numbers and attach publication
-    // to the first reference, the one indexed by referencesFor in doubao-reply-files.
-    const refs = new Map();
-    for (const ref of filesToCheck) if (!refs.has(ref.path)) refs.set(ref.path, ref);
-    for (const file of turn.publishedFiles) {
-      const ref = refs.get(file.path);
-      if (ref) ref.published = true;
-      else {
-        const item = { name: file.name, path: file.path, published: true };
-        refs.set(item.path, item);
-        filesToCheck.push(item);
-      }
-    }
+    // Keep historical numbering by occurrence. Only the first matching reference owns a publication.
+    for (const ref of filesToCheck) if (published.delete(ref.path)) ref.published = true;
+    for (const [path, name] of published) filesToCheck.push({ name, path, published: true });
   }
   steps.sort((a, b) => a.seq - b.seq);
-  const permissions = done ? [] : [...turn.permissions.values()].filter(step => !step.resolution);
   const history = steps.filter(step => !permissions.includes(step));
   // Preserve the last contiguous group of received messages on failure. Earlier
   // progress stays in the history and none of this constitutes a completed reply.
@@ -573,21 +548,17 @@ function presentTurn(turn, files) {
   const current = done ? undefined : history.filter(step =>
     step.role === 'tool' && runningToolStates.has(step.status) || step.role === 'progress' && step.updated > lastWork
   ).sort((a, b) => b.updated - a.updated)[0];
-  const primary = new Map(), links = [];
+  const primary = [], links = [];
   for (const target of inlineTargets) {
     const key = nodeKey(target);
-    const verified = deliverables.get(key);
+    const verified = deliverables.get(key)?.item;
     if (!verified) continue;
-    primary.set(key, { ...verified, name: target.name || verified.name });
+    primary.push({ ...verified, name: target.name || verified.name });
     links.push(target.href);
     deliverables.delete(key);
   }
-  if (!primary.size && deliverables.size) {
-    const [key, item] = deliverables.entries().next().value;
-    primary.set(key, item);
-    deliverables.delete(key);
-  }
-  const listed = new Set(files.map(file => file.reference));
+  const more = Array.from(deliverables.values(), output => output.item);
+  if (!primary.length && more.length) primary.push(more.shift());
   const unavailable = filesToCheck.flatMap((file, index) => file.published && !listed.has(index + 1)
     ? [{ name: file.name, reference: index + 1 }] : []);
   const copies = new Map();
@@ -606,9 +577,9 @@ function presentTurn(turn, files) {
     uncertainWork: uncertain.has('') ? '' : canvasDescription([...uncertain].join('、')),
     delivery:turn.delivery,
     sentAt: turn.sentAt, finishedAt: turn.finishedAt,
-    questions: [...turn.questions.values()],
-    canvas: outcome.canvas || primary.size ? {
-      primary: [...primary.values()], more: [...deliverables.values()], needsReadback: !!outcome.canvas && outcome.canvas !== 'verified',
+    questions,
+    canvas: outcome.canvas || primary.length ? {
+      primary, more, needsReadback: !!outcome.canvas && outcome.canvas !== 'verified',
     } : null,
     links, unavailable,
     images: [...images.values()].map(withCopy),
@@ -625,7 +596,7 @@ export function doubaoReplies(history, currentState, files = {}) {
     // Only a successful, explicitly linked retry can supersede a failure.
     // Identical text, a start event, or a lost response is insufficient.
     if (turn.finished && turn.started && reply.outcome.reply === 'done') {
-      let previous = reply.headers.find(header => header.role === 'user')?.retryOf;
+      let previous = turn.user?.retryOf;
       while (previous && replies.get(previous)?.outcome.reply === 'not_sent') {
         const prior = replies.get(previous);
         replies.delete(previous);

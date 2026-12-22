@@ -956,7 +956,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       }
     }
     if(writes)checkWrite();
-    for(const plan of write?.plans??[])if(invalidateDelivery(plan,operations,write.targets)){
+    for(const plan of write?.plans??[])if(invalidateDelivery(plan,write.targets)){
       if(!publish(chat,'delivery',deliverySummary(plan),binding.requestId))throw Error(chat.limitError);
     }
     chat.toolReceipts[key]={requestId:binding.requestId,digest,state:'pending',peerConnectionId:peer.connectionId,

@@ -215,7 +215,7 @@ test('inline canvas links replace duplicate result buttons, while code examples 
   assert.match(otherFile, /在 Figma 打开「Cover」/);
 });
 
-test('a canvas export republished as an image or file has one download and retains its separate copy', async t => {
+async function fileTurn(t) {
   const root = await mkdtemp(path.join(tmpdir(), 'vd-reply-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const turn = transcript();
@@ -223,6 +223,20 @@ test('a canvas export republished as an image or file has one download and retai
   const id = randomUUID();
   const chat = { id, cwd: path.join(root, 'workspaces', id), events, state: 'done', replyFiles: {} };
   await mkdir(chat.cwd, { recursive: true });
+  async function publish(name, content) {
+    await writeFile(path.join(chat.cwd, name), content);
+    turn.add('file', await verifyReplyFile(root, chat, requestId, name));
+  }
+  async function finishTurn() {
+    turn.end();
+    chat.replyFiles[requestId] = await recordReplyFiles(root, chat, requestId, chat.state);
+    return chat.replyFiles[requestId];
+  }
+  return { root, chat, requestId, turn, publish, finishTurn };
+}
+
+test('a canvas export republished as an image or file has one download and retains its separate copy', async t => {
+  const { root, chat, turn, publish, finishTurn } = await fileTurn(t);
   const digest = text => createHash('sha256').update(text).digest('hex');
   const image = { id: digest('image'), name: 'export.png', exported: true };
   turn.add('export', image);
@@ -230,13 +244,11 @@ test('a canvas export republished as an image or file has one download and retai
   assert.match(turn.view(), /放入并定位/);
   turn.add('export', { id: digest('drawing'), name: 'export.svg', exported: true });
   for (const [name, content] of [['Poster.png', 'image'], ['Poster.svg', 'drawing'], ['export.png', 'different']]) {
-    await writeFile(path.join(chat.cwd, name), content);
-    turn.add('file', await verifyReplyFile(root, chat, requestId, name));
+    await publish(name, content);
   }
-  turn.end();
-  chat.replyFiles[requestId] = await recordReplyFiles(root, chat, requestId, chat.state);
+  await finishTurn();
   const index = await listReplyFiles(root, chat);
-  const [reply] = doubaoReplies(events, 'done', index);
+  const [reply] = doubaoReplies(chat.events, chat.state, index);
   assert.deepEqual(reply.images.map(asset => asset.name), ['Poster.png']);
   assert.deepEqual(reply.exports.map(asset => asset.name), ['Poster.svg']);
   assert.deepEqual(reply.files.map(file => file.name), ['export.png']);
@@ -290,20 +302,9 @@ test('a failed or disconnected turn keeps the last group of messages without dec
 });
 
 test('all published files can be retrieved, missing historical artifacts retain names only', async t => {
-  const root = await mkdtemp(path.join(tmpdir(), 'vd-reply-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const turn = transcript();
-  const { events, requestId } = turn;
-  const id = randomUUID();
-  const chat = { id, cwd: path.join(root, 'workspaces', id), events, state: 'done', replyFiles: {} };
-  await mkdir(chat.cwd, { recursive: true });
-  for (let i = 1; i <= 9; i++) {
-    const name = 'poster-' + i + '.txt';
-    await writeFile(path.join(chat.cwd, name), 'Version ' + i);
-    turn.add('file', await verifyReplyFile(root, chat, requestId, name));
-  }
-  turn.end();
-  chat.replyFiles[requestId] = await recordReplyFiles(root, chat, requestId, chat.state);
+  const { root, chat, requestId, turn, publish, finishTurn } = await fileTurn(t);
+  for (let i = 1; i <= 9; i++) await publish('poster-' + i + '.txt', 'Version ' + i);
+  await finishTurn();
   const index = await listReplyFiles(root, chat);
   const files = index[requestId];
   assert.equal(files.length, 9);
@@ -325,21 +326,14 @@ test('all published files can be retrieved, missing historical artifacts retain 
 
 test('native files keep only the verified original when retention is unavailable', async t => {
   for (const failure of ['quota', 'storage']) await t.test(failure, async t => {
-    const root = await mkdtemp(path.join(tmpdir(), 'vd-volatile-'));
-    t.after(() => rm(root, { recursive: true, force: true }));
-    const { events, requestId, text, end } = transcript();
-    const id = randomUUID();
-    const chat = { id, cwd: path.join(root, 'workspaces', id), events, state: 'done', replyFiles: {} };
-    await mkdir(chat.cwd, { recursive: true });
+    const { root, chat, requestId, turn, finishTurn } = await fileTurn(t);
     const file = path.join(chat.cwd, 'weekly.csv');
     await writeFile(file, 'week one');
     if (failure === 'quota') chat.assets = { prior: { bytes: 256 * 1024 * 1024 } };
     else await writeFile(path.join(chat.cwd, 'assets'), 'storage unavailable');
     await assert.rejects(verifyReplyFile(root, chat, requestId, file));
-    text('weekly.csv\n\nPath: ' + file);
-    end();
-    const [record] = await recordReplyFiles(root, chat, requestId, chat.state);
-    chat.replyFiles[requestId] = [record];
+    turn.text('weekly.csv\n\nPath: ' + file);
+    const [record] = await finishTurn();
     assert.equal(record.retainedPath, undefined);
     assert.equal((await listReplyFiles(root, chat))[requestId][0].id, record.id);
     assert.equal((await readReplyFile(root, chat, requestId, record.id)).toString(), 'week one');
@@ -349,20 +343,13 @@ test('native files keep only the verified original when retention is unavailable
 });
 
 test('a stored reply never follows another path or substitutes modified bytes', async t => {
-  const root = await mkdtemp(path.join(tmpdir(), 'vd-versions-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const { events, requestId, text, end } = transcript();
-  const id = randomUUID();
-  const chat = { id, cwd: path.join(root, 'workspaces', id), events, state: 'done', replyFiles: {} };
-  await mkdir(chat.cwd, { recursive: true });
+  const { root, chat, requestId, turn, finishTurn } = await fileTurn(t);
   const file = path.join(chat.cwd, 'weekly.csv');
   await writeFile(file, 'week one');
-  text('weekly.csv\n\nPath: ' + file);
-  end();
-  const [record] = await recordReplyFiles(root, chat, requestId, chat.state);
-  chat.replyFiles[requestId] = [record];
+  turn.text('weekly.csv\n\nPath: ' + file);
+  const [record] = await finishTurn();
   const copy = chat.assets[record.digest];
-  const content = events.find(e => e.kind === 'native').data.content;
+  const content = chat.events.find(e => e.kind === 'native').data.content;
   content.text = 'weekly.csv\n\nPath: ' + path.join(chat.cwd, 'other', 'weekly.csv');
   assert.equal(await readReplyFile(root, chat, requestId, record.id), null);
   content.text = 'weekly.csv\n\nPath: ' + file;
@@ -378,26 +365,16 @@ test('a stored reply never follows another path or substitutes modified bytes', 
 });
 
 test('repeated file declarations use the original reference without shifting later downloads', async t => {
-  const root = await mkdtemp(path.join(tmpdir(), 'vd-repeated-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const turn = transcript();
-  const { events, requestId } = turn;
-  const id = randomUUID();
-  const chat = { id, cwd: path.join(root, 'workspaces', id), events, state: 'done', replyFiles: {} };
-  await mkdir(chat.cwd, { recursive: true });
-  for (const name of ['first.txt', 'next.txt']) {
-    await writeFile(path.join(chat.cwd, name), name);
-    turn.add('file', await verifyReplyFile(root, chat, requestId, name));
-  }
+  const { root, chat, requestId, turn, publish, finishTurn } = await fileTurn(t);
+  for (const name of ['first.txt', 'next.txt']) await publish(name, name);
   for (const [index, name] of ['first.txt', 'first.txt', 'next.txt'].entries()) {
     turn.add('native', { sessionUpdate: 'agent_message_chunk', messageId: 'm' + index,
       content: { type: 'text', text: name + '\n\nPath: ' + path.join(chat.cwd, name) } });
   }
-  turn.end();
-  chat.replyFiles[requestId] = await recordReplyFiles(root, chat, requestId, chat.state);
+  await finishTurn();
   const index = await listReplyFiles(root, chat);
   assert.deepEqual(index[requestId].map(f => f.reference), [1, 3]);
-  const [reply] = doubaoReplies(events, 'done', index);
+  const [reply] = doubaoReplies(chat.events, chat.state, index);
   assert.deepEqual(reply.body, []);
   assert.deepEqual(reply.unavailable, []);
   assert.equal(turn.view({}, index).match(/title="下载文件"/g)?.length, 2);
@@ -425,22 +402,14 @@ test('local Markdown links use only the explicitly published exact path for this
 });
 
 test('a matching retained image remains downloadable after only its working copy is removed', async t => {
-  const root = await mkdtemp(path.join(tmpdir(), 'vd-retained-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const turn = transcript();
-  const { events, requestId } = turn;
-  const id = randomUUID();
-  const chat = { id, cwd: path.join(root, 'workspaces', id), events, state: 'done', replyFiles: {} };
-  await mkdir(chat.cwd, { recursive: true });
+  const { root, chat, requestId, turn, finishTurn } = await fileTurn(t);
   const file = path.join(chat.cwd, 'poster.png');
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
   await writeFile(file, png);
   turn.add('file', await verifyReplyFile(root, chat, requestId, file));
   const image = await publishImage(chat, file);
   turn.add('image', { ...image, source: 'published' });
-  turn.end();
-  chat.replyFiles[requestId] = await recordReplyFiles(root, chat, requestId, chat.state);
-  const [{ id: fileId }] = chat.replyFiles[requestId];
+  const [{ id: fileId }] = await finishTurn();
   await unlink(file);
   const index = await listReplyFiles(root, chat);
   assert.deepEqual(await readReplyFile(root, chat, requestId, fileId), png);
