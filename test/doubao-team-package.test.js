@@ -34,10 +34,13 @@ test('installs the whole package, binds local skill discovery and retains shared
 });
 test('update waits for active design work, then switches once and preserves the previous version',async t=>{
   const {paths}=await fixture(t);let version='0.3.0',busy=false,downloads=0;
-  const manager=teamPackageManager({paths,busy:()=>busy,release:async()=>({version}),download:async(_,v)=>{downloads++;return archive(v);}});
+  const waiting=Promise.withResolvers();
+  const manager=teamPackageManager({paths,busy:()=>{if(busy)waiting.resolve();return busy;},
+    release:async()=>({version}),download:async(_,v)=>{downloads++;return archive(v);}});
+  t.after(()=>manager.stop());
   manager.start(version);await manager.wait();const previous=await installedTeamPackage(paths);
   version='0.3.1';busy=true;manager.start(version);manager.start(version);
-  for(let i=0;i<100&&manager.status().phase!=='waiting';i++)await new Promise(r=>setTimeout(r,10));
+  await Promise.race([waiting.promise, manager.wait()]);
   assert.equal(manager.status().phase,'waiting');assert.equal((await installedTeamPackage(paths)).version,'0.3.0');
   busy=false;await manager.wait();assert.equal((await installedTeamPackage(paths)).version,'0.3.1');
   assert.equal(downloads,2);assert.ok(await fs.stat(previous.directory));
@@ -56,10 +59,10 @@ test('failed reload restores the old package and initial failure leaves no activ
 test('rejects malformed archives, identity/version mismatch and paths outside the package',async t=>{
   const {base}=await fixture(t);
   await assert.rejects(unpackTeamPackage(Buffer.from('invalid'),path.join(base,'bad'),'0.3.0','example-team'));
-  await assert.rejects(unpackTeamPackage(await archive(),path.join(base,'wrong'),'0.3.1','example-team'));
+  const valid=await archive();
+  await assert.rejects(unpackTeamPackage(valid,path.join(base,'wrong'),'0.3.1','example-team'));
+  await assert.rejects(unpackTeamPackage(valid,path.join(base,'other'),'0.3.0','other'));
   await assert.rejects(unpackTeamPackage(await archive('0.3.0',{'../outside':'bad'}),path.join(base,'escape'),'0.3.0','example-team'));
-  const zip=new JSZip();zip.file('plugin.json','{"name":"other","version":"0.3.0"}');
-  await assert.rejects(unpackTeamPackage(await zip.generateAsync({type:'nodebuffer'}),path.join(base,'other'),'0.3.0','example-team'));
 });
 test('never replaces an unmanaged directory or installs a stale requested version',async t=>{
   const {paths}=await fixture(t);await fs.mkdir(paths.link,{recursive:true});await fs.writeFile(path.join(paths.link,'mine'),'keep');
@@ -70,12 +73,21 @@ test('never replaces an unmanaged directory or installs a stale requested versio
   const other=teamPackageManager({paths:clean.paths,release:async()=>({version:'0.3.0'}),download:()=>archive()});
   other.start('0.2.9');await other.wait();assert.equal(other.status().issue,'changed');
 });
-test('download permissions and login failures are explicit; credentials never enter public status',async t=>{
-  const {paths}=await fixture(t);const secret='private-credential';
-  const manager=teamPackageManager({paths,release:async()=>{throw Object.assign(Error(secret),{issue:'login'});}});
-  await manager.check();assert.equal(manager.status().checkIssue,'login');assert.ok(!JSON.stringify(manager.status()).includes(secret));
-  manager.start('0.3.0');await manager.wait();assert.ok(!JSON.stringify(manager.status()).includes(secret));
-});
+for (const issue of ['login', 'permission']) {
+  test('team download reports ' + issue + ' failures without exposing credentials', async t => {
+    const { paths } = await fixture(t);
+    const manager = teamPackageManager({ paths, release: async () => {
+      throw Object.assign(Error('private-credential'), { issue });
+    } });
+    const checked = await manager.check();
+    assert.equal(checked.checkIssue, issue);
+    assert.doesNotMatch(JSON.stringify(checked), /private-credential/);
+    manager.start('0.3.0');
+    await manager.wait();
+    assert.equal(manager.status().issue, issue);
+    assert.doesNotMatch(JSON.stringify(manager.status()), /private-credential/);
+  });
+}
 test('detects modified and unexpected package files and can repair without deleting the previous copy',async t=>{
   const {paths}=await fixture(t);
   const manager=teamPackageManager({paths,release:async()=>({version:'0.3.0'}),download:()=>archive()});
@@ -88,24 +100,31 @@ test('detects modified and unexpected package files and can repair without delet
   assert.equal(await fs.readFile(path.join(original.directory,'unexpected.md'),'utf8'),'local edit');
 });
 
-test('a stopped connector cannot activate a late download',async t=>{
-  const {paths}=await fixture(t);let finish;
-  const manager=teamPackageManager({paths,release:async()=>({version:'0.3.0'}),download:()=>new Promise(resolve=>{finish=resolve;})});
+test('a stopped connector cannot activate a late download', async t => {
+  const { paths } = await fixture(t);
+  const manager = teamPackageManager({ paths, release: async () => ({ version: '0.3.0' }),
+    download() { manager.stop(); return archive(); },
+  });
   manager.start('0.3.0');
-  for(let i=0;i<100&&!finish;i++)await new Promise(r=>setTimeout(r,5));
-  manager.stop();finish(await archive());await manager.wait();
-  assert.equal(await installedTeamPackage(paths),null);assert.equal(manager.status().issue,'interrupted');
+  await manager.wait();
+  assert.equal(await installedTeamPackage(paths), null);
+  assert.equal(manager.status().issue, 'interrupted');
 });
 
-test('a late registry check cannot overwrite the installed version after an update',async t=>{
-  const {paths}=await fixture(t);let latest='0.3.0',releaseCheck;
-  const manager=teamPackageManager({paths,release:()=>releaseCheck?new Promise(r=>releaseCheck=r):Promise.resolve({version:latest}),download:(_,v)=>archive(v)});
-  manager.start('0.3.0');await manager.wait();
-  latest='0.3.1';releaseCheck=true;
-  const checking=manager.check();
-  while(typeof releaseCheck!=='function')await new Promise(r=>setTimeout(r,5));
-  manager.start('0.3.1');
-  const resolve=releaseCheck;releaseCheck=null;resolve({version:latest});
-  await checking;await manager.wait();
-  assert.equal(manager.status().installedVersion,'0.3.1');assert.equal(manager.status().phase,'done');
+test('a late registry check cannot overwrite the installed version after an update', async t => {
+  const { paths } = await fixture(t);
+  let version = '0.3.0';
+  const release = t.mock.fn(async () => ({ version }));
+  const manager = teamPackageManager({ paths, release, download: (_, requested) => archive(requested) });
+  manager.start(version);
+  await manager.wait();
+  version = '0.3.1';
+  release.mock.mockImplementationOnce(async () => {
+    manager.start(version);
+    return { version };
+  });
+  await manager.check();
+  await manager.wait();
+  assert.equal(manager.status().installedVersion, '0.3.1');
+  assert.equal(manager.status().phase, 'done');
 });
