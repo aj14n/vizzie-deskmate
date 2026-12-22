@@ -460,6 +460,33 @@ test('stopping withdraws pending prompts without hiding earlier answers or decis
   assertStopped(t.view(expanded('done')));
 });
 
+test('stopping during a later tool leaves already received messages readable and copyable', () => {
+  const t = transcript();
+  const emit = (sessionUpdate, messageId, text) => t.add('native', {
+    sessionUpdate, messageId, content: { type: 'text', text },
+  });
+  emit('agent_message_chunk', 'first', '保留蓝色');
+  emit('agent_message_chunk', 'first', '标题。');
+  emit('agent_thought_chunk', 'private', 'internal reasoning');
+  emit('agent_message_chunk', 'second', '正文左对齐。');
+  t.add('native', { sessionUpdate: 'tool_call', toolCallId: 'read', title: 'Read', status: 'in_progress' });
+  t.add('permission', { id: 'pending', tool: { title: 'read_file' }, options: [] });
+  t.end('cancelled');
+  const [reply] = doubaoReplies(t.events, 'cancelled');
+  assert.equal(reply.outcome.reply, 'cancelled');
+  assert.deepEqual(reply.body.map(row => row.text), ['保留蓝色标题。', '正文左对齐。']);
+  const html = t.view();
+  assert.match(html, /保留蓝色标题。.*正文左对齐。/s);
+  assert.match(html, /复制回复内容/);
+  assert.doesNotMatch(html, /internal reasoning|确认已失效|等待授权/);
+
+  const legacy = transcript();
+  legacy.text('draft.txt\n\nPath: /sample/draft.txt');
+  legacy.start('other', false);
+  legacy.end('cancelled');
+  assert.deepEqual(doubaoReplies(legacy.events, 'cancelled')[0].fileReferences, []);
+});
+
 test('attachment-only requests keep the original file name on setup failure', () => {
   const t = transcript({ text: '', attachments: [{ name: 'brief.md', mimeType: 'text/plain', bytes: 10, unsaved: true }] });
   t.end('failed');
