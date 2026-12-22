@@ -116,3 +116,18 @@ test('closing ACP terminates an owned process that ignores EOF and graceful exit
   assert.equal(await client.close(),true);
   assert.ok(client.child.exitCode!==null||client.child.signalCode!==null);
 });
+
+test('only the native stop marker survives error metadata filtering', async () => {
+  const client = new DoubaoACP();
+  let id;
+  client.send = message => { id = message.id; };
+  for (const reason of ['stop_unconfirmed', 'unrelated']) {
+    const response = client.prompt('test', 'input');
+    client.consume(Buffer.from(JSON.stringify({id, error:{message:'Error', code:-32603, data:{reason,other:'private'}}})+'\n'));
+    await assert.rejects(response,error=>{
+      assert.equal(error.code,-32603);
+      assert.deepEqual(error.data,reason==='stop_unconfirmed'?{reason}:undefined);
+      return true;
+    });
+  }
+});

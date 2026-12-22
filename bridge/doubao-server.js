@@ -6,7 +6,7 @@ import { randomBytes, timingSafeEqual, randomUUID, createHash } from 'node:crypt
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { DoubaoACP, discoverModels, defaultModel } from './doubao-acp.js';
-import { DoubaoStore, validId } from './doubao-store.js';
+import { DoubaoStore, validId, historyOnlyError, onlyRejectedPrompts } from './doubao-store.js';
 import { deliverySummary, invalidateDelivery, deliveryWrite, selectDelivery, trackDelivery } from './doubao-delivery.js';
 import { previewDirectory, syncNativeConfig } from './doubao-native-release.js';
 import { account, discoverTeamPackage, nativeSessionForWorkspace } from './doubao-discovery.js';
@@ -316,6 +316,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       if(!activeRequest(turn,message))return;
       const { update } = message.params;
       if (!update || update.sessionUpdate === 'available_commands_update') return;
+      turn.executionSeen=true;
       if ((update.sessionUpdate==='tool_call'||update.sessionUpdate==='tool_call_update') && update.toolCallId) {
         const id=update.toolCallId;
         let running=turn.runningTools.get(id);
@@ -370,6 +371,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         }).catch(error=>reply(error.message));
         return;
       }
+      if(activeRequest(turn,message))turn.executionSeen=true;
       if (message.method === 'elicitation/create') {
         if (!activeRequest(turn, message)) return reply(null, { action: 'cancel' });
         const { mode, message: prompt, requestedSchema } = message.params;
@@ -983,10 +985,23 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
   async function ensure(turn,chatWorkspace,checkCancelled){
     const {chat,requestId}=turn;
     const startedAt=performance.now();
-    const native=createConnection(chatWorkspace,requestId,turn.readTextFile);
-    attachConnection(turn,native);
-    const {info,mcp}=await registerNative(native,chat,chatWorkspace,chat.sessionId,startedAt,checkCancelled);
-    const sessionId=chat.sessionId||info?.sessionId;
+    const register=sessionId=>{
+      const native=createConnection(chatWorkspace,requestId,turn.readTextFile);
+      attachConnection(turn,native);
+      return registerNative(native,chat,chatWorkspace,sessionId,startedAt,checkCancelled);
+    };
+    let previous=chat.sessionId, prepared;
+    try { prepared=await register(previous); }
+    catch(error){
+      if(error.code!==-32002 || error.message!=='Resource not found' || !error.mcpRegistration ||
+          historyOnlyError(error) || !onlyRejectedPrompts(chat))throw error;
+      await closeConnection(turn.connection);
+      checkCancelled();
+      previous=undefined;
+      prepared=await register();
+    }
+    const {info,mcp}=prepared;
+    const sessionId=previous||info?.sessionId;
     if(!info||typeof sessionId!=='string'||!sessionId||info.sessionId&&info.sessionId!==sessionId)throw unknownRegistration(startedAt);
     if([...store.chats.values()].some(other=>other!==chat&&other.sessionId===sessionId))throw Error('此豆包会话已绑定到设计同桌的其他对话。');
     // Save a known native ID even when the catalog could not be verified.
@@ -1044,7 +1059,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     return { managed, pkg, selected };
   }
   async function run(turn,body,selection,files){
-    let result,error,canPrewarm=false;
+    let result,error,rejected=false,canPrewarm=false;
     const {chat,requestId,skillPackage}=turn;
     const checkCancelled=()=>{if(chat.cancelRequested||chat.requestId!==requestId)throw Object.assign(Error('会话准备期间已终止，本轮没有发送给豆包。'),{cancelledBeforePrompt:true});};
     try{
@@ -1153,6 +1168,9 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       result=await Promise.race([interruption, turn.connection.client.prompt(turn.sessionId,userText(body),blocks)]);
     }catch(cause){
       error=cause;
+      if(historyOnlyError(cause))chat.historyOnly=true;
+      rejected=turn.prompted && !turn.executionSeen && !turn.disconnected && !chat.cancelRequested &&
+        (cause.code===-32602 || chat.historyOnly===true);
       if(!turn.prompted)try{checkCancelled();}catch(cancelled){error=cancelled;}
     }finally{
       clearTimeout(turn.idleTimer);
@@ -1178,7 +1196,9 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       chat.replyFiles ||= {};
       chat.replyFiles[requestId]=await recordReplyFiles(store.root,chat,requestId,terminalState).catch(()=>[]);
       chat.state=terminalState;
-      chat.requests[requestId].state=chat.state;publish(chat,'finished',{state:chat.state,stopReason,error:turn.disconnected?.message||error?.message,mcpRegistration:error?.mcpRegistration,...(!canvasStopped?{canvasOutcome:'unknown',warning:'画布撤销没有得到回执，请先回读结果。'}:{})},requestId);
+      chat.requests[requestId].state=chat.state;publish(chat,'finished',{state:chat.state,stopReason,
+        ...(rejected?{rejected:true}:{}),...(chat.historyOnly?{historyOnly:true}:{}),
+        error:turn.disconnected?.message||error?.message,mcpRegistration:error?.mcpRegistration,...(!canvasStopped?{canvasOutcome:'unknown',warning:'画布撤销没有得到回执，请先回读结果。'}:{})},requestId);
       canPrewarm=closed===true&&canvasStopped&&!!result&&['done','cancelled'].includes(terminalState);
     }finally{
       revokedRequests.delete(requestKey(chat.id,requestId));
@@ -1223,6 +1243,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         }
         if(!active())return send(401,{error:'本轮 MCP 连接已过期。'});
         const body=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if(body.method==='tools/call')scope.turn.executionSeen=true;
         const {chat,binding,selection,selectionImages,python}=scope;
         const {requestId}=binding;
         refreshPromptTimeout(scope.turn);
@@ -1463,6 +1484,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
           ...(body.skill&&skillPackage?{skillPackage}:{}),
         })).digest('hex');
         if(chat.requests[body.requestId])return chat.requests[body.requestId].fingerprint===fingerprint?send(200,{chatId:chat.id,requestId:body.requestId,state:chat.requestId===body.requestId?chat.state:chat.requests[body.requestId].state}):send(409,{error:'这条消息与之前发送的内容冲突，请先查看对话记录。'});
+        if(chat.historyOnly)return send(409,{historyOnly:true,error:'请在新对话中继续。'});
         if(body.retryOf !== undefined && (!validId(body.retryOf) || chat.requests[body.retryOf]?.state !== 'failed')) {
           return send(400,{error:'找不到要重新发送的原稿。'});
         }

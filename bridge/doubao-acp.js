@@ -82,7 +82,13 @@ export class DoubaoACP extends EventEmitter {
         const pending = this.pending.get(message.id);
         if (!pending) continue;
         clearTimeout(pending.timer); this.pending.delete(message.id);
-        if (message.error) pending.reject(Object.assign(Error(message.error.message), { code: message.error.code }));
+        if (message.error) {
+          const { message: text, code, data } = message.error;
+          // Never relay arbitrary native error metadata to history or the panel.
+          const error = Object.assign(Error(text), { code });
+          if (data?.reason === 'stop_unconfirmed') error.data = { reason: data.reason };
+          pending.reject(error);
+        }
         else pending.resolve(message.result);
       }
     }

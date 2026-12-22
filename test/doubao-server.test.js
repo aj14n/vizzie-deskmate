@@ -3371,3 +3371,99 @@ test('an unreadable or non-owned attachment stops the entire turn before prompt'
     assert.ok(!(await fs.readdir(shared)).some(name=>name==='assets'||name.endsWith('.bin')));
   });
 });
+
+test('only a confirmed refusal of the first input allows replacing a missing session on a later manual send',async t=>{
+  for(const mode of ['rejected','legacy','legacyMixed','previous','activity','disconnect','unrelated'])await t.test(mode,async t=>{
+    const {b,fake,request,root,close}=await fixture(t);
+    const chat=b.store.create();
+    const route='/chats/'+chat.id+'/turn';
+    const first={...body(),attachments:[{name:'brief.txt',data:'YQ=='}]};
+    if(mode==='previous'){
+      fake.onPrompt=()=>({stopReason:'end_turn'});
+      await request(route,body());
+      await until(()=>chat.state==='done');
+    }
+    fake.onPrompt=()=>{
+      const {process,id}=fake.prompts.at(-1);
+      if(mode==='activity')process.emit('notification',{method:'session/update',params:{sessionId:id,update:{sessionUpdate:'agent_thought_chunk'}}});
+      if(mode==='disconnect'){
+        queueMicrotask(()=>process.emit('disconnect',Error('Disconnected')));
+        return new Promise(()=>{});
+      }
+      throw Object.assign(Error('Invalid params'),{code:mode==='unrelated'?-32603:-32602});
+    };
+    await request(route,first);
+    await until(()=>['failed','interrupted'].includes(chat.state));
+    const finished=chat.events.at(-1);
+    assert.equal(finished.kind,'finished');
+    assert.equal(!!finished.data.rejected,!['activity','disconnect','unrelated'].includes(mode));
+    if(mode.startsWith('legacy')){
+      delete finished.data.rejected;
+      finished.data.error=mode==='legacyMixed'?'文件不属于本轮附件。':'Invalid params: File references on this host require client fs/read_text_file support.';
+      b.store.save(chat);
+      if(mode==='legacy'){
+        const id=randomUUID();
+        chat.requests[id]={state:'failed'};
+        b.store.event(chat,'user',{text:'second attempt'},id);
+        b.store.event(chat,'finished',{state:'failed',error:'Resource not found'},id);
+      }
+    }
+    await close();
+    const next=await fixture(t,{root});
+    const loaded=next.b.store.get(chat.id);
+    const oldId=loaded.sessionId;
+    next.fake.onRegister=({method})=>{
+      if(method==='load')throw Object.assign(Error('Resource not found'),{code:-32002});
+    };
+    next.fake.onPrompt=()=>({stopReason:'end_turn'});
+    assert.equal((await next.request(route,first)).status,200);
+    assert.equal(next.fake.prompts.length,0);
+    await next.request(route,{...body(),prompt:'manual'});
+    await until(()=>['failed','done'].includes(loaded.state));
+    const canRecover=['rejected','legacy','legacyMixed'].includes(mode);
+    assert.equal(loaded.state,canRecover?'done':'failed');
+    assert.equal(loaded.sessionId!==oldId,canRecover);
+    assert.deepEqual(next.fake.prompts.map(p=>p.text),canRecover?['manual']:[]);
+    assert.equal(loaded.events.filter(e=>e.kind==='user'&&e.requestId===first.requestId).length,1);
+  });
+});
+
+test('history-only sessions keep their messages and reject new inputs across restarts',async t=>{
+  for(const mode of ['structured','legacy','similar'])await t.test(mode,async t=>{
+    const {b,request,fake,root,close}=await fixture(t);
+    const chat=b.store.create();
+    const route='/chats/'+chat.id;
+    const input=body();
+    fake.onPrompt=()=>{throw Object.assign(Error('Internal error'),{code:-32603,data:{reason:'stop_unconfirmed'}});};
+    await request(route+'/turn',input);
+    await until(()=>chat.state==='failed');
+    const finished=chat.events.at(-1).data;
+    assert.equal(finished.historyOnly,true);
+    assert.equal(finished.rejected,true);
+    if(mode!=='structured'){
+      delete chat.historyOnly;
+      delete finished.historyOnly;
+      delete finished.rejected;
+      finished.error='Internal error: Execution could not be confirmed stopped. This session is history-only.'+(mode==='similar'?' extra':'');
+      b.store.save(chat);
+    }
+    await close();
+    const next=await fixture(t,{root});
+    const stored=await (await next.request(route)).json();
+    assert.equal(!!stored.historyOnly,mode!=='similar');
+    assert.equal(stored.events[0].data.text,input.prompt);
+    assert.equal((await next.request(route+'/turn',input)).status,200);
+    const response=await next.request(route+'/turn',body());
+    if(mode==='similar'){
+      assert.equal(response.status,202);
+      await until(()=>next.fake.prompts.length===1);
+      next.fake.pending.get(next.fake.prompts[0].id)({stopReason:'end_turn'});
+      await until(()=>next.b.store.get(chat.id).state==='done');
+    }
+    else {
+      assert.equal(response.status,409);
+      assert.equal((await response.json()).historyOnly,true);
+      assert.equal(next.fake.prompts.length,0);
+    }
+  });
+});
