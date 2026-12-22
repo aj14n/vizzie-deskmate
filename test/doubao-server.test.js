@@ -113,6 +113,25 @@ async function fixture(t,{root:existingRoot,fake=new FakeACP(),...options}={}){
   const request=(route,value,headers={})=>fetch(url+route,{method:value===undefined?'GET':'POST',headers:{Authorization:'Bearer '+token,...(value!==undefined?{'Content-Type':'application/json'}:{}),...headers},...(value===undefined?{}:{body:JSON.stringify(value)})});
   return{b,fake,request,url,root,close};
 }
+async function createChat(request) {
+  const response = await request('/chats', {});
+  assert.equal(response.status, 201);
+  return response.json();
+}
+
+async function chatFixture(t, options) {
+  const bridge = await fixture(t, options);
+  const { id } = await createChat(bridge.request);
+  return { ...bridge, id, route: '/chats/' + id, chat: bridge.b.store.get(id) };
+}
+
+async function runningTurn(t, options, input = body()) {
+  const bridge = await chatFixture(t, options);
+  assert.equal((await bridge.request(bridge.route + '/turn', input)).status, 202);
+  await until(() => bridge.fake.prompts.length === 1);
+  return { ...bridge, input };
+}
+
 function promptResources(prompt) {
   assert.ok(prompt.blocks.every(block => block.type === 'resource_link'));
   return prompt.blocks;
@@ -207,7 +226,7 @@ async function canvasPeer(t,{url,root},initialTarget,receiptLookup=1,host){
 test('bridge authenticates and rejects untrusted origins and host headers',async t=>{const {request,url}=await fixture(t);assert.equal((await fetch(url+'/chats')).status,401);assert.equal((await request('/chats',undefined,{Origin:'https://untrusted.test'})).status,403);const hostStatus=await new Promise((resolve,reject)=>{http.get(url+'/chats',{headers:{Host:'untrusted.test'}},res=>{res.resume();resolve(res.statusCode);}).on('error',reject);});assert.equal(hostStatus,403);assert.equal((await request('/chats')).status,200);});
 
 test('two chats submit independently; duplicate requests do not replay; cancel is scoped',async t=>{
-  const {b,fake,request}=await fixture(t);const a=await(await request('/chats',{})).json(),c=await(await request('/chats',{})).json();const input=body();
+  const {b,fake,request}=await fixture(t);const a=await createChat(request),c=await createChat(request);const input=body();
   assert.equal((await request(`/chats/${a.id}/turn`,input)).status,202);assert.equal((await request(`/chats/${a.id}/turn`,input)).status,200);
   assert.equal((await request(`/chats/${a.id}/turn`,{...input,prompt:'changed'})).status,409);
   assert.equal((await request(`/chats/${c.id}/turn`,body())).status,202);await until(()=>fake.prompts.length===2);
@@ -248,11 +267,7 @@ test('a delayed stop cannot cancel a newer turn and an old panel cannot guess it
 });
 
 test('only active turn progress refreshes the idle deadline, which pauses while the user must respond', async t => {
-  const { b, request, fake } = await fixture(t, { promptIdleTimeoutMs: 250 });
-  const chat = b.store.create(), input = body();
-  const route = '/chats/' + chat.id;
-  await request(route + '/turn', input);
-  await until(() => fake.prompts.length === 1);
+  const { request, fake, chat, input, route } = await runningTurn(t, { promptIdleTimeoutMs: 250 });
   const { process, id: sessionId } = fake.prompts[0];
   const progress = (sessionId, sessionUpdate) => process.emit('notification', {
     method: 'session/update', params: { sessionId, update: { sessionUpdate } },
@@ -295,10 +310,7 @@ test('only active turn progress refreshes the idle deadline, which pauses while 
 });
 
 test('repeated unacknowledged cancellations stop the task once without blocking its next turn', async t => {
-  const { b, request, fake } = await fixture(t, { cancelGraceMs: 150 });
-  const chat = b.store.create(), route = '/chats/' + chat.id;
-  await request(route + '/turn', body());
-  await until(() => fake.prompts.length === 1);
+  const { request, fake, chat, route } = await runningTurn(t, { cancelGraceMs: 150 });
   let cancels = 0;
   const first = fake.prompts[0].process;
   first.cancel = () => { cancels++; };
@@ -420,7 +432,7 @@ test('a failed discovery candidate backs off until a manual refresh recovers the
 
 test('unselected design requests get the current-page delivery contract through session instructions', async t => {
   const { b, fake, request } = await fixture(t);
-  const { id } = await (await request('/chats', {})).json();
+  const { id } = await createChat(request);
   const input = { ...body(), prompt: '做一张工作室开放日的入场证，上面写 OPEN STUDIO 和 14:00，留出姓名栏。' };
   assert.equal((await request(`/chats/${id}/turn`, input)).status, 202);
   await until(() => fake.prompts.length === 1);
@@ -474,7 +486,7 @@ test('resuming a chat removes managed instructions and preserves user edits and 
     ['same-size user edit', custom, custom],
   ]) await t.test(version, async t => {
     const { b, fake, request } = await fixture(t);
-    const { id } = await (await request('/chats', {})).json();
+    const { id } = await createChat(request);
     const chat = b.store.get(id);
     const workspace = path.join(b.store.root, 'workspaces', id);
     const file = path.join(workspace, 'AGENTS.md');
@@ -499,14 +511,14 @@ test('resuming a chat removes managed instructions and preserves user edits and 
 });
 
 test('cancel during native session setup never submits a prompt afterwards',async t=>{
-  const {b,fake,request}=await fixture(t);let release;fake.onRegister=()=>new Promise(r=>release=r);const a=await(await request('/chats',{})).json();await request(`/chats/${a.id}/turn`,body());await until(()=>Boolean(release));await request(`/chats/${a.id}/cancel`,{requestId:b.store.get(a.id).requestId});release();await until(()=>b.store.get(a.id).state==='cancelled');assert.equal(fake.prompts.length,0);
+  const {b,fake,request}=await fixture(t);let release;fake.onRegister=()=>new Promise(r=>release=r);const a=await createChat(request);await request(`/chats/${a.id}/turn`,body());await until(()=>Boolean(release));await request(`/chats/${a.id}/cancel`,{requestId:b.store.get(a.id).requestId});release();await until(()=>b.store.get(a.id).state==='cancelled');assert.equal(fake.prompts.length,0);
 });
 
 test('a preparation cancellation stops fallback even after an explicit startup failure', async t => {
   const { b, fake, request } = await fixture(t);
   let failRegistration;
   fake.onRegister = () => new Promise((_, reject) => { failRegistration = reject; });
-  const chat = await (await request('/chats', {})).json();
+  const chat = await createChat(request);
   const input = body();
   await request(`/chats/${chat.id}/turn`, input);
   await until(() => Boolean(failRegistration));
@@ -602,17 +614,17 @@ test('registration uncertainty, timeout, invalid parameters, and post-prompt err
 });
 
 test('cancel invalidates only the matching request permission before an old allow can arrive',async t=>{
-  const {b,fake,request}=await fixture(t);const chat=await(await request('/chats',{})).json();await request(`/chats/${chat.id}/turn`,body());await until(()=>fake.prompts.length===1);
-  const sessionId=b.store.get(chat.id).sessionId;fake.emit('request',{id:99,method:'session/request_permission',params:{sessionId,toolCall:{title:'Bash'},options:[{optionId:'allow_once'}]}});
-  const permission=b.store.get(chat.id).events.find(e=>e.kind==='permission').data;
-  await request(`/chats/${chat.id}/cancel`,{requestId:b.store.get(chat.id).requestId});assert.equal((await request(`/chats/${chat.id}/permission`,{id:permission.id,optionId:'allow_once'})).status,409);
-  assert.deepEqual(fake.responses.find(r=>r.id===99).result,{outcome:{outcome:'cancelled'}});await until(()=>b.store.get(chat.id).state==='cancelled');assert.equal(b.store.get(chat.id).events.find(e=>e.kind==='permission_resolved').data.outcome,'cancelled');
+  const { request, fake, chat } = await runningTurn(t);
+  const sessionId=chat.sessionId;fake.emit('request',{id:99,method:'session/request_permission',params:{sessionId,toolCall:{title:'Bash'},options:[{optionId:'allow_once'}]}});
+  const permission=chat.events.find(e=>e.kind==='permission').data;
+  await request(`/chats/${chat.id}/cancel`,{requestId:chat.requestId});assert.equal((await request(`/chats/${chat.id}/permission`,{id:permission.id,optionId:'allow_once'})).status,409);
+  assert.deepEqual(fake.responses.find(r=>r.id===99).result,{outcome:{outcome:'cancelled'}});await until(()=>chat.state==='cancelled');assert.equal(chat.events.find(e=>e.kind==='permission_resolved').data.outcome,'cancelled');
 });
 
 test('question answers resume the original prompt and terminated cards reject late clicks', async t => {
   const { b, fake, request } = await fixture(t);
-  const a = await (await request('/chats', {})).json();
-  const c = await (await request('/chats', {})).json();
+  const a = await createChat(request);
+  const c = await createChat(request);
   const first = b.store.get(a.id), second = b.store.get(c.id);
   await request('/chats/' + a.id + '/turn', body());
   await request('/chats/' + c.id + '/turn', body());
@@ -656,25 +668,23 @@ test('question answers resume the original prompt and terminated cards reject la
 });
 
 test('native scope, permissions and replay stay bound to their original process across turns',async t=>{
-  const {b,fake,request}=await fixture(t);
-  const chat=await(await request('/chats',{})).json();
-  const route=`/chats/${chat.id}`;
+  const { b, request, fake, chat, route } = await chatFixture(t);
   const first={...body(),prompt:'你好',selection:{...selection,nodes:[{id:'old-title',name:'旧标题',text:'old text'}]}};
   await request(route+'/turn',first);
   await until(()=>fake.prompts.length===1);
   const firstClient=await nativeClient(t,fake,chat.id);
-  const instructions=path.join(b.store.get(chat.id).cwd,'AGENTS.md');
+  const instructions=path.join(chat.cwd,'AGENTS.md');
   await assert.rejects(fs.access(instructions),{code:'ENOENT'});
   assert.equal(firstClient.getInstructions(),canvasInstructions);
   await fs.writeFile(instructions,'User-owned workspace instructions');
   const firstProcess=fake.prompts[0].process;
-  const sessionId=b.store.get(chat.id).sessionId;
+  const sessionId=chat.sessionId;
   const configFile=turnConfig(b,chat.id,first.requestId);
   const config=JSON.parse(await fs.readFile(configFile,'utf8'));
   assert.equal(fake.prompts[0].text,first.prompt);
   assert.deepEqual(promptResources(fake.prompts[0]), []);
   await request(route+'/cancel',{requestId:first.requestId});
-  await until(()=>b.store.get(chat.id).state==='cancelled');
+  await until(()=>chat.state==='cancelled');
 
   const next={...body(),prompt:'把这个标题改成春日上新',selection:{...selection,pageId:'2:3',nodes:[{id:'next-title',name:'新标题',text:'next text'}]}};
   await request(route+'/turn',next);
@@ -694,14 +704,12 @@ test('native scope, permissions and replay stay bound to their original process 
   firstProcess.emit('notification',{method:'session/update',params:{sessionId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'stale turn'}}}});
   firstProcess.emit('request',{id:55,method:'session/request_permission',params:{sessionId,toolCall:{},options:[]}});
   assert.equal(fake.responses.find(r=>r.id===55).result.outcome.outcome,'cancelled');
-  assert.ok(!b.store.get(chat.id).events.some(e=>e.data?.content?.text==='stale turn'||e.data?.content?.text==='history must not duplicate'));
-  assert.equal(b.store.get(chat.id).state,'running');
+  assert.ok(!chat.events.some(e=>e.data?.content?.text==='stale turn'||e.data?.content?.text==='history must not duplicate'));
+  assert.equal(chat.state,'running');
 });
 
 test('a clean cancellation warms only after closure and binds the next selection and text attachment once',async t=>{
-  const {b,fake,request}=await fixture(t,{prewarm:true});
-  const {id}=await(await request('/chats',{})).json();
-  const chat=b.store.get(id),route='/chats/'+id;
+  const { b, request, fake, chat, route, id } = await chatFixture(t, { prewarm: true });
   const attachment=text=>({name:'brief.txt',mimeType:'text/plain',data:Buffer.from(text).toString('base64')});
   const first={...body(),attachments:[attachment('old brief')],selection:{...selection,nodes:[{id:'old-title'}]}};
   await request(route+'/turn',first);
@@ -783,9 +791,7 @@ test('a clean cancellation warms only after closure and binds the next selection
 });
 
 test('a send during tool discovery claims that standby and waits without opening a second connection',async t=>{
-  const {b,fake,request}=await fixture(t,{prewarm:true});
-  const {id}=await(await request('/chats',{})).json();
-  const route='/chats/'+id,chat=b.store.get(id);
+  const { request, fake, chat, route, id } = await chatFixture(t, { prewarm: true });
   let release;
   fake.onRegister=({mcpServers})=>{
     if(!mcpServers[0]?.args[4].startsWith('warm-'))return;
@@ -816,9 +822,7 @@ test('a send during tool discovery claims that standby and waits without opening
 
 test('cancellation and registration failure while waiting on in-flight prewarm close the claimed connection',async t=>{
   for(const ending of ['cancel','failure'])await t.test(ending,async t=>{
-    const {b,fake,request}=await fixture(t,{prewarm:true});
-    const {id}=await(await request('/chats',{})).json();
-    const route='/chats/'+id,chat=b.store.get(id);
+    const { request, fake, chat, route, id } = await chatFixture(t, { prewarm: true });
     let endWarm;
     fake.onRegister=({mcpServers})=>{
       if(!mcpServers[0]?.args[4].startsWith('warm-'))return;
@@ -855,10 +859,8 @@ test('cancellation and registration failure while waiting on in-flight prewarm c
   });
 });
 
-test('speculative registration and configuration failures preserve the ordinary native and Bash paths',async t=>{
-  const {b,fake,request}=await fixture(t,{prewarm:true});
-  const {id}=await(await request('/chats',{})).json();
-  const chat=b.store.get(id),route='/chats/'+id;
+test('speculative startup failures use a cold native connection and never submit twice',async t=>{
+  const { request, fake, chat, route, id } = await chatFixture(t, { prewarm: true });
   fake.onRegister=({mcpServers})=>{if(mcpServers[0]?.args[4].startsWith('warm-'))throw startupError();};
   await request(route+'/turn',body());
   await until(()=>fake.prompts.length===1);
@@ -886,11 +888,7 @@ test('speculative registration and configuration failures preserve the ordinary 
 });
 
 test('cancelling while configuring a claimed standby sends no prompt and does not retry',async t=>{
-  const {b,fake,request}=await fixture(t,{prewarm:true});
-  const {id}=await(await request('/chats',{})).json();
-  const chat=b.store.get(id),route='/chats/'+id;
-  await request(route+'/turn',body());
-  await until(()=>fake.prompts.length===1);
+  const { request, fake, chat, route, id } = await runningTurn(t, { prewarm: true });
   fake.pending.get(chat.sessionId)({stopReason:'end_turn'});
   await until(()=>Boolean(warmRegistration(fake)));
   const warmed=warmRegistration(fake);
@@ -916,11 +914,7 @@ test('cancelling while configuring a claimed standby sends no prompt and does no
 });
 
 test('an expired standby is closed and can never be claimed',async t=>{
-  const {b,fake,request}=await fixture(t,{prewarm:true,prewarmTtlMs:60});
-  const {id}=await(await request('/chats',{})).json();
-  const chat=b.store.get(id),route='/chats/'+id;
-  await request(route+'/turn',body());
-  await until(()=>fake.prompts.length===1);
+  const { request, fake, chat, route } = await runningTurn(t, { prewarm: true, prewarmTtlMs: 60 });
   fake.pending.get(chat.sessionId)({stopReason:'end_turn'});
   await until(()=>warmRegistration(fake)?.process.closed);
   await request(route+'/turn',body());
@@ -930,16 +924,10 @@ test('an expired standby is closed and can never be claimed',async t=>{
 });
 
 test('chat navigation, panel disconnect and unhealthy discovery retire the idle native connection',async t=>{
-  const {b,fake,request,url,root}=await fixture(t,{prewarm:true});
-  const {id}=await(await request('/chats',{})).json();
-  const other=await(await request('/chats',{})).json();
-  const chat=b.store.get(id),route='/chats/'+id;
-  const peer=new WebSocket(url.replace('http:','ws:')+'/events');
-  t.after(()=>peer.close());
-  await once(peer,'open');
-  const ready=once(peer,'message');
-  peer.send(JSON.stringify({type:'hello',token:await fs.readFile(path.join(root,'pairing-token'),'utf8')}));
-  await ready;
+  const bridge = await chatFixture(t, { prewarm: true });
+  const { b, request, fake, chat, route, url } = bridge;
+  const other = await createChat(request);
+  const peer = await canvasPeer(t,bridge);
   const finishTurn=async count=>{
     const previous=warmRegistration(fake);
     await request(route+'/turn',body());
@@ -950,10 +938,10 @@ test('chat navigation, panel disconnect and unhealthy discovery retire the idle 
     return warmRegistration(fake);
   };
   const first=await finishTurn(1);
-  peer.send(JSON.stringify({type:'chat_view',chatId:other.id}));
+  peer.send({type:'chat_view',chatId:other.id});
   await until(()=>first.process.closed);
   const second=await finishTurn(2);
-  peer.close();
+  await peer.close();
   await until(()=>second.process.closed);
   const third=await finishTurn(3);
   b.client.emit('disconnect',Error('Agent disconnected'));
@@ -963,9 +951,7 @@ test('chat navigation, panel disconnect and unhealthy discovery retire the idle 
 });
 
 test('native turns send only the user text and opted-in attachments, with frozen selection available by tool',async t=>{
-  const {b,fake,request}=await fixture(t);
-  const chat=await(await request('/chats',{})).json();
-  const route=`/chats/${chat.id}`;
+  const { request, fake, chat, route } = await chatFixture(t);
   const title='春'.repeat(12000);
   const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII=';
   const brief='验收内容\r\n第二行\n';
@@ -989,7 +975,7 @@ test('native turns send only the user text and opted-in attachments, with frozen
   assert.equal(blocks.length,input.attachments.length);
   assert.deepEqual(blocks.map(b=>b.name),input.attachments.map(a=>a.name));
   assert.equal(blocks[0].uri,blocks[1].uri);
-  const user=b.store.get(chat.id).events.find(event=>event.kind==='user').data;
+  const user=chat.events.find(event=>event.kind==='user').data;
   assert.deepEqual(user.attachments.map(a=>a.name),input.attachments.map(a=>a.name));
   assert.ok(user.attachments.every(a=>a.unsaved && !a.data && !a.path));
   for(const [i,block] of blocks.entries()){
@@ -997,7 +983,7 @@ test('native turns send only the user text and opted-in attachments, with frozen
     assert.equal(block.mimeType,attachment.mimeType);
     if(i<2)assert.match(block.uri,/^file:/);
     else assert.match(block.uri,/^attachment:assets\/[a-f0-9]{64}\.\w+$/);
-    const file=i<2?fileURLToPath(block.uri):path.join(b.store.get(chat.id).cwd,block.uri.slice('attachment:'.length));
+    const file=i<2?fileURLToPath(block.uri):path.join(chat.cwd,block.uri.slice('attachment:'.length));
     assert.deepEqual(await fs.readFile(file),Buffer.from(attachment.data,'base64'));
   }
   const briefPath=fileURLToPath(blocks[0].uri);
@@ -1024,14 +1010,14 @@ test('native turns send only the user text and opted-in attachments, with frozen
   assert.equal(detail.textTruncated,true);
   assert.deepEqual(await fs.readFile(detail.preview.path),Buffer.from(png,'base64'));
   assert.equal((await mcp.callTool({name:'figma_context',arguments:{nodeId:'different'}})).isError,true);
-  assert.ok(!JSON.stringify(b.store.get(chat.id).events).includes(title));
+  assert.ok(!JSON.stringify(chat.events).includes(title));
 
   await fs.writeFile(briefPath,'altered');
   read(23,briefPath);
   await until(()=>fake.responses.some(r=>r.id===23));
   assert.ok(fake.responses.find(r=>r.id===23).error);
   await request(route+'/cancel',{requestId:input.requestId});
-  await until(()=>b.store.get(chat.id).state==='cancelled');
+  await until(()=>chat.state==='cancelled');
   read(24,briefPath);
   assert.ok(fake.responses.find(r=>r.id===24).error);
 });
@@ -1112,10 +1098,10 @@ test('turn validation preserves explicit target and read-only intent',()=>{
 });
 
 test('maintenance refuses active native work and atomically rejects new turns until released',async t=>{
-  const {b,fake,request}=await fixture(t);const chat=await(await request('/chats',{})).json();await request(`/chats/${chat.id}/turn`,body());await until(()=>fake.prompts.length===1);
+  const { b, request, fake, chat } = await runningTurn(t);
   const root=path.resolve(b.store.root,'../..'),port=b.server.address().port;
-  await assert.rejects(acquireMaintenance(root,port),/仍有豆包任务/);assert.equal(b.store.get(chat.id).state,'running');
-  fake.pending.get(b.store.get(chat.id).sessionId)({stopReason:'end_turn'});await until(()=>b.store.get(chat.id).state==='done');
+  await assert.rejects(acquireMaintenance(root,port),/仍有豆包任务/);assert.equal(chat.state,'running');
+  fake.pending.get(chat.sessionId)({stopReason:'end_turn'});await until(()=>chat.state==='done');
   const release=await acquireMaintenance(root,port);assert.equal((await request(`/chats/${chat.id}/turn`,body())).status,503);await release();assert.equal((await request(`/chats/${chat.id}/turn`,body())).status,202);
 });
 
@@ -1134,7 +1120,8 @@ test('a maintenance lease cannot be stolen or released by another owner or bridg
 });
 
 test('native MCP canvas calls keep target and replay safeguards and revoke on completion',async t=>{
-  const {b,fake,request,url}=await fixture(t,{canvasReconnectMs:40});const chat=await(await request('/chats',{})).json();const input={...body(),selection:{...selection,nodes:[{id:'frozen-node',name:'冻结标题',text:'frozen text'}]}};await request(`/chats/${chat.id}/turn`,input);await until(()=>fake.prompts.length===1);
+  const input={...body(),selection:{...selection,nodes:[{id:'frozen-node',name:'冻结标题',text:'frozen text'}]}};
+  const { b, fake, chat, url } = await runningTurn(t, { canvasReconnectMs: 40 }, input);
   const config=JSON.parse(await fs.readFile(turnConfig(b,chat.id,input.requestId),'utf8'));
   const pairing=await fs.readFile(path.resolve(b.store.root,'../../pairing-token'),'utf8');
   const peer=new WebSocket(url.replace('http:','ws:')+'/events');t.after(()=>peer.close());let calls=0;
@@ -1184,17 +1171,17 @@ test('native MCP canvas calls keep target and replay safeguards and revoke on co
   peer.send(JSON.stringify({type:'target',...selection,protocol:CANVAS_PROTOCOL}));await syncPeer();
   const first=await client.callTool({name:'figma_operations',arguments:args});assert.equal(first.isError,undefined);
   const retry=await client.callTool({name:'figma_operations',arguments:args});assert.equal(retry.content[0].text,first.content[0].text);assert.equal(calls,1);
-  assert.equal(b.store.get(chat.id).events.find(e=>e.kind==='canvas_started').data.writes,false);
+  assert.equal(chat.events.find(e=>e.kind==='canvas_started').data.writes,false);
   const conflict=await client.callTool({name:'figma_operations',arguments:{...args,operations:[{op:'fonts'}]}});assert.equal(conflict.isError,true);
   const exportArgs = { callId: randomUUID(), description: 'Retain check image', operations: [{ op: 'export', nodeId: '1:3' }] };
   const checkImage = await client.callTool({ name: 'figma_operations', arguments: exportArgs });
   assert.equal(checkImage.isError, undefined);
-  await fs.writeFile(path.join(b.store.get(chat.id).cwd, 'final.png'), Buffer.from(png, 'base64'));
+  await fs.writeFile(path.join(chat.cwd, 'final.png'), Buffer.from(png, 'base64'));
   const imageArgs = { name: 'publish_image', arguments: { path: 'final.png' } };
   const finalImage = await client.callTool(imageArgs);
   assert.equal(finalImage.isError, undefined);
   await client.callTool(imageArgs);
-  const images = b.store.get(chat.id).events.filter(event => event.kind === 'image').map(event => event.data);
+  const images = chat.events.filter(event => event.kind === 'image').map(event => event.data);
   assert.deepEqual(images.map(({ source, name, canvasCallId }) => [source, name, canvasCallId]), [
     ['canvas', 'Figma-1-3.png', exportArgs.callId], ['published', 'final.png', undefined],
   ]);
@@ -1211,7 +1198,7 @@ test('native MCP canvas calls keep target and replay safeguards and revoke on co
   const replaced = await client.callTool({ name:'figma_operations', arguments:replaceArgs });
   assert.equal(replaced.isError,undefined);
   assert.equal(calls,3);
-  const replacement = b.store.get(chat.id).events.find(e=>e.kind==='canvas_started'&&e.data.callId===replaceArgs.callId);
+  const replacement = chat.events.find(e=>e.kind==='canvas_started'&&e.data.callId===replaceArgs.callId);
   assert.equal(replacement.data.writes,true);
 
   const exportFillArgs = { callId:randomUUID(), description:'Read original image', operations:[{
@@ -1223,35 +1210,30 @@ test('native MCP canvas calls keep target and replay safeguards and revoke on co
   assert.equal(asset.name,'Figma-1:3-fill-1.jpeg');
   assert.equal(asset.mimeType,'image/jpeg');
   assert.deepEqual(await fs.readFile(asset.path),jpeg);
-  const exported = b.store.get(chat.id).events.find(e=>e.kind==='canvas_started'&&e.data.callId===exportFillArgs.callId);
+  const exported = chat.events.find(e=>e.kind==='canvas_started'&&e.data.callId===exportFillArgs.callId);
   assert.equal(exported.data.writes,false);
   assert.equal(calls,4);
 
   const noEdit={callId:randomUUID(),description:'empty property update',operations:[{op:'set',nodeId:'1:3',props:{}}]};
   assert.equal((await client.callTool({name:'figma_operations',arguments:noEdit})).isError,undefined);
-  assert.equal(b.store.get(chat.id).events.find(e=>e.kind==='canvas_started'&&e.data.callId===noEdit.callId).data.writes,false);
+  assert.equal(chat.events.find(e=>e.kind==='canvas_started'&&e.data.callId===noEdit.callId).data.writes,false);
   const lost={callId:randomUUID(),description:'dropped write',operations:[{op:'create',type:'FRAME',deliverable:true}]};
   const interrupted=await client.callTool({name:'figma_operations',arguments:lost});
   assert.equal(interrupted.isError,true);
-  const matching=b.store.get(chat.id).events.filter(e=>e.data.callId===lost.callId);
+  const matching=chat.events.filter(e=>e.data.callId===lost.callId);
   assert.deepEqual(matching.map(e=>e.kind),['canvas_started','canvas_finished']);
   assert.equal(matching[0].data.writes,true);
   assert.equal(matching[1].data.state,'unknown');
   const lostRetry=await client.callTool({name:'figma_operations',arguments:lost});
   assert.equal(lostRetry.isError,true);assert.equal(calls,6);
-  fake.pending.get(b.store.get(chat.id).sessionId)({stopReason:'end_turn'});await until(()=>b.store.get(chat.id).state==='done');
+  fake.pending.get(chat.sessionId)({stopReason:'end_turn'});await until(()=>chat.state==='done');
   assert.equal((await client.callTool({name:'figma_context',arguments:{}})).isError,true);
   assert.equal((await fetch(config.url,{method:'POST',headers:{Authorization:'Bearer '+config.token,'X-Vizzie-Request-Id':input.requestId}})).status,401);
 });
 
 test('reconnection checks unresolved writes only on the original target, without replaying the tool',async t=>{
-  const bridge=await fixture(t);
-  const {b,fake,request}=bridge;
-  const {id}=await(await request('/chats',{})).json();
-  const input=body();
-  await request(`/chats/${id}/turn`,input);
-  await until(()=>fake.prompts.length===1);
-  const chat=b.store.get(id);
+  const bridge = await runningTurn(t);
+  const { b, id, input, chat, fake, request } = bridge;
   const client=await nativeClient(t,fake,id);
   const original=await canvasPeer(t,bridge,selection,null);
   const writeArgs={callId:randomUUID(),description:'Lost write',operations:[
@@ -1272,7 +1254,7 @@ test('reconnection checks unresolved writes only on the original target, without
   assert.equal(chat.toolReceipts[batch.operationKey].state,'unknown');
   assert.equal(bystander.lookups().length,0);
 
-  const otherChat=await(await request('/chats',{})).json();
+  const otherChat=await createChat(request);
   const peer=await canvasPeer(t,bridge,{...selection,fileKey:'other-file'});
   peer.send({type:'chat_view',chatId:otherChat.id});
   await peer.target({...selection,pageId:'9:0'});
@@ -1326,13 +1308,9 @@ test('reconnection checks unresolved writes only on the original target, without
 });
 
 for(const inFlight of [false,true])test(`late canvas success requests one fresh receipt ${inFlight?'behind an in-flight lookup':'after unavailable'}`,async t=>{
-  const bridge=await fixture(t);
-  const {b,fake,request}=bridge;
-  const {id}=await(await request('/chats',{})).json();
-  const input=body();
-  await request(`/chats/${id}/turn`,input);
-  await until(()=>fake.prompts.length===1);
-  const chat=b.store.get(id),client=await nativeClient(t,fake,id);
+  const bridge = await runningTurn(t);
+  const { b, id, input, chat, fake } = bridge;
+  const client=await nativeClient(t,fake,id);
   const original=await canvasPeer(t,bridge,selection);
   const args={callId:randomUUID(),description:'Late write',operations:[{op:'create',type:'FRAME',deliverable:true}]};
   const call=()=>client.callTool({name:'figma_operations',arguments:args});
@@ -1480,12 +1458,7 @@ test('restart recovers only journaled pending writes and rejects incomplete or s
 
 
 test('canvas batch identities distinguish STDIO delivery, separate tool calls, and compatibility clients',async t=>{
-  const {b,fake,request,url,root}=await fixture(t);
-  const chat=await(await request('/chats',{})).json();
-  const input=body();
-  await request(`/chats/${chat.id}/turn`,input);
-  await until(()=>fake.prompts.length===1);
-  const configRoot=path.join(b.store.root,'mcp');
+  const { b, fake, request, url, root, input, chat } = await runningTurn(t);
   const config=JSON.parse(await fs.readFile(turnConfig(b,chat.id,input.requestId),'utf8'));
   const token=await fs.readFile(path.join(root,'pairing-token'),'utf8');
   const peer=new WebSocket(url.replace('http:','ws:')+'/events');
@@ -1586,29 +1559,29 @@ test('canvas batch identities distinguish STDIO delivery, separate tool calls, a
   assert.equal((await wire.call('unknown',unknown)).isError,true);
   finish();
   const unknownId=batches.at(-1).callId;
-  assert.equal(b.store.get(chat.id).toolReceipts[batches.at(-1).operationKey].state,'unknown');
+  assert.equal(chat.toolReceipts[batches.at(-1).operationKey].state,'unknown');
   const replay=await wire.call('unknown',unknown);
   assert.match(replay.content[0].text,/尚未确认/);
   assert.equal(batches.length,7);
-  assert.ok(b.store.get(chat.id).events.some(event=>event.kind==='canvas_finished'&&event.data.callId===unknownId));
+  assert.ok(chat.events.some(event=>event.kind==='canvas_finished'&&event.data.callId===unknownId));
 
   await request(`/chats/${chat.id}/cancel`,{requestId:input.requestId});
-  await until(()=>b.store.get(chat.id).state==='cancelled');
+  await until(()=>chat.state==='cancelled');
   assert.equal((await wire.call(10,args)).isError,true);
   assert.equal(batches.length,7);
-  assert.ok(b.store.get(chat.id).events.filter(event=>event.kind==='mcp'&&event.data.name==='figma_operations')
+  assert.ok(chat.events.filter(event=>event.kind==='mcp'&&event.data.name==='figma_operations')
     .some(event=>JSON.stringify(event.data.arguments)===JSON.stringify(args)&&!Object.hasOwn(event.data,'_meta')));
 });
 
 test('a full chat cancels only its native task, records a terminal error, and leaves others usable',async t=>{
-  const {b,fake,request}=await fixture(t,{eventLimit:24});const a=await(await request('/chats',{})).json(),other=await(await request('/chats',{})).json();
+  const {b,fake,request}=await fixture(t,{eventLimit:24});const a=await createChat(request),other=await createChat(request);
   await request(`/chats/${a.id}/turn`,body());await request(`/chats/${other.id}/turn`,body());await until(()=>fake.prompts.length===2);
   const emit=id=>fake.emit('notification',{method:'session/update',params:{sessionId:id,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'increment'}}}});
   assert.doesNotThrow(()=>{for(let i=0;i<30;i++)emit(b.store.get(a.id).sessionId);});await until(()=>b.store.get(a.id).state==='cancelled');
   const full=b.store.get(a.id);assert.ok(full.events.length<=24);assert.match(full.events.find(e=>e.kind==='finished').data.error,/上限/);assert.equal(b.store.get(other.id).state,'running');
   emit(b.store.get(other.id).sessionId);assert.equal(b.store.get(other.id).events.at(-1).data.content.text,'increment');
   const count=fake.prompts.length;assert.equal((await request(`/chats/${a.id}/turn`,body())).status,409);assert.equal(full.state,'cancelled');assert.equal(fake.prompts.length,count);
-  const next=await(await request('/chats',{})).json();assert.equal((await request(`/chats/${next.id}/turn`,body())).status,202);await until(()=>fake.prompts.length===3);
+  const next=await createChat(request);assert.equal((await request(`/chats/${next.id}/turn`,body())).status,202);await until(()=>fake.prompts.length===3);
   await request(`/chats/${other.id}/cancel`,{requestId:b.store.get(other.id).requestId});await request(`/chats/${next.id}/cancel`,{requestId:b.store.get(next.id).requestId});await until(()=>b.store.get(other.id).state==='cancelled'&&b.store.get(next.id).state==='cancelled');
 });
 
@@ -1621,9 +1594,9 @@ test('incomplete selection is rejected and long text is explicitly marked as an 
 });
 
 test('malformed and oversized unpaired websocket frames cannot stop the bridge or another chat',async t=>{
-  const {b,fake,request,url}=await fixture(t);const chat=await(await request('/chats',{})).json();await request(`/chats/${chat.id}/turn`,body());await until(()=>fake.prompts.length===1);
-  const token=await fs.readFile(path.resolve(b.store.root,'../../pairing-token'),'utf8'),messages=[];
-  const good=new WebSocket(url.replace('http:','ws:')+'/events');t.after(()=>good.close());good.on('message',bytes=>messages.push(JSON.parse(bytes.toString())));await new Promise(r=>good.once('open',r));good.send(JSON.stringify({type:'hello',token}));await until(()=>messages.some(m=>m.type==='ready'));
+  const bridge = await runningTurn(t);
+  const { b, request, chat, fake, url } = bridge;
+  const { messages } = await canvasPeer(t,bridge);
   async function sendBadFrame(frame){await new Promise((resolve,reject)=>{
     const socket=net.connect({host:'127.0.0.1',port:b.server.address().port});let upgraded=false;const timer=setTimeout(()=>{socket.destroy();reject(Error('Bad peer was not closed'));},3000);
     socket.on('error',()=>{});socket.on('close',()=>{clearTimeout(timer);resolve();});
@@ -1632,9 +1605,9 @@ test('malformed and oversized unpaired websocket frames cannot stop the bridge o
   });}
   await sendBadFrame(Buffer.from([0x81,0x00]));
   const oversized=Buffer.alloc(14);oversized[0]=0x81;oversized[1]=0xff;oversized.writeBigUInt64BE(BigInt(13*1024*1024),2);await sendBadFrame(oversized);
-  assert.equal((await(await fetch(url+'/health')).json()).connected,true);assert.equal(b.store.get(chat.id).state,'running');
-  fake.emit('notification',{method:'session/update',params:{sessionId:b.store.get(chat.id).sessionId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'survived'}}}});await until(()=>messages.some(m=>m.event?.data?.content?.text==='survived'));
-  await request(`/chats/${chat.id}/cancel`,{requestId:b.store.get(chat.id).requestId});await until(()=>b.store.get(chat.id).state==='cancelled');
+  assert.equal((await(await fetch(url+'/health')).json()).connected,true);assert.equal(chat.state,'running');
+  fake.emit('notification',{method:'session/update',params:{sessionId:chat.sessionId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'survived'}}}});await until(()=>messages.some(m=>m.event?.data?.content?.text==='survived'));
+  await request(`/chats/${chat.id}/cancel`,{requestId:chat.requestId});await until(()=>chat.state==='cancelled');
 });
 
 test('pairing scopes the installed skill catalog to each panel and the current user', async t => {
@@ -1702,7 +1675,7 @@ test('pairing scopes the installed skill catalog to each panel and the current u
   assert.deepEqual((await capabilities()).team, generic.team);
   assert.ok(inspected.every(call => call.user === '1234' && [teamA, teamB].includes(call.name)));
   assert.doesNotMatch(JSON.stringify(first.team),/SKILL\.md|entryFile/);
-  const {id}=await(await request('/chats',{})).json();
+  const {id}=await createChat(request);
   const input={...body(),skill:'check',prompt:'原文',attachments:[{name:'brief.txt',mimeType:'text/plain',data:'eA=='}]};
   assert.equal((await request('/chats/'+id+'/turn',input,teamHeader(teamA))).status,202);
   await until(()=>fake.prompts.length===1);
@@ -1770,7 +1743,7 @@ test('native account verification rejects changed accounts and keeps probe diagn
   }
 
   const peer = await canvasPeer(t, bridge);
-  const { id } = await (await request('/chats', {})).json();
+  const { id } = await createChat(request);
   const route = `/chats/${id}`;
   const input = { ...body(), skill: 'check' };
   assert.equal((await request(route + '/turn', input, header)).status, 202);
@@ -1805,7 +1778,7 @@ test('retries bind the selected skill to its package without disclosing the pack
   unpaired.send(JSON.stringify({ type: 'hello', token: 'wrong' }));
   await rejected;
 
-  const { id } = await (await request('/chats', {})).json();
+  const { id } = await createChat(request);
   const route = `/chats/${id}`;
   const input = { ...body(), skill: 'check', expectedTeamVersion: '0.2.4', expectedSkillHash: 'example-hash' };
   assert.equal((await request(route + '/turn', input)).status, 400);
@@ -1836,7 +1809,7 @@ test('a partial team package validates the selected skill again before each nati
   const bSkill={name:'B',available:true,verified:false,packageHash:'b',reason:'待同步'};
   const pkg={source:'native',version:'0.2.4',skills:[a,bSkill]};
   const {b,fake,request}=await fixture(t,{discoverTeam:async()=>({status:bSkill.verified?'ready':'partial',packages:[pkg]})});
-  const chat=await(await request('/chats',{})).json();
+  const chat=await createChat(request);
   async function submit(skill,hash,version,expectedError){
     const previous=fake.prompts.length;
     await request(`/chats/${chat.id}/turn`,{...body(),skill,expectedTeamVersion:version,expectedSkillHash:hash},teamHeader('example-team'));
@@ -1865,7 +1838,7 @@ test('skill turns enforce the minimum skill version independently of the selecte
   const { b, fake, request } = await fixture(t, {
     discoverTeam: async () => ({ status: 'partial', packages: [pkg] }),
   });
-  const { id } = await (await request('/chats', {})).json();
+  const { id } = await createChat(request);
   const send = input => request('/chats/' + id + '/turn', input, teamHeader('demo'));
   const skill = { skill: 'check', expectedSkillHash: 'hash', minimumSkillVersion: '0.3.10' };
   const input = { ...body(), ...skill, expectedTeamVersion: pkg.version };
@@ -1895,7 +1868,7 @@ test('fresh VD chats start without permission escalation and preserve subsequent
     options: supported.map(value => ({value})),
   }];
   const {b, request} = await fixture(t, {fake: native});
-  const create = async () => (await request('/chats', {})).json();
+  const create = () => createChat(request);
   async function turn(chat, expected, selected) {
     const count = native.prompts.length;
     const route = '/chats/' + chat.id;
@@ -1930,8 +1903,8 @@ test('fresh VD chats start without permission escalation and preserve subsequent
 
 test('reply file downloads are authorized by completed native text and the chat workspace', async t => {
   const { b, request, url } = await fixture(t);
-  const chat = b.store.get((await (await request('/chats', {})).json()).id);
-  const peer = b.store.get((await (await request('/chats', {})).json()).id);
+  const chat = b.store.get((await createChat(request)).id);
+  const peer = b.store.get((await createChat(request)).id);
   chat.cwd = path.join(b.store.root, 'workspaces', chat.id);
   peer.cwd = path.join(b.store.root, 'workspaces', peer.id);
   await fs.mkdir(chat.cwd, { recursive: true });
@@ -2020,7 +1993,7 @@ test('reply file downloads are authorized by completed native text and the chat 
 
 test('native downloads survive same-name edits, removal and a restart without crossing turns', async t => {
   const { b, fake, request, root, close } = await fixture(t);
-  const chat = b.store.get((await (await request('/chats', {})).json()).id);
+  const chat = b.store.get((await createChat(request)).id);
   const route = `/chats/${chat.id}/files`;
   const readListing = async () => (await request(route)).json();
 
@@ -2049,7 +2022,7 @@ test('native downloads survive same-name edits, removal and a restart without cr
   const second = await deliver('Second version');
   const after = await readListing();
   assert.deepEqual(after[first], [entry]);
-  const peer = await (await request('/chats', {})).json();
+  const peer = await createChat(request);
   assert.equal((await request(`/chats/${peer.id}/files/${first}/${entry.id}`)).status, 404);
   assert.equal((await request(`/chats/${chat.id}/assets/${chat.replyFiles[first][0].digest}`)).ok, false);
   assert.notEqual(after[second][0].id, entry.id);
@@ -2082,13 +2055,8 @@ test('native downloads survive same-name edits, removal and a restart without cr
 });
 
 test('publish_file validates and lists the finished artifact without requiring a path in the reply', async t => {
-  const { b, fake, request }=await fixture(t);
-  const chat=await (await request('/chats',{})).json();
-  const route=`/chats/${chat.id}`;
-  const input=body();
-  await request(route+'/turn',input);
-  await until(()=>fake.prompts.length===1);
-  const {cwd,sessionId}=b.store.get(chat.id);
+  const { request, fake, chat, route, input } = await runningTurn(t);
+  const {cwd,sessionId}=chat;
   const file=path.join(cwd,'deliverable.bin');
   const bytes=Buffer.from([0,1,2,255]);
   await fs.writeFile(file,bytes);
@@ -2101,11 +2069,11 @@ test('publish_file validates and lists the finished artifact without requiring a
   assert.equal(published.isError, undefined);
   assert.deepEqual(JSON.parse(published.content[0].text), { name: 'deliverable.bin', path: file });
   assert.equal((await publish('deliverable.bin')).isError,undefined);
-  assert.equal(b.store.get(chat.id).events.filter(event => event.kind === 'file').length, 1);
+  assert.equal(chat.events.filter(event => event.kind === 'file').length, 1);
   await fs.writeFile(file,Buffer.from([4,3,2,1]));
   assert.deepEqual(await(await request(route+'/files')).json(),{});
   fake.pending.get(sessionId)({stopReason:'end_turn'});
-  await until(()=>b.store.get(chat.id).state==='done');
+  await until(()=>chat.state==='done');
   const files=await(await request(route+'/files')).json();
   assert.deepEqual(files[input.requestId].map(({name,bytes})=>({name,bytes})),[{name:'deliverable.bin',bytes:4}]);
   const download=route+'/files/'+input.requestId+'/'+files[input.requestId][0].id;
@@ -2116,11 +2084,7 @@ test('publish_file validates and lists the finished artifact without requiring a
 
 test('bridge shutdown waits for a completed ACP turn to finish recording its result',async t=>{
   let completeTurnClose;
-  const {b,fake,request,close}=await fixture(t);
-  const chat=await(await request('/chats',{})).json();
-  await request('/chats/'+chat.id+'/turn',body());
-  await until(()=>fake.prompts.length===1);
-  const saved=b.store.get(chat.id);
+  const { chat: saved, fake, close } = await runningTurn(t);
   const client = fake.prompts[0].process;
   const closeTurn = client.close;
   client.close = () => new Promise(resolve => { completeTurnClose = () => resolve(closeTurn()); });
@@ -2214,12 +2178,9 @@ test('paired release lookup is independent from design tasks and reads only the 
 });
 
 test('native export chunks deliver a large PDF through MCP and authenticated downloads without binary tool results', async t => {
-  const f=await fixture(t);
-  const {b,fake,request}=f;
-  const chat=await(await request('/chats',{})).json(),input=body();
-  await request(`/chats/${chat.id}/turn`,input);
-  await until(()=>fake.prompts.length===1);
-  const peer=await canvasPeer(t,f,selection);
+  const bridge = await runningTurn(t);
+  const { fake, request, chat, input } = bridge;
+  const peer=await canvasPeer(t,bridge,selection);
   const client=await nativeClient(t,fake,chat.id);
   const result=client.callTool({name:'figma_operations',arguments:{description:'Export PDF',operations:[{op:'export',nodeId:'1:3',format:'PDF'}]}});
   await until(()=>peer.calls().length===1);
@@ -2244,8 +2205,8 @@ test('native export chunks deliver a large PDF through MCP and authenticated dow
   assert.equal(output.isError,undefined);
   assert.ok(output.content[0].text.length<1500);
   assert.deepEqual(JSON.parse(output.content[0].text).results[0].asset,asset);
-  assert.equal(b.store.get(chat.id).events.filter(e=>e.kind==='export').length,1);
-  assert.equal((await fetch(f.url+`/chats/${chat.id}/assets/${asset.id}`)).status,401);
+  assert.equal(chat.events.filter(e=>e.kind==='export').length,1);
+  assert.equal((await fetch(bridge.url+`/chats/${chat.id}/assets/${asset.id}`)).status,401);
   const download=await request(`/chats/${chat.id}/assets/${asset.id}`);
   assert.equal(download.headers.get('content-type'),'application/pdf');
   assert.equal(download.headers.get('content-disposition'),'attachment');
@@ -2253,20 +2214,19 @@ test('native export chunks deliver a large PDF through MCP and authenticated dow
   assert.deepEqual(await fs.readFile(asset.path),data);
 
   // The harness can combine/rename outputs and publish a >8 MB local artifact through the existing tool.
-  const combined=path.join(b.store.get(chat.id).cwd,'combined.pdf');await fs.copyFile(asset.path,combined);
+  const combined=path.join(chat.cwd,'combined.pdf');await fs.copyFile(asset.path,combined);
   assert.equal((await client.callTool({name:'publish_file',arguments:{path:combined}})).isError,undefined);
-  fake.pending.get(b.store.get(chat.id).sessionId)({stopReason:'end_turn'});
-  await until(()=>b.store.get(chat.id).state==='done');
+  fake.pending.get(chat.sessionId)({stopReason:'end_turn'});
+  await until(()=>chat.state==='done');
   const files=await(await request(`/chats/${chat.id}/files`)).json();
   const file=files[input.requestId][0];assert.equal(file.bytes,data.length);
   assert.deepEqual(Buffer.from(await(await request(`/chats/${chat.id}/files/${input.requestId}/${file.id}`)).arrayBuffer()),data);
 });
 
 test('disconnect discards an incomplete export and a false success cannot claim a missing file',async t=>{
-  const f=await fixture(t);const {b,fake,request}=f;
-  const chat=await(await request('/chats',{})).json(),input=body();
-  await request(`/chats/${chat.id}/turn`,input);await until(()=>fake.prompts.length===1);
-  const peer=await canvasPeer(t,f,selection),client=await nativeClient(t,fake,chat.id);
+  const bridge = await runningTurn(t);
+  const { fake, chat, input } = bridge;
+  const peer=await canvasPeer(t,bridge,selection),client=await nativeClient(t,fake,chat.id);
   const args={name:'figma_operations',arguments:{description:'Export SVG',operations:[{op:'export',nodeId:'1:3',format:'SVG'}]}};
   const bad=client.callTool(args);await until(()=>peer.calls().length===1);
   const first=peer.calls()[0];
@@ -2275,7 +2235,7 @@ test('disconnect discards an incomplete export and a false success cannot claim 
   for(const callId of [undefined,randomUUID()]){
     peer.send({...reply,callId});
     await peer.flush();
-    assert.equal(b.store.get(chat.id).toolReceipts[first.operationKey].state,'pending');
+    assert.equal(chat.toolReceipts[first.operationKey].state,'pending');
   }
   peer.send(reply);
   assert.match((await bad).content[0].text,/未收到完整导出文件/);
@@ -2285,10 +2245,10 @@ test('disconnect discards an incomplete export and a false success cannot claim 
     requestId:input.requestId,callId:call.callId,index:0,offset:0,total:EXPORT_CHUNK_BYTES+1,nodeId:'1:3',format:'SVG',data:data.toString('base64')});
   await until(()=>peer.messages.some(m=>m.type==='canvas_export_ack'));
   await peer.close();assert.equal((await interrupted).isError,true);
-  const folder=path.join(b.store.get(chat.id).cwd,'assets');
+  const folder=path.join(chat.cwd,'assets');
   for(let i=0;i<100&&(await fs.readdir(folder)).length;i++)await new Promise(r=>setTimeout(r,5));
   assert.deepEqual(await fs.readdir(folder),[]);
-  assert.equal(b.store.get(chat.id).events.some(e=>e.kind==='export'),false);
+  assert.equal(chat.events.some(e=>e.kind==='export'),false);
 });
 
 test('first knowledge install restarts process-cached discovery without creating a design task',async t=>{
@@ -2352,7 +2312,7 @@ test('skill-only and attachment-only turns work without effort options and still
     [{ attachments: [{ name: 'brief.txt', data: 'YQ==', mimeType: 'text/plain' }] }, 'brief.txt', 'done'],
     [{ skill: 'pending' }, '/pending', 'failed'],
   ]) {
-    const { id } = await (await request('/chats', {})).json();
+    const { id } = await createChat(request);
     const route = '/chats/' + id + '/turn';
     const turn = { ...body(), prompt: '', effort: '', ...input };
     assert.equal((await request(route, turn, header)).status, 202);
@@ -2372,7 +2332,7 @@ test('skill-only and attachment-only turns work without effort options and still
 
 test('renaming a chat persists its title without changing its event cursor', async t => {
   const { request } = await fixture(t);
-  const chat = await (await request('/chats', {})).json();
+  const chat = await createChat(request);
   const route = '/chats/' + chat.id + '/rename';
   assert.equal((await request(route, { title: '  ' })).status, 400);
   assert.equal((await request(route, { title: 'a'.repeat(41) })).status, 400);
@@ -2428,7 +2388,7 @@ test('a verified skill is sent at the selected position without a hidden skill a
     discoverTeam: async () => ({ status: 'ready', packages: [{ source:'native', version:'0.3.4',
       skills:[{ name:'check', available:true, verified:true, packageHash:'abc' }] }] }),
   });
-  const { id } = await (await request('/chats', {})).json();
+  const { id } = await createChat(request);
   const input = { ...body(), prompt: 'Inspect the page', skillOffset:8, skill: 'check', expectedSkillHash:'abc' };
   assert.equal((await request('/chats/' + id + '/turn', input, teamHeader('demo'))).status, 202);
   await until(() => fake.prompts.length === 1);
@@ -2447,7 +2407,7 @@ test('a native skill removed during session startup never reaches the agent', as
           skills:[{ name:'check', available:true, verified:true, packageHash:'abc' }] }] }
       : { status:'missing', packages:[], message:'Skill removed' },
   });
-  const { id } = await (await request('/chats', {})).json();
+  const { id } = await createChat(request);
   const input = { ...body(), skill:'check' };
   assert.equal((await request('/chats/' + id + '/turn', input, teamHeader('demo'))).status, 202);
   await until(() => b.store.get(id).state === 'failed' || fake.prompts.length);
@@ -2466,7 +2426,7 @@ test('the installed minimum skill version applies even if a client omits or lowe
   assert.equal((await b.capabilities('demo')).team.status, 'outdated');
   assert.equal((await b.capabilities('other')).team.status, 'ready');
   for (const minimumSkillVersion of [undefined, '0.3.1', '0.3.11']) {
-    const { id } = await (await request('/chats', {})).json();
+    const { id } = await createChat(request);
     const input = { ...body(), skill: 'check', minimumSkillVersion };
     assert.equal((await request('/chats/' + id + '/turn', input, teamHeader('demo'))).status, 202);
     const chat = b.store.get(id);
@@ -2773,10 +2733,8 @@ test('parallel MCP turns use only the originating panel for off-page execution',
 });
 
 test('reconnect recovers an unsent read and cancelling a waiting write never dispatches it',async t=>{
-  const bridge=await fixture(t),{b,request,fake}=bridge,chat=b.store.create();
-  const route='/chats/'+chat.id;
-  await request(route+'/turn',body());
-  await until(()=>fake.prompts.length===1);
+  const bridge = await runningTurn(t);
+  const { request, fake, chat, route } = bridge;
   const client=await nativeClient(t,fake,chat.id);
   const arrived=()=>chat.events.filter(e=>e.kind==='mcp' && e.data.name==='figma_operations').length;
   const read=inspectPage(client);
@@ -2796,9 +2754,8 @@ test('reconnect recovers an unsent read and cancelling a waiting write never dis
 });
 
 test('a completed outer call cannot start a late write, even with a new call of the same name',async t=>{
-  const bridge=await fixture(t),{b,request,fake}=bridge,chat=b.store.create();
-  await request('/chats/'+chat.id+'/turn',body());
-  await until(()=>fake.prompts.length===1);
+  const bridge = await runningTurn(t);
+  const { b, fake, chat } = bridge;
   const prompt=fake.prompts[0], peer=await canvasPeer(t,bridge,selection);
   const native=await nativeClient(t,fake,chat.id);
   const name='mcp__acp_123__figma_operations',create={description:'Create',operations:[{op:'create',type:'FRAME'}]};
@@ -2829,14 +2786,11 @@ test('heartbeat clears a half-open panel without timing out a responding panel',
 });
 
 test('messages on a different page are unmodified, and detached requests cannot write',async t=>{
-  const {b,request,fake}=await fixture(t);
-  const chat=b.store.create(),route='/chats/'+chat.id+'/turn';
-  await request(route,body());
-  await until(()=>fake.prompts.length===1);
+  const { request, fake, chat, route } = await runningTurn(t);
   fake.pending.get(fake.prompts[0].id)({stopReason:'end_turn'});
   await until(()=>chat.state==='done');
   const next={...body(),prompt:'继续，放在画布里面',selection:{...selection,pageId:'1:4',detached:true}};
-  assert.equal((await request(route,next)).status,202);
+  assert.equal((await request(route+'/turn',next)).status,202);
   await until(()=>fake.prompts.length===2);
   assert.equal(chat.binding.pageId,'1:4');
   assert.equal(fake.prompts[1].text,next.prompt);
@@ -3198,9 +3152,8 @@ test('timings distinguish upstream silence from MCP dispatch without recording u
 });
 
 test('unrelated reads never unlock an unresolved creation but allow independent work',async t=>{
-  const bridge=await fixture(t),{b,fake,request}=bridge,chat=b.store.create();
-  await request('/chats/'+chat.id+'/turn',body());
-  await until(()=>fake.prompts.length===1);
+  const bridge = await runningTurn(t);
+  const { fake, chat } = bridge;
   const peer=await canvasPeer(t,bridge,selection,null);
   const client=await nativeClient(t,fake,chat.id);
   const create=()=>client.callTool({name:'figma_operations',arguments:{description:'New card',operations:[{op:'create',type:'FRAME'}]}});
@@ -3248,9 +3201,8 @@ test('one simulated hour of current-turn progress keeps the task running',async 
 });
 
 test('MCP checks pagination support on the dispatching panel before a mixed batch starts',async t=>{
-  const bridge=await fixture(t),{b,fake,request}=bridge,chat=b.store.create();
-  await request('/chats/'+chat.id+'/turn',body());
-  await until(()=>fake.prompts.length===1);
+  const bridge = await runningTurn(t);
+  const { fake, chat } = bridge;
   const client=await nativeClient(t,fake,chat.id);
   const peer=await canvasPeer(t,bridge,selection);
   const {tools}=await client.listTools();
@@ -3280,10 +3232,7 @@ test('MCP checks pagination support on the dispatching panel before a mixed batc
 });
 
 test('a completed tool revokes an outstanding grant before the turn finishes',async t=>{
-  const bridge=await fixture(t),{b,request,fake}=bridge,chat=b.store.create();
-  const route='/chats/'+chat.id;
-  await request(route+'/turn',body());
-  await until(()=>fake.prompts.length===1);
+  const { request, fake, chat, route } = await runningTurn(t);
   const prompt=fake.prompts[0],args={description:'Create',operations:[{op:'create',type:'FRAME'}]};
   toolEvent(prompt,'outer','in_progress','mcp__acp_1__figma_operations');
   prompt.process.emit('request',{method:'session/request_permission',id:24,params:{sessionId:prompt.id,
@@ -3297,9 +3246,8 @@ test('a completed tool revokes an outstanding grant before the turn finishes',as
 });
 
 test('an operation that expires waiting for Figma cannot write after reconnection',async t=>{
-  const bridge=await fixture(t),{b,request,fake}=bridge,chat=b.store.create();
-  await request('/chats/'+chat.id+'/turn',body());
-  await until(()=>fake.prompts.length===1);
+  const bridge = await runningTurn(t);
+  const { fake, chat } = bridge;
   const client=await nativeClient(t,fake,chat.id), prompt=fake.prompts[0];
   toolEvent(prompt,'outer','in_progress','mcp__acp_1__figma_operations');
   const first=client.callTool({name:'figma_operations',arguments:{description:'Add',operations:[{op:'create',type:'FRAME'}]}});
@@ -3315,9 +3263,8 @@ test('an operation that expires waiting for Figma cannot write after reconnectio
 });
 
 test('native writes match a single local call and tolerate only floating point serialization noise',async t=>{
-  const bridge=await fixture(t),{b,request,fake}=bridge,chat=b.store.create();
-  await request('/chats/'+chat.id+'/turn',body());
-  await until(()=>fake.prompts.length===1);
+  const bridge = await runningTurn(t);
+  const { fake } = bridge;
   const prompt=fake.prompts[0],peer=await canvasPeer(t,bridge,selection);
   const wire=await nativeWire(t,fake.registrations.at(-1).mcpServers[0]);
   const args=(g,nodeId='1:3')=>({description:'Tint',operations:[{op:'set',nodeId,props:{fills:[{type:'SOLID',color:{r:0,g,b:0}}]}}]});
@@ -3483,10 +3430,7 @@ for (const mode of ['no follow-up', 'prewarmed', 'reverse order', 'cold', 'repea
 }
 
 test('ordinary complete streams never schedule a history read', async t => {
-  const { b, request, fake } = await fixture(t, { historyDelays: [1] });
-  const chat = b.store.create(), route = '/chats/' + chat.id;
-  await request(route + '/turn', body());
-  await until(() => fake.prompts.length === 1);
+  const { request, fake, chat, route } = await runningTurn(t, { historyDelays: [1] });
   const emit = update => emitNative(fake.prompts[0].process, chat.sessionId, update);
   emit(replayTool('read'));
   emit(historyText('answer', 'Hello'));
@@ -3499,10 +3443,7 @@ test('ordinary complete streams never schedule a history read', async t => {
 });
 
 test('an interrupted stream without tools does not quarantine a new reply', async t => {
-  const { b, request, fake } = await fixture(t, { historyDelays: [1] });
-  const chat = b.store.create(), route = '/chats/' + chat.id;
-  await request(route + '/turn', body());
-  await until(() => fake.prompts.length === 1);
+  const { request, fake, chat, route } = await runningTurn(t, { historyDelays: [1] });
   fake.prompts[0].process.emit('disconnect', Error('disconnected'));
   await until(() => chat.state === 'interrupted');
   await request(route + '/turn', body());
@@ -3728,9 +3669,8 @@ test('a lost pre-mutation refusal requires the original journal before allowing 
 });
 
 test('an older or mismatched write error remains ambiguous regardless of its text',async t=>{
-  const bridge=await fixture(t),{b,request,fake}=bridge,chat=b.store.create();
-  await request('/chats/'+chat.id+'/turn',body());
-  await until(()=>fake.prompts.length===1);
+  const bridge = await runningTurn(t);
+  const { fake, chat } = bridge;
   const peer=await canvasPeer(t,bridge,selection,null);
   const client=await nativeClient(t,fake,chat.id);
   const draw=name=>client.callTool({name:'figma_operations',arguments:{description:name,operations:[
