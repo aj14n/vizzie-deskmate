@@ -15,7 +15,9 @@
   import DoubaoMessages from './DoubaoMessages.svelte';
   import DoubaoUpdateInteractions from './DoubaoUpdateInteractions.svelte';
   import { MAX_ASSET_BYTES, MAX_INPUT_BYTES } from '../../bridge/doubao-operation-contract.js';
-  import { doubaoReplies, latestTurnOutcome } from '../../bridge/doubao-reply.js';
+  import { doubaoReplies } from '../../bridge/doubao-reply.js';
+  import { blankDraft, clearInput, hasInput, hasSubmission, matchesDraft, mergeHistory,
+    needsRecovery, rememberEvents, restoreInput } from '../doubao-session.js';
   import { copyRepairInstruction, hasUpdateDestination, openUpdateDestination } from '../doubao-update-help.js';
   import DoubaoSetup from './DoubaoSetup.svelte';
   import { claimSetup, validSetup } from '../doubao-onboarding.js';
@@ -29,8 +31,7 @@
   type Popover = 'selection' | 'run' | 'skills';
   type Connection = 'initial' | 'unpaired' | 'connecting' | 'online' | 'offline' | 'reconnecting' | 'incompatible';
   type Synchronization = 'syncing' | 'retrying' | 'synced';
-  type EventStream = { events: any[]; pending: Map<number, any>; state: string; stateSeq: number };
-  type ReadSnapshot = { events: any[]; state: string; seq: number };
+  type Session = { events: any[]; pending: Map<number, any>; state: string; stateSeq: number; draft: Draft };
   type SyncRun = { request?: AbortController; timer?: ReturnType<typeof setTimeout> };
   type Attachment = { id: string; name: string; mimeType: string; bytes: number; data: string };
   type Attempt = {
@@ -81,15 +82,19 @@
   let view = $state<View>('chat'), popover = $state<Popover | null>(null);
   let connection = $state<Connection>('initial'), error = $state('');
   let synchronization = $state<Synchronization>('syncing');
-  let capabilities = $state<any>(null), chats = $state<any[]>([]), events = $state<any[]>([]);
+  let capabilities = $state<any>(null), chats = $state<any[]>([]);
   type ReplyFile = { id: string; name: string; bytes: number; reference: number };
   let fileIndex = $state<{ chatId: string; token: string; through: string; files: Record<string, ReplyFile[]> }>();
   let fileIndexFailed = $state(false), fileRetry = $state(0);
   function retryFiles() { fileRetry++; }
   let executionOpen = $state<Record<string, boolean>>({});
-  let selection = $state<any>(null), state = $state('idle'), model = $state(''), effort = $state('medium');
+  let selection = $state<any>(null), model = $state(''), effort = $state('medium');
   let savedPermissionMode = $state('ask_always');
-  let drafts = $state<Record<string, Draft>>({});
+  let sessions = $state<Record<string, Session>>({});
+  const session = $derived(sessions[chatId]);
+  const events = $derived(session?.events ?? []);
+  const state = $derived(session?.state ?? 'idle');
+  const draft = $derived(session?.draft);
   let refreshing = $state(false);
   let teamRefreshPending = false;
   let skillSyncRequest = $state.raw<AbortController>();
@@ -156,7 +161,7 @@
   const switching = $derived(connectorUpdate.phase === 'installing' || verifyingUpdate);
   let minimized = $state(false), resizingPanel = $state(false);
   let openingChat = $state(''), creatingChat = $state(false);
-  let awayFromLatest = $state(false);
+  const awayFromLatest = $derived(draft?.readTop !== undefined);
   let attachmentInput = $state<HTMLInputElement>();
   let draftAttachments = $state<HTMLDivElement>();
   let promptInput = $state<ReturnType<typeof DoubaoEditor>>();
@@ -184,7 +189,6 @@
   let viewGeneration = 0, socketGeneration = 0, executorProtocol = 0;
   let pagedReads = 0, executorReceiptLookup = 0, receiptLookup: { id: string; socket: WebSocket } | undefined;
   let syncRun: SyncRun | undefined, cachePairing: string | undefined, accountScope: string | undefined;
-  const eventCache = new Map<string, EventStream>();
   const nativeInitId = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
   let nativeSender: { source: MessageEventSource | null; origin: string } | undefined;
   const snapshots = new Map<string, { resolve: (s: any) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
@@ -211,11 +215,10 @@
   const waitingElsewhere = $derived(chats.filter(chat => chat.id !== chatId && chat.state?.startsWith('waiting_')));
   const anyBusy = $derived(busy || chats.some(chat => activeStates.includes(chat.state)));
   const chatTitle = $derived(chats.find(c => c.id === chatId)?.title || '新对话');
-  const draft = $derived(drafts[chatId]);
   const activeRequestId = $derived(busy ? events.findLast(event => event.kind === 'user')?.requestId : undefined);
   const addingFiles = $derived(!!draft?.addingFiles);
   const sending = $derived(!!draft?.sending);
-  const pendingInput = $derived(Object.values(drafts).some(value => value.sending || value.addingFiles));
+  const pendingInput = $derived(Object.values(sessions).some(({ draft }) => draft.sending || draft.addingFiles));
   const stopping = $derived(!!activeRequestId && draft?.stopping === activeRequestId);
   const sendingPermission = $derived(draft?.permission || '');
   // The user bubble already shows this message during preparation. Keep the
@@ -438,15 +441,12 @@
 
   // A reconnect keeps local drafts. A different account or pairing cannot.
   function clearChats() {
-    eventCache.clear();
     accountScope = undefined;
     chats = [];
-    events = [];
-    drafts = {};
+    sessions = {};
     fileIndex = undefined;
     executionOpen = {};
     chatId = '';
-    state = 'idle';
   }
 
   function blockChangedAccount(e: any) {
@@ -467,90 +467,16 @@
     void showView('settings', false);
     return true;
   }
-  function historyWithEvents(chat: any, stream: EventStream, includeSameSeq = false) {
-    const seq = stream.events.length, listedSeq = chat.seq ?? 0;
-    const lastAt = stream.events.at(-1)?.at ?? 0;
-    if (chat.seq == null && (lastAt < chat.updatedAt || lastAt === chat.updatedAt && !includeSameSeq && stream.state !== chat.state)) return chat;
-    if (seq < listedSeq || seq === listedSeq && (!includeSameSeq || stream.state === chat.state)) return chat;
-    const first = stream.events[0];
-    return {
-      ...chat, seq, state: stream.state,
-      title: !chat.renamed && first?.kind === 'user' ? first.data.text.trim().slice(0, 36) || chat.title : chat.title,
-      updatedAt: stream.events.at(-1)?.at ?? chat.updatedAt,
-      latestOutcome: latestTurnOutcome(stream.events, stream.state),
-    };
-  }
-
-  function mergeHistory(rows: any[]) {
-    const merged = new Map(chats.map(chat => [chat.id, chat]));
-    for (const row of rows) {
-      const previous = merged.get(row.id);
-      if (previous && (row.seq != null && previous.seq != null
-        ? row.seq < previous.seq
-        : row.updatedAt < previous.updatedAt)) continue;
-      const stream = eventCache.get(row.id);
-      merged.set(row.id, stream ? historyWithEvents(row, stream) : row);
-    }
-    chats = [...merged.values()];
-  }
 
   async function refreshHistory() {
     const valid = connectionGuard();
     const rows = await api('/chats', undefined, AbortSignal.timeout(syncReadTimeout));
     if (!valid()) return;
-    mergeHistory(rows);
+    chats = mergeHistory(chats, rows, sessions);
     const current = rows.find((chat: any) => chat.id === chatId);
-    if (socket && connected && !syncRun && current?.seq > (eventCache.get(chatId)?.events.length ?? 0)) {
+    if (socket && connected && !syncRun && current?.seq > events.length) {
       synchronizeEvents(socket);
     }
-  }
-
-  function eventState(event: any) {
-    if (event.kind === 'user') return 'connecting';
-    if (event.kind === 'started') return 'running';
-    if (event.kind === 'permission') return 'waiting_permission';
-    if (event.kind === 'question') return 'waiting_input';
-    if (event.kind === 'finished' || event.kind === 'state') return event.data.state;
-  }
-
-  function rememberEvents(id: string, incoming: any[], snapshot?: ReadSnapshot) {
-    let stream = eventCache.get(id);
-    if (!stream) {
-      stream = { events: [], pending: new Map(), state: 'idle', stateSeq: 0 };
-      eventCache.set(id, stream);
-    }
-    for (const event of incoming) {
-      if (Number.isSafeInteger(event?.seq) && event.seq > stream.events.length && !stream.pending.has(event.seq)) {
-        stream.pending.set(event.seq, event);
-      }
-    }
-    // Live events can arrive while a read is in flight. Only expose the gap-free prefix.
-    const previousState = stream.state, added = [];
-    for (let seq = stream.events.length + 1; stream.pending.has(seq); seq++) {
-      const event = stream.pending.get(seq);
-      stream.pending.delete(seq);
-      added.push(event);
-      const next = eventState(event);
-      if (next !== undefined) { stream.state = next; stream.stateSeq = seq; }
-    }
-    if (added.length) {
-      stream.events = stream.events.concat(added);
-      if (drafts[id]) settleDraft(drafts[id], added);
-    }
-    if (snapshot && snapshot.seq >= stream.stateSeq && snapshot.seq <= stream.events.length) {
-      stream.state = snapshot.state;
-      stream.stateSeq = snapshot.seq;
-    }
-    const index = chats.findIndex(chat => chat.id === id);
-    if (index !== -1 && (added.length || previousState !== stream.state)) {
-      chats[index] = historyWithEvents(chats[index], stream, true);
-    }
-    return stream;
-  }
-
-  function showEvents(stream: EventStream) {
-    events = stream.events;
-    state = stream.state;
   }
 
   // File cards and image dimensions settle independently of chat events.
@@ -573,10 +499,9 @@
       // A scroll event from our last follow can arrive after a larger layout
       // has committed. A growing gap alone is not a reader scrolling up.
       const { scrollTop, scrollHeight, clientHeight } = messagesElement;
-      if (scrollHeight - scrollTop - clientHeight <= 4) awayFromLatest = false;
-      else if (scrollTop < lastScrollTop) awayFromLatest = true;
+      const reading = scrollHeight - scrollTop - clientHeight > 4 && (awayFromLatest || scrollTop < lastScrollTop);
+      if (draft) draft.readTop = reading ? scrollTop : undefined;
       lastScrollTop = scrollTop;
-      if (drafts[chatId]) drafts[chatId].readTop = awayFromLatest ? scrollTop : undefined;
     }
   }
 
@@ -623,25 +548,19 @@
     try {
       const chat = await api('/chats/' + id, undefined, AbortSignal.timeout(syncReadTimeout));
       if (!isCurrent()) return false;
-      const stream = rememberEvents(id, chat.events, chat);
+      const opened = rememberEvents(sessions, chats, id, chat.events, chat);
       for (const key of Object.keys(executionOpen)) {
         if (key.startsWith(id + '/') && key.endsWith('/done')) delete executionOpen[key];
       }
       chatId = id;
       registerChatView();
-      drafts[id] ??= { prompt: '', attachments: [] };
-      drafts[id].answers ??= new Map();
-      if (chat.historyOnly || stream.events.some(e => e.kind === 'finished' && e.data.historyOnly)) drafts[id].historyOnly = true;
-      awayFromLatest = drafts[id].readTop !== undefined;
+      if (chat.historyOnly) opened.draft.historyOnly = true;
       lastScrollTop = 0;
-      if (drafts[id].issue) {
-        error = drafts[id].issue!;
-        delete drafts[id].issue;
+      if (opened.draft.issue) {
+        error = opened.draft.issue;
+        delete opened.draft.issue;
       }
-      showEvents(stream);
-      if (stream.pending.size || stream.events.length < Math.max(chat.seq ?? 0, chats.find(row => row.id === id)?.seq ?? 0)) {
-        synchronization = 'syncing';
-      }
+      if (needsRecovery(opened, chat.seq, chats.find(row => row.id === id)?.seq)) synchronization = 'syncing';
       const availableModel = capabilities.models.find((item: any) => item.id === chat.model);
       if (availableModel) {
         changeModel(availableModel.id);
@@ -670,9 +589,9 @@
       if (!await openChat(id)) return;
       await showView('chat');
       if (chatId !== id || !messagesElement) return;
-      if (drafts[id].readTop === undefined) await scrollToLatest();
+      if (draft.readTop === undefined) await scrollToLatest();
       else {
-        messagesElement.scrollTop = drafts[id].readTop!;
+        messagesElement.scrollTop = draft.readTop;
         lastScrollTop = messagesElement.scrollTop;
       }
     } catch (e) { fail(e); }
@@ -682,7 +601,7 @@
     const valid = connectionGuard();
     const chat = await api('/chats', {}, AbortSignal.timeout(syncReadTimeout));
     if (!valid()) return false;
-    mergeHistory([chat]);
+    chats = mergeHistory(chats, [chat], sessions);
     return openChat(chat.id);
   }
 
@@ -691,12 +610,12 @@
     creatingChat = true;
     error = '';
     try {
-      const owner = drafts[chatId];
+      const owner = draft;
       const carry = !recovery && owner?.historyOnly && hasInput(owner);
       if (carry && (owner.addingFiles || owner.sending)) return;
-      const reuse = !recovery && !owner?.historyOnly && chatId && !busy && !events.length && !hasInput(drafts[chatId]) && !chats.find(c => c.id === chatId)?.renamed;
+      const reuse = !recovery && !owner?.historyOnly && chatId && !busy && !events.length && !hasInput(owner) && !chats.find(c => c.id === chatId)?.renamed;
       if (reuse) {
-        drafts[chatId] = { prompt:'', attachments:[], answers:new Map() };
+        session.draft = blankDraft();
         savedPermissionMode = initialPermission();
       }
       if (reuse || await createChat()) {
@@ -704,10 +623,10 @@
         // permissions, resend automatically or overwrite another draft.
         if (recovery || carry) {
           const source = recovery || owner;
-          const target = drafts[chatId];
+          const target = draft;
           if (!target || target === owner || hasInput(target)) return;
           restoreInput(target, source);
-          drafts[chatId] = { ...target };
+          session.draft = { ...target };
           if (recovery) delete owner.rejected?.[recovery.requestId];
           else clearInput(owner);
         }
@@ -718,14 +637,6 @@
       if (e?.code === 'history_full') drawer = true;
       fail(e);
     } finally { creatingChat = false; }
-  }
-
-  function receive(event: any, id: string) {
-    const previousSeq = eventCache.get(id)?.events.length ?? 0;
-    const stream = rememberEvents(id, [event]);
-    if (id !== chatId) return;
-    if (stream.events.length !== previousSeq) showEvents(stream);
-    if (socket && connected && !syncRun && stream.pending.size) synchronizeEvents(socket);
   }
 
   function stopSynchronization() {
@@ -751,7 +662,7 @@
       run.request = request;
       const timeout = setTimeout(() => request.abort(), syncReadTimeout);
       run.timer = timeout;
-      const cursor = eventCache.get(id)?.events.length ?? 0;
+      const cursor = events.length;
       try {
         const [rows, replay] = await Promise.all([
           api('/chats', undefined, request.signal),
@@ -760,12 +671,10 @@
         if (!isCurrent()) return;
         if (request.signal.aborted || id && (!Array.isArray(replay?.events) || !Number.isSafeInteger(replay.seq)
           || replay.seq < cursor || typeof replay.state !== 'string')) throw Error('Incomplete event recovery');
-        mergeHistory(rows);
+        chats = mergeHistory(chats, rows, sessions);
         if (id) {
-          const stream = rememberEvents(id, replay.events, replay);
-          showEvents(stream);
-          const listedSeq = chats.find(chat => chat.id === id)?.seq ?? 0;
-          if (stream.pending.size || stream.events.length < Math.max(replay.seq, listedSeq)) {
+          const recovered = rememberEvents(sessions, chats, id, replay.events, replay);
+          if (needsRecovery(recovered, replay.seq, chats.find(chat => chat.id === id)?.seq)) {
             throw Error('Incomplete event recovery');
           }
         }
@@ -831,9 +740,10 @@
           return;
         } else if (message.type === 'event') {
           if (message.event.kind === 'finished') sendNative({type:'release-page', chatId:message.chatId, requestId:message.event.requestId});
-          receive(message.event, message.chatId);
+          const updated = rememberEvents(sessions, chats, message.chatId, [message.event]);
+          if (message.chatId === chatId && !syncRun && updated.pending.size) synchronizeEvents(ws);
           if (message.summary?.id === message.chatId && message.summary.seq === message.event.seq) {
-            mergeHistory([message.summary]);
+            chats = mergeHistory(chats, [message.summary], sessions);
           }
           ws.send(JSON.stringify({ type: 'received', chatId: message.chatId, seq: message.event.seq }));
         } else if (message.type === 'canvas_call' || message.type === 'revoke_request') {
@@ -1564,12 +1474,7 @@
   }
 
   function changePermissionMode(value: string) {
-    const currentDraft = drafts[chatId];
-    if (currentDraft) currentDraft.permissionMode = value;
-  }
-
-  function hasInput(value?: Draft) {
-    return !!(value?.prompt || value?.skill || value?.attachments.length || value?.addingFiles || value?.sending || value?.composing);
+    if (draft) draft.permissionMode = value;
   }
 
   function toggleSelection() {
@@ -1582,156 +1487,89 @@
     promptInput?.focus();
   }
 
-  function matchesDraft(value: Draft, attempt: Attempt) {
-    return value.prompt === attempt.prompt && (value.skill || '') === (attempt.skill || '') &&
-      (!value.skill || (value.skillOffset || 0) === (attempt.skillOffset || 0)) &&
-      !!value.detached === attempt.detached && value.attachments.length === attempt.attachments.length &&
-      value.attachments.every((file, index) => file.id === attempt.attachments[index].id);
-  }
-
-  function clearInput(value: Draft) {
-    value.prompt = '';
-    value.skill = '';
-    value.attachments = [];
-    delete value.skillOffset;
-    delete value.detached;
-    delete value.retry;
-  }
-
-  function restoreInput(value: Draft, source: Draft | Attempt) {
-    value.prompt = source.prompt;
-    value.skill = source.skill;
-    value.skillOffset = source.skillOffset;
-    value.detached = source.detached;
-    value.attachments = [...source.attachments];
-  }
-
-  // A start frees the editor but does not establish acceptance. Retain only
-  // this turn's inputs until a definitive result or an ambiguous disconnect.
-  function settleDraft(value: Draft, changes: any[]) {
-    for (const event of changes) {
-      if (event.kind === 'finished' && event.data.historyOnly) value.historyOnly = true;
-      const attempt = value.attempt || value.submitted;
-      if (!attempt || event.requestId !== attempt.requestId) continue;
-      delete value.sending;
-      if (event.kind === 'started' && value.attempt) {
-        if (matchesDraft(value, attempt)) clearInput(value);
-        value.submitted = attempt;
-        delete value.attempt;
-      }
-      if (event.kind !== 'finished') continue;
-      const failed = event.data.rejected === true || event.data.historyOnly === true ||
-        (!value.submitted && event.data.state === 'failed');
-      if (failed) {
-        if (!hasInput(value) || !value.submitted && matchesDraft(value, attempt)) {
-          restoreInput(value, attempt);
-          value.retry = attempt;
-          value.restored = [...(value.restored || []), attempt.requestId];
-        } else {
-          // A newer draft, file read or IME composition owns the editor.
-          value.rejected = { ...value.rejected, [attempt.requestId]: attempt };
-        }
-      }
-      delete value.attempt;
-      delete value.submitted;
-    }
-  }
-
-  // The connector journals the request before acknowledging a turn. If its
-  // response was lost, find that turn before considering another submission.
-  async function findSubmission(id: string, value: Draft, pairing: string) {
-    const requestId = value.attempt?.requestId;
-    if (!requestId) return true;
-    const chat = await api('/chats/' + id, undefined, AbortSignal.timeout(syncReadTimeout));
-    if (pairing !== token || drafts[id] !== value || value.attempt?.requestId !== requestId) return true;
-    if (!Array.isArray(chat?.events)) throw Error('暂时无法确认发送结果。');
-    const stream = rememberEvents(id, chat.events, chat);
-    settleDraft(value, stream.events);
-    if (chatId === id) showEvents(stream);
-    if (chat.requests?.[requestId] || stream.events.some(event => event.requestId === requestId)) return true;
-    // An incomplete or stale read cannot prove a request was not accepted.
-    if (!chat.requests || !Number.isSafeInteger(chat.seq) || stream.pending.size || chat.seq !== stream.events.length ||
-        chat.seq < (chats.find(row => row.id === id)?.seq || 0)) throw Error('暂时无法确认发送结果。');
-    return false;
-  }
-
   async function submit(confirmTarget?: string) {
-    if (!canSend || drafts[chatId]?.historyOnly) return;
-    const targetId = chatId, currentDraft = drafts[targetId];
-    const endpoint = socketGeneration, pairing = token;
-    const text = currentDraft.prompt, files = [...currentDraft.attachments];
-    const detached = !!currentDraft.detached;
-    delete currentDraft.targetWarning;
-    delete currentDraft.selectionFailed;
-    const choice = { model, effort, skill, skillOffset: skill ? currentDraft.skillOffset : undefined, permissionMode: currentDraft.permissionMode ?? savedPermissionMode,
+    if (!canSend) return;
+    const targetId = chatId, owner = draft, pairing = token, endpoint = socketGeneration;
+    const ownsDraft = () => pairing === token && sessions[targetId]?.draft === owner;
+    const input = { prompt: owner.prompt, attachments: [...owner.attachments], skill, skillOffset: skill ? owner.skillOffset : undefined };
+    const detached = !!owner.detached;
+    delete owner.targetWarning;
+    delete owner.selectionFailed;
+    const choice = { model, effort, permissionMode,
       minimumSkillVersion: skill ? teamConfig?.minimumSkillVersion : undefined,
       expectedSkillSource: skill && capabilities?.team?.nativeUpdates ? capabilities.team.packages[0]?.source : undefined,
       expectedTeamVersion: skill ? teamVersion : undefined,
       expectedSkillHash: skill ? selectedSkill?.packageHash : undefined };
-    const submission = currentDraft.sending = Symbol();
+    // An HTTP failure may arrive after the turn has already been recorded.
+    async function findSubmission(requestId: string) {
+      const chat = await api('/chats/' + targetId, undefined, AbortSignal.timeout(syncReadTimeout));
+      if (!ownsDraft() || owner.attempt?.requestId !== requestId) return true;
+      if (!Array.isArray(chat?.events)) throw Error('暂时无法确认发送结果。');
+      const recovered = rememberEvents(sessions, chats, targetId, chat.events, chat);
+      return hasSubmission(recovered, chat, requestId, chats.find(row => row.id === targetId)?.seq);
+    }
+
+    const submission = owner.sending = Symbol();
     error = '';
     try {
-      const previous = currentDraft.attempt;
-      if (previous && await findSubmission(targetId, currentDraft, pairing)) return;
+      const previous = owner.attempt;
+      if (previous && await findSubmission(previous.requestId)) return;
       if (detached && !capabilities?.detachedSelection) throw Error('连接已变化，请重新选择本条消息的选区。');
-      const sameAttempt = previous && matchesDraft(currentDraft, previous);
+      const sameAttempt = previous && matchesDraft(owner, previous);
       const requestId = sameAttempt ? previous.requestId : makeId();
-      const captured = await snapshot(remainingInputBytes(files), requestId, targetId, detached).catch(e => {
-        currentDraft.selectionFailed = true;
+      const captured = await snapshot(remainingInputBytes(input.attachments), requestId, targetId, detached).catch(e => {
+        owner.selectionFailed = true;
         throw e;
       });
-      if (!synchronized || endpoint !== socketGeneration || pairing !== token || drafts[targetId] !== currentDraft) {
+      if (!synchronized || endpoint !== socketGeneration || !ownsDraft()) {
         throw Error('消息未发送。请等连接和同步完成后再试。');
       }
-      const retry = currentDraft.retry || (sameAttempt && previous);
+      const retry = owner.retry || (sameAttempt && previous);
+      const unchanged = retry && matchesDraft(owner, retry);
       const target = JSON.stringify([captured.fileKey, captured.pageId]);
-      if (retry && !detached && matchesDraft(currentDraft, retry) && confirmTarget !== target &&
+      if (unchanged && !detached && confirmTarget !== target &&
           (retry.pageId !== captured.pageId || retry.fileKey !== captured.fileKey)) {
-        currentDraft.targetWarning = { message: '发送位置已切换到「' + captured.pageName + '」。', token: target };
-        if (chatId === targetId) error = currentDraft.targetWarning.message;
-        else currentDraft.issue = currentDraft.targetWarning.message;
+        owner.targetWarning = { message: '发送位置已切换到「' + captured.pageName + '」。', token: target };
+        if (chatId === targetId) error = owner.targetWarning.message;
+        else owner.issue = owner.targetWarning.message;
         return;
       }
-      currentDraft.attempt = { requestId, prompt:text, skill:choice.skill, skillOffset:choice.skillOffset, attachments:files,
-        pageId:captured.pageId, fileKey:captured.fileKey, detached };
-      delete currentDraft.retry;
+      owner.attempt = { ...input, requestId, pageId: captured.pageId, fileKey: captured.fileKey, detached };
+      delete owner.retry;
       // Follow an explicit new turn, never a delayed HTTP acknowledgement.
-      delete currentDraft.readTop;
-      if (chatId === targetId) {
-        awayFromLatest = false;
-        void scrollToLatest();
-      }
+      delete owner.readTop;
+      if (chatId === targetId) void scrollToLatest();
       try {
         await api(`/chats/${targetId}/turn`, { requestId,
-          ...(retry && retry.requestId !== requestId && matchesDraft(currentDraft, retry) ? { retryOf:retry.requestId } : {}),
-          panelId: nativeInitId, prompt: text, selection: captured, attachments: files,
+          ...(unchanged && retry.requestId !== requestId ? { retryOf: retry.requestId } : {}),
+          panelId: nativeInitId, selection: captured, ...input,
           ...(typeof confirmTarget==='string' && confirmTarget !== target ? {confirmTarget}:{}), ...choice },
-          AbortSignal.timeout(60_000), !!choice.skill && capabilities?.teamSkillProtocol === 1);
+          AbortSignal.timeout(60_000), !!input.skill && capabilities?.teamSkillProtocol === 1);
       } catch (e: any) {
-        if (currentDraft.attempt?.requestId !== requestId || pairing !== token || drafts[targetId] !== currentDraft) return;
+        if (owner.attempt?.requestId !== requestId || !ownsDraft()) return;
         if (e?.network || e?.status >= 500) {
-          if (await findSubmission(targetId, currentDraft, pairing)) return;
+          if (await findSubmission(requestId)) return;
           throw Error('消息未发送，草稿已保留。');
         }
-        delete currentDraft.attempt;
+        delete owner.attempt;
         throw e;
       }
       try { await refreshHistory(); }
       catch { if (socket && connected && !syncRun) synchronizeEvents(socket); }
     } catch (e: any) {
       if (pairing === token && endpoint === socketGeneration && blockChangedAccount(e)) return;
-      if (e?.historyOnly && drafts[targetId] === currentDraft) currentDraft.historyOnly = true;
-      if (chatId === targetId && pairing === token) {
+      if (!ownsDraft()) return;
+      if (e?.historyOnly) owner.historyOnly = true;
+      if (chatId === targetId) {
         if (typeof e?.confirmTarget === 'string') {
-          currentDraft.targetWarning = { message:e.message, token:e.confirmTarget };
+          owner.targetWarning = { message:e.message, token:e.confirmTarget };
         }
         if (e?.status === 429 || e?.code === 'history_full') drawer = true;
         fail(e);
         if (socket && connected && !syncRun) synchronizeEvents(socket);
-      }
-      else if (drafts[targetId] === currentDraft && pairing === token) currentDraft.issue = e.message;
+      } else owner.issue = e.message;
     } finally {
-      if (currentDraft.sending === submission) delete currentDraft.sending;
+      if (owner.sending === submission) delete owner.sending;
     }
   }
 
@@ -1769,24 +1607,24 @@
   }
 
   async function cancel() {
-    const targetId = chatId, requestId = activeRequestId, owner = drafts[targetId];
+    const targetId = chatId, requestId = activeRequestId, owner = draft;
     if (!requestId || !owner || owner.stopping === requestId) return;
     owner.stopping = requestId;
     try { await api(`/chats/${targetId}/cancel`, { requestId }); }
     catch (e) {
-      if (drafts[chatId] === owner && activeRequestId === requestId) fail(e);
+      if (draft === owner && activeRequestId === requestId) fail(e);
     } finally {
       if (owner.stopping === requestId) delete owner.stopping;
     }
   }
 
   async function permission(id: string, optionId: string) {
-    const targetId = chatId, owner = drafts[targetId], requestId = activeRequestId;
+    const targetId = chatId, owner = draft, requestId = activeRequestId;
     if (!owner || owner.permission) return;
     owner.permission = id;
     try { await api(`/chats/${targetId}/permission`, { id, optionId }); return true; }
     catch (e) {
-      if (drafts[chatId] === owner && requestId === activeRequestId) fail(e);
+      if (draft === owner && requestId === activeRequestId) fail(e);
       return false;
     } finally { if (owner.permission === id) delete owner.permission; }
   }
@@ -2055,7 +1893,7 @@
 
   function disconnect() {
     if (anyBusy || updating || pendingInput || creatingChat || openingChat) return;
-    if (!confirmDiscard && Object.values(drafts).some(hasInput)) {
+    if (!confirmDiscard && Object.values(sessions).some(({ draft }) => hasInput(draft))) {
       confirmDiscard = true;
       return;
     }
@@ -2084,7 +1922,7 @@
 
   const historyGroups = $derived.by(() => {
     const today = new Date().setHours(0,0,0,0);
-    const sorted = chats.filter(c => c.seq || c.renamed || c.title !== '新对话' || hasInput(drafts[c.id]))
+    const sorted = chats.filter(c => c.seq || c.renamed || c.title !== '新对话' || hasInput(sessions[c.id]?.draft))
       .sort((a,b) => b.updatedAt - a.updatedAt);
     const other = sorted.filter(c => !activeStates.includes(c.state));
     return [
@@ -2565,7 +2403,7 @@
             {#if drawer && renaming===chat.id}
               {@render titleInput(chat.id,chat.title)}
             {:else}
-              {@const unsent = !chat.seq && !chat.renamed && drafts[chat.id]}
+              {@const unsent = !chat.seq && !chat.renamed && sessions[chat.id]?.draft}
               {@const title = unsent && (unsent.prompt.trim() || unsent.attachments[0]?.name || skills.find(s => s.name === unsent.skill)?.displayName) || chat.title}
               <button type="button" class="vd-drawer-item-main" data-chat-id={chat.id} disabled={!connected || !!openingChat} onclick={() => selectChat(chat.id)}>
                 <span class="vd-drawer-item-title" title={title}>{title}</span>
