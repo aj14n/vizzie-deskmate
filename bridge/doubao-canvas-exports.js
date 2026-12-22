@@ -2,8 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { EXPORT_FORMATS, EXPORT_CHUNK_BYTES, MAX_EXPORT_BYTES } from './doubao-operation-contract.js';
-import { assetBytes } from './doubao-assets.js';
-const reservations = new WeakMap();
+import { readStoredAsset, reserveAssetBytes } from './doubao-assets.js';
 
 // One sequential transfer per canvas call. No paths or filenames supplied by the model.
 export class CanvasExports {
@@ -41,9 +40,7 @@ export class CanvasExports {
       const handle=await fs.open(temporary,'wx',0o600);
       this.pending={index,total,nodeId,format,temporary,handle,offset:0,hash:createHash('sha256')};
       this.check();
-      const used=Object.values(this.chat.assets||{}).reduce((n,a)=>n+a.bytes,0)+(reservations.get(this.chat)||0);
-      if(used+total>256*1024*1024)throw Error('此会话附件超过 256 MB，请新建会话。');
-      reservations.set(this.chat,(reservations.get(this.chat)||0)+total);this.pending.reserved=true;
+      this.pending.release = reserveAssetBytes(this.chat, total);
     }
     const p=this.pending;
     if(index!==p.index||total!==p.total||nodeId!==p.nodeId||format!==p.format||offset!==p.offset)throw Error('导出文件分块顺序或身份不一致。');
@@ -60,13 +57,13 @@ export class CanvasExports {
     this.check();
     const id=p.hash.digest('hex'),[mimeType,ext]=EXPORT_FORMATS[format];
     let existing;
-    if(this.chat.assets?.[id])try{existing=(await assetBytes(this.chat,id)).asset;}catch{/* Replace a changed or missing retained file. */}
+    if(this.chat.assets?.[id])try{existing=(await readStoredAsset(this.chat,id)).asset;}catch{/* Replace a changed or missing retained file. */}
     this.check();
     const file=existing?.path??path.join(this.chat.cwd,'assets',id+'-'+randomUUID()+ext);
     if(existing)await fs.rm(p.temporary,{force:true});
     else {await fs.rename(p.temporary,file);p.temporary=file;}
     this.check();
-    reservations.set(this.chat,(reservations.get(this.chat)||0)-p.total);p.reserved=false;
+    p.release();
     this.pending=null;
     const asset={id,name:'Figma-'+nodeId.replace(/[^\w-]/g,'-')+ext,mimeType,bytes:total,path:file,exported:true};
     this.chat.assets||={};this.chat.assets[id]=asset;this.files.set(index,asset);
@@ -75,7 +72,7 @@ export class CanvasExports {
   async discard(){
     const p=this.pending;this.pending=null;
     if(p){
-      if(p.reserved)reservations.set(this.chat,(reservations.get(this.chat)||0)-p.total);
+      p.release?.();
       await p.handle?.close().catch(()=>{});await fs.rm(p.temporary,{force:true}).catch(()=>{});
     }
   }

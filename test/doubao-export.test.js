@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { exportSettings, exportFile } from '../src/doubao-export.js';
 import { CanvasExports } from '../bridge/doubao-canvas-exports.js';
 import { EXPORT_CHUNK_BYTES, MAX_EXPORT_BYTES } from '../bridge/doubao-operation-contract.js';
-import { assetBytes } from '../bridge/doubao-assets.js';
+import { assetBytes, saveReplyAsset } from '../bridge/doubao-assets.js';
 import { doubaoReplies } from '../bridge/doubao-reply.js';
 
 const node={id:'1:3',width:3000,height:2000};
@@ -98,6 +98,7 @@ test('concurrent transfers reserve the conversation quota and release it on canc
   const first=Buffer.alloc(EXPORT_CHUNK_BYTES,65);first.write('%PDF-1.7');
   await transfer.receive(message(first,0,MAX_EXPORT_BYTES));
   await assert.rejects(other.receive(message(first,0,MAX_EXPORT_BYTES)),/256 MB/);
+  await assert.rejects(saveReplyAsset(chat,'brief.txt',Buffer.from('sample')),/256 MB/);
   await transfer.close();
   await other.receive(message(first,0,MAX_EXPORT_BYTES));
 });

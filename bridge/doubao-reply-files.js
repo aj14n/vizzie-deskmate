@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { assetBytes, readFlags, readBoundedAsset } from './doubao-assets.js';
+import { hasStoredAsset, readStoredAsset, readFlags, readBoundedAsset, saveReplyAsset } from './doubao-assets.js';
 import { MAX_EXPORT_BYTES } from './doubao-operation-contract.js';
 import { doubaoReplies } from './doubao-reply.js';
 import { validId } from './doubao-store.js';
@@ -35,6 +35,7 @@ function* referencesFor(chat, turn, latest) {
     if (paths.has(key)) continue;
     paths.add(key);
     const recorded = records.get(index + 1);
+    if (recorded?.retainedPath && recorded.retainedPath !== reference.path) continue;
     if (saved && !recorded || !saved && latest && latest.get(key) !== turn.requestId) continue;
     yield { index, reference, recorded };
   }
@@ -68,8 +69,10 @@ async function openReplyFile(chat, workspace, requestId, { reference, index, rec
     const entry = await fs.lstat(target);
     if (!info.isFile() || info.nlink !== 1 || !info.size || info.size > MAX_EXPORT_BYTES || !entry.isFile()
       || info.dev !== entry.dev || info.ino !== entry.ino || await fs.realpath(target) !== target) return null;
+    // Explicit files are captured before their position in the final reply is known.
+    const position = recorded?.retainedPath && reference.published ? 0 : index;
     const id = digest(JSON.stringify([
-      chat.id, requestId, index, relative, info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs,
+      chat.id, requestId, position, relative, info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs,
     ]));
     if (recorded && recorded.id !== id) return null;
     const file = { id, name, bytes: info.size, reference: index + 1 };
@@ -83,32 +86,57 @@ async function openReplyFile(chat, workspace, requestId, { reference, index, rec
   }
 }
 
+// Keep the original identity when retention fails, so a later edit cannot be
+// served in its place. An explicit publication must succeed before acknowledging it.
+async function capture(chat, opened, reference, required) {
+  try {
+    const bytes = await readBoundedAsset(opened.handle, opened.info, MAX_EXPORT_BYTES);
+    if (!bytes) return null;
+    try {
+      const asset = await saveReplyAsset(chat, reference.name, bytes);
+      return { ...opened.file, digest: asset.id, retainedPath: reference.path };
+    } catch (error) {
+      if (required) throw error;
+      return { ...opened.file, digest: digest(bytes) };
+    }
+  } finally {
+    await opened.handle.close();
+  }
+}
+
 export async function verifyReplyFile(root, chat, requestId, file) {
   if (typeof file !== 'string' || !file || file.length > 4096) throw Error('请提供成品文件路径。');
   const absolute = path.resolve(chat.cwd, file);
   const reference = { name: path.basename(absolute), path: absolute };
   const directory = reference.name.length <= 160 && await replyWorkspace(root, chat);
   const opened = directory && await openReplyFile(chat, directory, requestId, { reference, index: 0 });
-  if (!opened) throw Error('请提供本会话工作目录内有效的成品文件，单个文件不超过 64 MB。');
-  await opened.handle.close();
-  return reference;
+  const version = opened && await capture(chat, opened, reference, true);
+  if (!version) throw Error('请提供本会话工作目录内有效的成品文件，单个文件不超过 64 MB。');
+  return { ...reference, version };
 }
 
 export async function recordReplyFiles(root, chat, requestId, terminalState) {
-  const [turn] = candidateTurns(chat.events.filter(event => event.requestId === requestId), terminalState);
+  const events = chat.events.filter(event => event.requestId === requestId);
+  const [turn] = candidateTurns(events, terminalState);
   const directory = turn && await replyWorkspace(root, chat);
   const files = [];
   if (!directory) return files;
+  const published = new Map(events.filter(e => e.kind === 'file').map(e => [e.data.path, e.data.version]));
   for (const candidate of referencesFor(chat, turn)) {
+    // publish_file is acknowledged before the text (and its final ordering)
+    // is complete. Native Path references are confirmed only when the turn ends.
+    const version = published.get(candidate.reference.path);
+    if (version) {
+      files.push({ ...version, reference: candidate.index + 1 });
+      continue;
+    }
     const opened = await openReplyFile(chat, directory, requestId, candidate);
     if (!opened) continue;
     try {
-      const bytes = await readBoundedAsset(opened.handle, opened.info, MAX_EXPORT_BYTES);
-      if (bytes) files.push({ ...opened.file, digest: digest(bytes) });
+      const file = await capture(chat, opened, candidate.reference, false);
+      if (file) files.push(file);
     } catch {
       // A missing or unreadable file does not affect other deliverables.
-    } finally {
-      await opened.handle.close();
     }
   }
   return files;
@@ -123,13 +151,17 @@ export async function listReplyFiles(root, chat) {
   for (const turn of turns) {
     const assets = new Set([...turn.images, ...turn.exports].map(asset => asset.id));
     for (const candidate of referencesFor(chat, turn, latest)) {
-      const opened = await openReplyFile(chat, directory, turn.requestId, candidate);
-      let file = opened?.file;
-      if (opened) await opened.handle.close();
-      else if (await retainedCopy(chat, turn, candidate)) {
-        const { id, name, bytes, reference } = candidate.recorded;
+      const copy = retainedVersion(turn, candidate);
+      let file;
+      if (copy && await hasStoredAsset(chat, copy.digest, copy.bytes)) {
+        const { id, name, bytes, reference } = copy;
         file = { id, name, bytes, reference };
-      } else continue;
+      } else {
+        const opened = await openReplyFile(chat, directory, turn.requestId, candidate);
+        if (!opened) continue;
+        await opened.handle.close();
+        file = opened.file;
+      }
       // Canvas exports and published images use the same content digest as recorded files.
       const digest = candidate.recorded?.digest;
       if (assets.has(digest)) file.assetId = digest;
@@ -140,14 +172,11 @@ export async function listReplyFiles(root, chat) {
 }
 
 // Never substitute a namesake or an image belonging only to another request.
-async function retainedCopy(chat, turn, { reference, recorded }) {
-  if (!reference.published || !recorded?.digest || recorded.name !== reference.name
-    || ![...turn.images, ...turn.exports].some(asset => asset.id === recorded.digest)) return null;
-  try {
-    return (await assetBytes(chat, recorded.digest)).bytes;
-  } catch {
-    return null;
-  }
+function retainedVersion(turn, { reference, recorded }) {
+  if (!recorded?.digest || recorded.name !== reference.name) return null;
+  if (!recorded.retainedPath && !(reference.published &&
+    [...turn.images, ...turn.exports].some(asset => asset.id === recorded.digest))) return null;
+  return recorded;
 }
 
 export async function readReplyFile(root, chat, requestId, id) {
@@ -157,11 +186,13 @@ export async function readReplyFile(root, chat, requestId, id) {
   if (!directory) return null;
   for (const candidate of referencesFor(chat, turn, latestReferences(turns))) {
     if (candidate.recorded && candidate.recorded.id !== id) continue;
-    const opened = await openReplyFile(chat, directory, requestId, candidate);
-    if (!opened) {
-      if (candidate.recorded?.id === id) return retainedCopy(chat, turn, candidate);
-      continue;
+    const copy = retainedVersion(turn, candidate);
+    if (copy) {
+      try { return (await readStoredAsset(chat, copy.digest)).bytes; }
+      catch { /* A matching original may still be available. */ }
     }
+    const opened = await openReplyFile(chat, directory, requestId, candidate);
+    if (!opened) continue;
     const { file, handle, info } = opened;
     try {
       if (file.id !== id) continue;

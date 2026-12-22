@@ -40,16 +40,18 @@ function prepareAsset(bytes, { name = 'image.png', imageOnly = true, mimeType } 
   return { id, bytes, name: String(name).slice(0, 160), mimeType: type };
 }
 
-function checkCapacity(chat, files) {
-  if (!files.length) return;
-  let used = Object.values(chat.assets || {}).reduce((n, asset) => n + asset.bytes, 0);
-  const added = new Set();
-  for (const { id, bytes } of files) {
-    if (chat.assets?.[id] || added.has(id)) continue;
-    used += bytes.length;
-    if (used > MAX_CHAT_BYTES) throw Error('此会话附件超过 256 MB，请新建会话。');
-    added.add(id);
-  }
+// Canvas exports stream in while other files may be published in the same chat.
+const reservations = new WeakMap();
+function checkCapacity(chat, bytes) {
+  if (!bytes) return;
+  const used = Object.values(chat.assets || {}).reduce((n, asset) => n + asset.bytes, 0);
+  if (used + (reservations.get(chat) || 0) + bytes > MAX_CHAT_BYTES) throw Error('此会话附件超过 256 MB，请新建会话。');
+}
+
+export function reserveAssetBytes(chat, bytes) {
+  checkCapacity(chat, bytes);
+  reservations.set(chat, (reservations.get(chat) || 0) + bytes);
+  return () => reservations.set(chat, reservations.get(chat) - bytes);
 }
 
 async function assetFolder(chat, create = false) {
@@ -61,9 +63,14 @@ async function assetFolder(chat, create = false) {
   return folder;
 }
 
-async function storeAsset(chat, { id, name, mimeType, bytes }) {
+async function storeAsset(chat, { id, name, mimeType, bytes, replyOnly }) {
   if (chat.assets?.[id]) {
-    try { return (await assetBytes(chat, id)).asset; }
+    try {
+      const { asset } = await readStoredAsset(chat, id);
+      if (!asset.replyOnly || replyOnly) return asset;
+      // An explicit upload or image publication can reuse the bytes, but owns its metadata.
+      return { id, name, mimeType, bytes: bytes.length, path: asset.path };
+    }
     catch { /* Restore missing or changed content from this upload. */ }
   }
   const extension = path.extname(name);
@@ -79,16 +86,38 @@ async function storeAsset(chat, { id, name, mimeType, bytes }) {
     await fs.rm(temporary, { force: true });
     throw error;
   }
-  return { id, name, mimeType, bytes: bytes.length, path: file };
+  return { id, name, mimeType, bytes: bytes.length, path: file, ...(replyOnly && { replyOnly }) };
+}
+
+// Serialize concurrent publications so the quota and duplicate checks see earlier commits.
+const publishing = new WeakMap();
+async function publishAsset(chat, file) {
+  const write = (publishing.get(chat) || Promise.resolve()).then(async () => {
+    const release = reserveAssetBytes(chat, chat.assets?.[file.id] ? 0 : file.bytes.length);
+    try {
+      const asset = await storeAsset(chat, file);
+      chat.assets ||= {};
+      chat.assets[file.id] = asset;
+      return asset;
+    } finally {
+      release();
+    }
+  });
+  const done = write.catch(() => {});
+  publishing.set(chat, done);
+  try { return await write; }
+  finally { if (publishing.get(chat) === done) publishing.delete(chat); }
 }
 
 export async function saveAsset(chat, bytes, options) {
-  const file = prepareAsset(bytes, options);
-  checkCapacity(chat, [file]);
-  const asset = await storeAsset(chat, file);
-  chat.assets ||= {};
-  chat.assets[file.id] = asset;
-  return asset;
+  return publishAsset(chat, prepareAsset(bytes, options));
+}
+
+// Ordinary downloads are not eligible as prompt attachments or canvas images.
+export async function saveReplyAsset(chat, name, bytes) {
+  if (!bytes?.length || bytes.length > MAX_EXPORT_BYTES) throw Error('请提供本会话工作目录内有效的成品文件，单个文件不超过 64 MB。');
+  const id = createHash('sha256').update(bytes).digest('hex');
+  return publishAsset(chat, { id, name, mimeType: 'application/octet-stream', bytes, replyOnly: true });
 }
 export async function publishImage(chat,file){
   if(typeof file!=='string')throw Error('缺少图片路径。');
@@ -101,12 +130,33 @@ export async function publishImage(chat,file){
   return {...asset,name};
 }
 export async function assetBytes(chat,id){
+  if (chat.assets?.[id]?.replyOnly) throw Error('此会话中未找到图片。');
+  return readStoredAsset(chat,id);
+}
+
+async function storedAsset(chat,id){
   const asset=chat.assets?.[id];if(!asset||!(/^[a-f0-9]{64}$/.test(id)))throw Error('此会话中未找到图片。');
   const folder=await assetFolder(chat);
   const filename=path.basename(asset.path);
   if(asset.path!==path.join(folder,filename)||!filename.startsWith(id)||
       !/^(?:-[a-f0-9-]{36})?\.[a-zA-Z0-9]{1,12}$/.test(filename.slice(id.length)))throw Error('本地附件已变化，请重新上传。');
-  const bytes=await readAssetPath(asset.path,asset.exported?MAX_EXPORT_BYTES:MAX_ASSET_BYTES);
+  return asset;
+}
+
+// The index only needs metadata. Verify the actual bytes when serving a download.
+export async function hasStoredAsset(chat, id, size) {
+  try {
+    const asset = await storedAsset(chat, id);
+    const info = await fs.lstat(asset.path);
+    return info.isFile() && info.size === size && asset.bytes === size;
+  } catch {
+    return false;
+  }
+}
+
+export async function readStoredAsset(chat,id){
+  const asset = await storedAsset(chat,id);
+  const bytes=await readAssetPath(asset.path,asset.exported||asset.replyOnly?MAX_EXPORT_BYTES:MAX_ASSET_BYTES);
   if(!bytes||createHash('sha256').update(bytes).digest('hex')!==id)throw Error('本地附件已变化，请重新上传。');
   return{asset,bytes};
 }
@@ -141,7 +191,9 @@ export function prepareInputs(chat, body) {
     total += bytes.length;
     files.push({ ...prepareAsset(bytes, { name: node.name + '.png' }), nodeId: node.id });
   }
-  checkCapacity(chat, files);
+  const added = new Map();
+  for (const { id, bytes } of files) if (!chat.assets?.[id]) added.set(id, bytes.length);
+  checkCapacity(chat, Array.from(added.values()).reduce((sum, size) => sum + size, 0));
   return files;
 }
 

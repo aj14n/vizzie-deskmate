@@ -2018,8 +2018,8 @@ test('reply file downloads are authorized by completed native text and the chat 
   assert.deepEqual(await (await request(route)).json(), {});
 });
 
-test('a later turn overwriting a file never gives its contents to an earlier deliverable', async t => {
-  const { b, fake, request } = await fixture(t);
+test('native downloads survive same-name edits, removal and a restart without crossing turns', async t => {
+  const { b, fake, request, root, close } = await fixture(t);
   const chat = b.store.get((await (await request('/chats', {})).json()).id);
   const route = `/chats/${chat.id}/files`;
   const readListing = async () => (await request(route)).json();
@@ -2028,11 +2028,11 @@ test('a later turn overwriting a file never gives its contents to an earlier del
     const input = body();
     assert.equal((await request(`/chats/${chat.id}/turn`, input)).status, 202);
     await until(() => fake.pending.has(chat.sessionId) && chat.state === 'running');
-    const file = path.join(chat.cwd, 'report.md');
+    const file = path.join(chat.cwd, 'report.csv');
     await fs.writeFile(file, content);
     fake.emit('notification', { method: 'session/update', params: {
       sessionId: chat.sessionId, update: {
-        sessionUpdate: 'agent_message_chunk', messageId: randomUUID(), content: { type: 'text', text: 'report.md\n\nPath: ' + file },
+        sessionUpdate: 'agent_message_chunk', messageId: randomUUID(), content: { type: 'text', text: 'report.csv\n\nPath: ' + file },
       },
     } });
     const finish = fake.pending.get(chat.sessionId);
@@ -2048,17 +2048,37 @@ test('a later turn overwriting a file never gives its contents to an earlier del
 
   const second = await deliver('Second version');
   const after = await readListing();
-  assert.deepEqual(Object.keys(after), [second]);
-  assert.equal((await request(`${route}/${first}/${entry.id}`)).status, 404);
+  assert.deepEqual(after[first], [entry]);
+  const peer = await (await request('/chats', {})).json();
+  assert.equal((await request(`/chats/${peer.id}/files/${first}/${entry.id}`)).status, 404);
+  assert.equal((await request(`/chats/${chat.id}/assets/${chat.replyFiles[first][0].digest}`)).ok, false);
+  assert.notEqual(after[second][0].id, entry.id);
+  assert.equal(await (await request(`${route}/${first}/${entry.id}`)).text(), 'First version');
+  assert.equal((await request(`${route}/${second}/${entry.id}`)).status, 404);
   assert.equal(await (await request(`${route}/${second}/${after[second][0].id}`)).text(), 'Second version');
   const raw = await (await request(`/chats/${chat.id}`)).json();
   assert.equal(raw.replyFiles, undefined);
 
+  const third = await deliver('Second version');
+  assert.equal(Object.keys(chat.assets).length, 2);
+  const versions = await readListing();
+  assert.equal(versions[third][0].name, 'report.csv');
+  const saved = chat.replyFiles;
   // Histories predating file fingerprints can claim only the latest matching path.
   delete chat.replyFiles;
   const legacy = await readListing();
-  assert.deepEqual(Object.keys(legacy), [second]);
+  assert.deepEqual(Object.keys(legacy), [third]);
   assert.equal((await request(`${route}/${first}/${entry.id}`)).status, 404);
+  chat.replyFiles = saved;
+
+  await fs.unlink(path.join(chat.cwd, 'report.csv'));
+  await close();
+  const restarted = await fixture(t,{root});
+  assert.deepEqual(await (await restarted.request(route)).json(), versions);
+  for (const [turn, [file]] of Object.entries(versions)) {
+    const bytes = await restarted.request(`${route}/${turn}/${file.id}`);
+    assert.equal(await bytes.text(), turn === first ? 'First version' : 'Second version');
+  }
 });
 
 test('publish_file validates and lists the finished artifact without requiring a path in the reply', async t => {
@@ -2077,8 +2097,12 @@ test('publish_file validates and lists the finished artifact without requiring a
   const publish=path=>mcp.callTool({name:'publish_file',arguments:{path}});
   assert.equal((await publish('../outside.bin')).isError,true);
   assert.equal((await publish('credentials.json')).isError,true);
-  assert.equal((await publish(file)).isError,undefined);
+  const published = await publish(file);
+  assert.equal(published.isError, undefined);
+  assert.deepEqual(JSON.parse(published.content[0].text), { name: 'deliverable.bin', path: file });
   assert.equal((await publish('deliverable.bin')).isError,undefined);
+  assert.equal(b.store.get(chat.id).events.filter(event => event.kind === 'file').length, 1);
+  await fs.writeFile(file,Buffer.from([4,3,2,1]));
   assert.deepEqual(await(await request(route+'/files')).json(),{});
   fake.pending.get(sessionId)({stopReason:'end_turn'});
   await until(()=>b.store.get(chat.id).state==='done');
@@ -2086,8 +2110,8 @@ test('publish_file validates and lists the finished artifact without requiring a
   assert.deepEqual(files[input.requestId].map(({name,bytes})=>({name,bytes})),[{name:'deliverable.bin',bytes:4}]);
   const download=route+'/files/'+input.requestId+'/'+files[input.requestId][0].id;
   assert.deepEqual(Buffer.from(await(await request(download)).arrayBuffer()),bytes);
-  await fs.writeFile(file,Buffer.from([1,2,3,4]));
-  assert.equal((await request(download)).status,404);
+  await fs.unlink(file);
+  assert.deepEqual(Buffer.from(await(await request(download)).arrayBuffer()),bytes);
 });
 
 test('bridge shutdown waits for a completed ACP turn to finish recording its result',async t=>{

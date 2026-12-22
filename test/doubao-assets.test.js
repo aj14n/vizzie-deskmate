@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { saveAsset, publishImage, assetBytes, prepareInputs, saveInputs } from '../bridge/doubao-assets.js';
+import { saveReplyAsset, readStoredAsset, saveAsset, publishImage, assetBytes, prepareInputs, saveInputs } from '../bridge/doubao-assets.js';
 
 async function captureInputs(chat, body) {
   return saveInputs(chat, prepareInputs(chat, body));
@@ -54,4 +54,33 @@ test('resubmitting an attachment or preview repairs a missing or changed asset a
   assert.deepEqual(await fs.readFile(repaired.path), png);
   assert.equal((await assetBytes(chat, original.id)).asset.path, repaired.path);
   assert.equal(Object.keys(chat.assets).length, 2);
+});
+
+test('only an explicit upload makes retained reply bytes eligible as input', async t => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-retained-'));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  const chat = { cwd };
+  const [first, second] = await Promise.all(['example.txt', 'copy.csv'].map(name => saveReplyAsset(chat, name, png)));
+  assert.equal(first.path, second.path);
+  assert.equal((await fs.readdir(path.join(cwd, 'assets'))).length, 1);
+  await assert.rejects(assetBytes(chat, first.id));
+  const [uploaded] = (await captureInputs(chat, {
+    attachments: [{ name: 'poster.png', data: png.toString('base64') }], selection: { nodes: [] },
+  })).attachments;
+  assert.equal(uploaded.name, 'poster.png');
+  assert.equal(uploaded.mimeType, 'image/png');
+  assert.equal(uploaded.id, first.id);
+  assert.equal((await assetBytes(chat, first.id)).asset.mimeType, 'image/png');
+  assert.equal(Object.keys(chat.assets).length, 1);
+});
+
+test('file downloads retain the export size allowance and share the per-chat quota', async t => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-large-reply-'));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  const bytes = Buffer.alloc(8 * 1024 * 1024 + 1, 41);
+  const chat = { cwd, assets: { prior: { bytes: 256 * 1024 * 1024 - bytes.length } } };
+  const [first, duplicate] = await Promise.all(['report.bin', 'duplicate.bin'].map(name => saveReplyAsset(chat, name, bytes)));
+  assert.equal(first.id, duplicate.id);
+  assert.deepEqual((await readStoredAsset(chat, first.id)).bytes, bytes);
+  await assert.rejects(saveReplyAsset(chat, 'overflow.txt', Buffer.from('x')), /256 MB/);
 });
