@@ -20,6 +20,7 @@ import { canvasInstructions } from '../bridge/doubao-mcp.js';
 import { CANVAS_PROTOCOL, EXPORT_CHUNK_BYTES } from '../bridge/doubao-operation-contract.js';
 import { CANVAS_CALL_ID_META, mcpConfigFile } from '../bridge/doubao-mcp-connection.js';
 import { saveAsset } from '../bridge/doubao-assets.js';
+import { doubaoReplies } from '../bridge/doubao-reply.js';
 import { DoubaoStore } from '../bridge/doubao-store.js';
 import { acquireMaintenance } from '../scripts/doubao-service.js';
 import { releaseFeed } from '../src/doubao-updates.js';
@@ -3317,4 +3318,208 @@ test('pasted team commands retain every character and cannot bypass enterprise v
   assert.equal((await submit('/other 示例')).state,'running');
   assert.equal(fake.prompts[1].text,'/other 示例');
   assert.equal(discoveries,start+2);
+});
+
+const historyText = (messageId, text, sessionUpdate = 'agent_message_chunk') =>
+  ({ sessionUpdate, messageId, content: { type: 'text', text } });
+const replayTool = (toolCallId, status = 'completed') =>
+  ({ sessionUpdate: 'tool_call', toolCallId, title: 'Design task', kind: 'other', status });
+const failedTool = toolCallId => ({ sessionUpdate: 'tool_call_update', toolCallId, status: 'failed' });
+const emitNative = (process, sessionId, update) =>
+  process.emit('notification', { method: 'session/update', params: { sessionId, update } });
+
+for (const mode of ['no follow-up', 'prewarmed', 'reverse order', 'cold', 'repeated prompt', 'attachment', 'wait for completion']) {
+  test('native history owns the delayed answer across ' + mode, async t => {
+    const prewarm = mode !== 'cold';
+    const { b, request, fake, root, close } = await fixture(t, { prewarm, historyDelays: [5, 10, 25, 50] });
+    const first = 'Give me a name and a tagline.', second = mode === 'attachment' ? '' : mode === 'repeated prompt' ? first : '9 + 4?';
+    const draft = 'Draft in progress', result = 'Bright Day\nMorning starts here';
+    const incomplete = [historyText('user-a', first, 'user_message_chunk'), replayTool('work', 'in_progress'),
+      historyText('notice', draft)];
+    const complete = [incomplete[0], replayTool('work'), incomplete[2], replayTool('delivery'),
+      historyText('answer-a', result)];
+    const chat = b.store.create();
+    const route = '/chats/' + chat.id;
+    let reads = 0, current = incomplete;
+    const replies = () => doubaoReplies(chat.events, chat.state);
+    const bodies = (events, state) => doubaoReplies(events, state).map(turn => turn.body.map(row => row.text));
+    const snapshots = [];
+    fake.onRegister = ({ method, process, sessionId, mcpServers }) => {
+      if (method !== 'load' || mcpServers.length) return;
+      reads++;
+      assert.equal(process.options.readTextFile, false);
+      assert.equal(process.options.formElicitation, false);
+      for (const method of ['session/request_permission', 'fs/read_text_file', 'elicitation/create']) {
+        process.emit('request', { method, id: method, params: { sessionId } });
+      }
+      emitNative(process, 'another-session', historyText('unknown', 'outside'));
+      emitNative(process, sessionId, historyText('private', 'reasoning', 'agent_thought_chunk'));
+      for (const update of current) emitNative(process, sessionId, update);
+      snapshots.push(current);
+    };
+    const send = async (prompt, count) => {
+      const attachments = prompt ? [] : [{ name: 'example.txt', mimeType: 'text/plain', data: 'YQ==' }];
+      assert.equal((await request(route + '/turn', { ...body(), prompt, attachments })).status, 202);
+      await until(() => fake.prompts.length === count);
+      return update => emitNative(fake.prompts.at(-1).process, chat.sessionId, update);
+    };
+    const finish = async () => {
+      fake.pending.get(chat.sessionId)({ stopReason: 'end_turn' });
+      await until(() => chat.state === 'done');
+    };
+    const emit = await send(first, 1);
+    emit(incomplete[1]);
+    emit(historyText('notice', draft.slice(0, 3)));
+    emit(historyText('notice', draft.slice(3)));
+    emit(failedTool('work'));
+    await finish();
+    await until(() => reads > 0);
+    assert.deepEqual(bodies(chat.events, chat.state), [[]]);
+    assert.equal(replies()[0].outcome.reply, null);
+    const followUp = mode !== 'no follow-up';
+    if (followUp) {
+      if (prewarm) await until(() => !!warmRegistration(fake));
+      const sending = send(second, 2);
+      if (mode === 'wait for completion') {
+        const firstReads = reads;
+        current = complete.slice(0, 3);
+        await until(() => reads > firstReads && chat.state === 'connecting');
+        assert.equal(fake.prompts.length, 1);
+        assert.equal(replies()[0].checkingReply, true);
+        assert.deepEqual(replies()[0].body, []);
+        current = [...complete];
+      }
+      const next = await sending;
+      if (mode === 'wait for completion') assert.equal(replies()[0].body[0].text, result);
+      assert.equal(startedRegistration(chat).prewarmHit, prewarm);
+      const stale = historyText('answer-a', result), actual = historyText('answer-b', '13');
+      const stream = mode === 'cold'
+        ? [historyText('child-a', 'Morning starts here'), replayTool('child-work'), replayTool('child-wait'),
+          historyText('child-result', result), historyText('child-b', 'Bright Day'), actual]
+        : [incomplete[1], replayTool('delivery', 'in_progress'),
+          ...(mode === 'reverse order' ? [actual, stale] : [stale, actual]), failedTool('work'), failedTool('delivery')];
+      const before = reads;
+      for (const update of stream) {
+        next(update);
+        assert.deepEqual(replies()[1].body, []);
+        assert.deepEqual(replies()[1].steps, []);
+      }
+      assert.equal(reads, before);
+      await finish();
+      await until(() => reads > before);
+      assert.deepEqual(bodies(chat.events, chat.state), [mode === 'wait for completion' ? [result] : [], []]);
+      assert.equal(replies()[1].outcome.reply, null);
+      const user = second || '[example.txt](<attachment:assets/' + chat.events.findLast(e => e.kind === 'started').data.attachments[0].id + '.txt>)';
+      complete.push(historyText('user-b', user, 'user_message_chunk'), actual);
+    }
+    current = complete;
+    const expected = followUp ? [[result], ['13']] : [[result]];
+    await until(() => replies().every(turn => turn.outcome.reply === 'done'));
+    assert.deepEqual(bodies(chat.events, chat.state), expected);
+    assert.equal(chat.events.filter(e => e.kind === 'native_history').length, expected.length);
+    assert.equal(snapshots.filter(updates => updates === complete).length, 1);
+    assert.equal(fake.responses.length, reads * 3);
+    assert.ok(fake.responses.every(response => response.error && !response.result));
+    assert.doesNotMatch(JSON.stringify(chat.events), /outside|reasoning|history must not duplicate/);
+    const snapshot = await (await request(route + '/events?after=0')).json();
+    assert.deepEqual(bodies(snapshot.events, snapshot.state), expected);
+    await close();
+    const reopened = await fixture(t, { root, fake, historyDelays: [1] });
+    const restored = await (await reopened.request(route)).json();
+    assert.deepEqual(bodies(restored.events, restored.state), expected);
+    await delay(15);
+    assert.equal(snapshots.filter(updates => updates === complete).length, 1);
+    assert.deepEqual(fake.prompts.map(item => item.text), followUp ? [first, second] : [first]);
+    await reopened.close();
+  });
+}
+
+test('ordinary complete streams never schedule a history read', async t => {
+  const { b, request, fake } = await fixture(t, { historyDelays: [1] });
+  const chat = b.store.create(), route = '/chats/' + chat.id;
+  await request(route + '/turn', body());
+  await until(() => fake.prompts.length === 1);
+  const emit = update => emitNative(fake.prompts[0].process, chat.sessionId, update);
+  emit(replayTool('read'));
+  emit(historyText('answer', 'Hello'));
+  assert.equal(doubaoReplies(chat.events, chat.state)[0].body[0].text, 'Hello');
+  fake.pending.get(chat.sessionId)({ stopReason: 'end_turn' });
+  await until(() => chat.state === 'done');
+  await request(route + '/events?after=0');
+  await delay(20);
+  assert.equal(fake.registrations.filter(r => r.method === 'load').length, 0);
+});
+
+test('an interrupted stream without tools does not quarantine a new reply', async t => {
+  const { b, request, fake } = await fixture(t, { historyDelays: [1] });
+  const chat = b.store.create(), route = '/chats/' + chat.id;
+  await request(route + '/turn', body());
+  await until(() => fake.prompts.length === 1);
+  fake.prompts[0].process.emit('disconnect', Error('disconnected'));
+  await until(() => chat.state === 'interrupted');
+  await request(route + '/turn', body());
+  await until(() => fake.prompts.length === 2);
+  emitNative(fake.prompts[1].process, chat.sessionId, historyText('answer', 'Hello'));
+  assert.equal(doubaoReplies(chat.events, chat.state)[1].body[0].text, 'Hello');
+  fake.pending.get(chat.sessionId)({ stopReason: 'end_turn' });
+  await until(() => chat.state === 'done');
+});
+
+test('a queued follow-up can be cancelled without taking a foreground slot or cancelling the earlier answer', async t => {
+  const { b, request, fake } = await fixture(t, { historyDelays: [5, 20, 30, 40, 120, 300] });
+  const chat = b.store.create(), route = '/chats/' + chat.id;
+  const first = body(), followUp = body();
+  const later = historyText('delivery', 'Published');
+  let ready = false;
+  fake.onRegister = ({ method, process, sessionId, mcpServers }) => {
+    if (method === 'load' && !mcpServers.length) {
+      const stream = [historyText('author', first.prompt, 'user_message_chunk'), replayTool('work'), historyText('notice', 'Working')];
+      if (ready) stream.push(replayTool('result'), later);
+      for (const update of stream) emitNative(process, sessionId, update);
+    }
+  };
+  await request(route + '/turn', first);
+  await until(() => fake.prompts.length === 1);
+  for (const update of [replayTool('work', 'in_progress'), historyText('notice', 'Working'), failedTool('work')])
+    emitNative(fake.prompts[0].process, chat.sessionId, update);
+  fake.pending.get(chat.sessionId)({ stopReason: 'end_turn' });
+  await until(() => chat.state === 'done');
+  assert.equal((await request(route + '/turn', followUp)).status, 202);
+  for (let i = 0; i < 4; i++) {
+    const other = b.store.create();
+    assert.equal((await request('/chats/' + other.id + '/turn', body())).status, 202);
+  }
+  assert.equal(chat.state, 'connecting');
+  assert.equal((await request(route + '/cancel', { requestId: followUp.requestId })).status, 202);
+  await until(() => chat.state === 'cancelled');
+  ready = true;
+  await until(() => chat.events.some(e => e.kind === 'native_history'));
+  const turns = doubaoReplies(chat.events, chat.state);
+  assert.equal(turns[0].body[0].text, 'Published');
+  assert.equal(turns[1].outcome.reply, 'cancelled');
+  assert.equal(fake.prompts.filter(prompt => prompt.id === chat.sessionId).length, 1);
+});
+
+test('an incomplete or conflicting replay expires without guessing a successful answer', async t => {
+  const { b, request, fake } = await fixture(t, { historyDelays: [1, 2] });
+  const chat = b.store.create(), route = '/chats/' + chat.id, input = body();
+  let reads = 0;
+  fake.onRegister = ({ method, process, sessionId, mcpServers }) => {
+    if (method !== 'load' || mcpServers.length) return;
+    reads++;
+    const history = [historyText('user', input.prompt, 'user_message_chunk'), replayTool('work'), historyText('notice', 'Pending')];
+    if (reads === 2) history.push(historyText('other', input.prompt, 'user_message_chunk'), replayTool('work'), historyText('foreign', 'Wrong'));
+    for (const update of history) emitNative(process, sessionId, update);
+  };
+  await request(route + '/turn', input);
+  await until(() => fake.prompts.length === 1);
+  for (const update of [replayTool('work', 'in_progress'), historyText('notice', 'Pending'), failedTool('work')])
+    emitNative(fake.prompts[0].process, chat.sessionId, update);
+  fake.pending.get(chat.sessionId)({ stopReason: 'end_turn' });
+  await until(() => chat.events.some(e => e.kind === 'history_checked'));
+  const [turn] = doubaoReplies(chat.events, chat.state);
+  assert.equal(turn.outcome.reply, 'missing_reply');
+  assert.deepEqual(turn.body, []);
+  assert.equal(reads, 2);
+  assert.equal(fake.prompts.length, 1);
 });
