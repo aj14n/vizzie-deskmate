@@ -57,8 +57,8 @@
     return (sentAt ? '用时 ' + Math.max(0, Math.round((finishedAt - sentAt) / 1000)) + 's · ' : '') + when;
   }
 
-  async function copy(reply: any) {
-    const text = [...reply.body.map((item: any) => item.text), ...reply.links].join('\n\n').replace(/\n{3,}/g, '\n\n').trim();
+  async function copy(reply: any, interruptedText: string) {
+    const text = interruptedText || [...reply.body.map((item: any) => item.text), ...reply.links].join('\n\n').replace(/\n{3,}/g, '\n\n').trim();
     try {
       await navigator.clipboard.writeText(text);
       copyErrors.delete(reply.requestId);
@@ -89,6 +89,7 @@
   {@const hasOutput = layers.length || reply.images.length || files.length || reply.exports.length || unavailable.length}
   {@const missing = reply.outcome.reply === 'missing_reply'}
   {@const previous = (missing || reply.checkingReply) && !reply.body.length && !hasOutput && steps.findLast((step: any) => step.role === 'progress')}
+  {@const interruptedText = previous && !reply.checkingReply && reply.interruptedText || ''}
   {@const checking = reply.checkingReply && !reply.body.length && !hasOutput && !previous && !stopped}
   {@const replyLabel = !reply.checkingReply && reply.outcome.reply && reply.outcome.reply !== 'done'
     && !(missing && (hasOutput || reply.notices.length || reply.canvas?.needsReadback)) && replyStatusLabel(reply.outcome)}
@@ -170,7 +171,7 @@
           <div class="vd-thinking">正在处理…</div>
         {/if}
         {#if previous}
-          <div class="previous"><DoubaoText text={previous.text} {openNode} currentFile={fileKey} /></div>
+          <div class="previous"><DoubaoText text={interruptedText || previous.text} {openNode} currentFile={fileKey} /></div>
         {/if}
         {#snippet localFile(path: string, label: string, raw: string)}
           {@const file = inlineFiles.get(path)}
@@ -234,9 +235,9 @@
           <DoubaoExecution {steps} current={reply.current} done expanded={!!executionOpen[executionKey]}
             toggle={() => executionOpen[executionKey] = !executionOpen[executionKey]} {chatId} {token} {openNode} />
         {/if}
-        {#if reply.done && (reply.body.length || reply.links.length)}
+        {#if reply.done && (reply.body.length || reply.links.length || interruptedText)}
           <div class="vd-reply-footer" class:is-earlier={reply.requestId !== latest} class:is-latest={reply.requestId === latest}>
-            <button type="button" class="vd-copy-btn" title="复制回复内容" aria-label="复制回复内容" onclick={() => copy(reply)}>
+            <button type="button" class="vd-copy-btn" title="复制回复内容" aria-label="复制回复内容" onclick={() => copy(reply, interruptedText)}>
               {@html icon('copy')}
             </button>
             <span class="vd-reply-meta">{completedMeta(reply)}</span>
