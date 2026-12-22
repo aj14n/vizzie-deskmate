@@ -25,7 +25,7 @@ import { connectorUpdater, validRecovery } from './doubao-connector-update.js';
 import { publicUpdateFailure } from './doubao-update-issues.js';
 import { fetchConnectorCatalog } from './doubao-update-proof.js';
 import { installedPython } from "./doubao-python.js";
-import { AXIS_SIZING_FIELDS, CANVAS_PROTOCOL, DELIVERABLE_OPERATIONS, MAX_TEXT_LENGTH, MAX_ASSET_BYTES, validateOperations } from './doubao-operation-contract.js';
+import { AXIS_SIZING_FIELDS, CANVAS_PROTOCOL, DELIVERABLE_OPERATIONS, MAX_TEXT_LENGTH, MAX_ASSET_BYTES, validateOperations, validNodeId, receiptDeliverables } from './doubao-operation-contract.js';
 import { saveAsset, publishImage, assetBytes, prepareInputs, saveInputs, imageType, attachmentBlocks } from './doubao-assets.js';
 import { listReplyFiles, readReplyFile, recordReplyFiles, verifyReplyFile } from './doubao-reply-files.js';
 import { CanvasExports } from './doubao-canvas-exports.js';
@@ -130,13 +130,6 @@ function rejectedBeforeWrite(msg,binding){
   const proof=msg.notApplied;
   return msg.result===undefined && msg.partial===undefined && proof?.fileKey===binding.fileKey &&
     proof.pageId===binding.pageId && Object.keys(proof).length===2;
-}
-
-const validNodeId=id=>typeof id==='string' && id.length<=160 && /^I?\d+:\d+(?:;I?\d+:\d+)*$/.test(id);
-function receiptDeliverables(items,fileKey) {
-  return items.slice(0,100).flatMap(item=>
-    item?.fileKey===fileKey && validNodeId(item.nodeId) && typeof item.name==='string'
-      ? [{fileKey,nodeId:item.nodeId,name:item.name.slice(0,300).replace(/[\x00-\x1f\x7f]/g,' ')}] : []);
 }
 
 function matchesCanvasCall(call,peer,msg){

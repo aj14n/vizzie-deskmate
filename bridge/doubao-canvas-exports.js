@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { EXPORT_FORMATS, EXPORT_CHUNK_BYTES, MAX_EXPORT_BYTES } from './doubao-operation-contract.js';
+import { EXPORT_FORMATS, EXPORT_CHUNK_BYTES, MAX_EXPORT_BYTES, validNodeId } from './doubao-operation-contract.js';
 import { readStoredAsset, reserveAssetBytes } from './doubao-assets.js';
 
 // One sequential transfer per canvas call. No paths or filenames supplied by the model.
@@ -21,7 +21,7 @@ export class CanvasExports {
     this.check();
     const op=this.operations[index];
     if(!Number.isSafeInteger(index)||op?.op!=='export'||format!==(op.format??'PNG')||!Object.hasOwn(EXPORT_FORMATS,format)||
-      typeof nodeId!=='string'||!/^I?\d+:\d+(?:;I?\d+:\d+)*$/.test(nodeId)||nodeId.length>160||
+      !validNodeId(nodeId)||
       typeof op.nodeId!=='string'||!op.nodeId.startsWith('@')&&op.nodeId!==nodeId||
       !Number.isSafeInteger(total)||total<1||total>MAX_EXPORT_BYTES||!Number.isSafeInteger(offset)||offset<0||
       typeof data!=='string'||data.length>Math.ceil(EXPORT_CHUNK_BYTES/3)*4||!/^[A-Za-z0-9+/]+={0,2}$/.test(data))throw Error('导出文件分块无效。');

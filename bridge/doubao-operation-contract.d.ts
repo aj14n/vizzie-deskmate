@@ -10,4 +10,6 @@ export const CANVAS_PROTOCOL: number;
 export const EXPORT_FORMATS: Record<string, [string, string]>;
 export const MAX_EXPORT_BYTES: number;
 export const EXPORT_CHUNK_BYTES: number;
+export function validNodeId(id: unknown): id is string;
+export function receiptDeliverables(items: unknown[], fileKey: string): { fileKey: string; nodeId: string; name: string }[];
 export function validateOperations(operations: unknown): void;

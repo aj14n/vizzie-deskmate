@@ -1,6 +1,6 @@
 import type { SaveExport } from './doubao-export.js';
 import { executeOperations } from './doubao-operations';
-import { CANVAS_PROTOCOL, MAX_TEXT_LENGTH, MAX_INPUT_BYTES, EXPORT_CHUNK_BYTES } from '../bridge/doubao-operation-contract.js';
+import { CANVAS_PROTOCOL, MAX_TEXT_LENGTH, MAX_INPUT_BYTES, EXPORT_CHUNK_BYTES, receiptDeliverables } from '../bridge/doubao-operation-contract.js';
 const DOUBAO_STORAGE = 'vizzie_doubao_connection_v1';
 const RECENT = figma.fileKey && DOUBAO_STORAGE + '/recent/' + figma.fileKey;
 const FAVORITES = 'vizzie_doubao_favorites_v1';
@@ -169,13 +169,13 @@ async function lookupCanvasReceipt(message: any) {
         new Promise<undefined>(resolve=>{timer=setTimeout(resolve,3000);}),
       ]);
       const stored=prior?.result;
-      if(matchesTarget()&&prior?.state==='rejected'&&prior.digest===digest&&
-        stored?.fileKey===fileKey&&stored.pageId===pageId&&Object.keys(stored).length===2){
+      const bound = matchesTarget() && prior?.digest === digest && stored?.fileKey === fileKey && stored.pageId === pageId;
+      if (bound && prior.state === 'rejected' && Object.keys(stored).length === 2) {
         figma.ui.postMessage({...response,state:'rejected',notApplied:{fileKey,pageId}});
         return;
       }
       // Partial evidence may identify individual outputs, never the entire batch.
-      if(matchesTarget()&&prior?.state==='partial'&&prior.digest===digest&&stored?.fileKey===fileKey&&stored.pageId===pageId&&
+      if(bound && prior.state === 'partial' &&
         Number.isSafeInteger(stored.completedOperations)&&stored.completedOperations>=0&&stored.completedOperations<100&&
         Array.isArray(stored.created)&&stored.created.length<=100&&Array.isArray(stored.deliverables)){
         const created=stored.created.filter((id:unknown)=>typeof id==='string' && /^\d+:\d+$/.test(id));
@@ -186,14 +186,10 @@ async function lookupCanvasReceipt(message: any) {
           completedOperations:stored.completedOperations,created,deliverables}});
         return;
       }
-      if(matchesTarget()&&prior?.state==='done'&&prior.digest===digest&&stored?.fileKey===fileKey&&stored.pageId===pageId&&
+      if(bound && prior.state === 'done' &&
         Array.isArray(stored.results)&&stored.results.length>=1&&stored.results.length<=100&&
         stored.results.every((item:unknown)=>item&&typeof item==='object'&&!Array.isArray(item))&&Array.isArray(stored.deliverables)) {
-        const deliverables=stored.deliverables.slice(0,100).flatMap((item:{fileKey?:unknown;nodeId?:unknown;name?:unknown}|null)=>{
-          if(item?.fileKey!==fileKey||typeof item.nodeId!=='string'||item.nodeId.length>160||
-            !/^I?\d+:\d+(?:;I?\d+:\d+)*$/.test(item.nodeId)||typeof item.name!=='string')return [];
-          return [{fileKey,nodeId:item.nodeId,name:item.name.slice(0,300).replace(/[\x00-\x1f\x7f]/g,' ')}];
-        });
+        const deliverables = receiptDeliverables(stored.deliverables, fileKey);
         figma.ui.postMessage({...response,state:'done',result:{fileKey,pageId,completedOperations:stored.results.length,deliverables}});
         return;
       }

@@ -11,6 +11,15 @@ export const EXPORT_FORMATS = { PNG: ['image/png', '.png'], JPG: ['image/jpeg', 
 export const MAX_EXPORT_BYTES = 64 * 1024 * 1024;
 export const EXPORT_CHUNK_BYTES = 384 * 1024;
 
+export const validNodeId = id => typeof id === 'string' && id.length <= 160 && /^I?\d+:\d+(?:;I?\d+:\d+)*$/.test(id);
+
+// Both ends of receipt recovery expose only references on the requested file.
+export function receiptDeliverables(items, fileKey) {
+  return items.slice(0, 100).flatMap(item =>
+    item?.fileKey === fileKey && validNodeId(item.nodeId) && typeof item.name === 'string'
+      ? [{ fileKey, nodeId: item.nodeId, name: item.name.slice(0, 300).replace(/[\x00-\x1f\x7f]/g, ' ') }] : []);
+}
+
 const editable = new Set(EDITABLE_FIELDS);
 const readable = new Set(READABLE_FIELDS);
 const deliverableOperations = new Set(DELIVERABLE_OPERATIONS);
