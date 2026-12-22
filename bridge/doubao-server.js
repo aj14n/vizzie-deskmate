@@ -25,7 +25,7 @@ import { publicUpdateFailure } from './doubao-update-issues.js';
 import { fetchConnectorCatalog } from './doubao-update-proof.js';
 import { installedPython } from "./doubao-python.js";
 import { AXIS_SIZING_FIELDS, CANVAS_PROTOCOL, DELIVERABLE_OPERATIONS, MAX_TEXT_LENGTH, MAX_ASSET_BYTES } from './doubao-operation-contract.js';
-import { saveAsset, publishImage, assetBytes, prepareInputs, saveInputs, imageType } from './doubao-assets.js';
+import { saveAsset, publishImage, assetBytes, prepareInputs, saveInputs, imageType, attachmentBlocks } from './doubao-assets.js';
 import { listReplyFiles, readReplyFile, recordReplyFiles, verifyReplyFile } from './doubao-reply-files.js';
 import { CanvasExports } from './doubao-canvas-exports.js';
 
@@ -153,34 +153,6 @@ function userText({prompt, skill, skillOffset = 0}) {
   if (!skill) return prompt;
   const before = prompt.slice(0, skillOffset), after = prompt.slice(skillOffset);
   return before + (/\S$/.test(before) ? ' ' : '') + '/' + skill + (/^\S/.test(after) ? ' ' : '') + after;
-}
-
-function resourceLink(file, name, mimeType) {
-  return {type:'resource_link', uri:pathToFileURL(file).href, name, mimeType};
-}
-
-async function attachmentBlocks(chat, attachments, resources) {
-  const blocks=[];
-  for(const {id,name,mimeType,path:file,bytes} of attachments){
-    const textual=mimeType.startsWith('text/')||mimeType==='application/json'||
-      mimeType==='application/octet-stream'&&/\.(?:txt|md|csv|tsv|json)$/i.test(name);
-    if(textual&&bytes<=64*1024){
-      const {bytes:data}=await assetBytes(chat,id);
-      try{
-        const content=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(data);
-        if(!content.includes('\0')){
-          const canonical=await fs.promises.realpath(file);
-          resources.set(file,id);
-          resources.set(canonical,id);
-        }
-      }catch(error){
-        if(!(error instanceof TypeError))throw error;
-        // Some files declared as text contain binary data.
-      }
-    }
-    blocks.push(resourceLink(file,name,mimeType));
-  }
-  return blocks;
 }
 
 export async function createDoubaoBridge({ root, binary='doubao', port=4322, acpFactory=options=>new DoubaoACP(options), models, identity, discoverTeam=discoverTeamPackage, teamPackageOptions, eventLimit=40000, prewarm=true, prewarmTtlMs=60000,
@@ -1011,7 +983,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
   async function ensure(turn,chatWorkspace,checkCancelled){
     const {chat,requestId}=turn;
     const startedAt=performance.now();
-    const native=createConnection(chatWorkspace,requestId,turn.resources.size>0);
+    const native=createConnection(chatWorkspace,requestId,turn.readTextFile);
     attachConnection(turn,native);
     const {info,mcp}=await registerNative(native,chat,chatWorkspace,chat.sessionId,startedAt,checkCancelled);
     const sessionId=chat.sessionId||info?.sessionId;
@@ -1087,13 +1059,21 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       checkCancelled();
       const ownedWorkspace=path.join(store.root,'workspaces',chat.id);
       const chatWorkspace=chat.cwd||(chat.sessionId?cwd:ownedWorkspace);
+      const checkInputWorkspace=()=>{
+        if(filesPresent && (chatWorkspace!==ownedWorkspace ||
+            fs.realpathSync(chatWorkspace)!==path.join(fs.realpathSync(store.root),'workspaces',chat.id))){
+          throw Error('请在新对话中添加附件。');
+        }
+      };
+      const filesPresent=files.length>0;
       fs.mkdirSync(chatWorkspace,{recursive:true,mode:0o700});
+      checkInputWorkspace();
       if(chatWorkspace===ownedWorkspace||chatWorkspace===cwd)removeManagedInstructions(store.root,chatWorkspace);
       chat.cwd=chatWorkspace;
       const inputs=await saveInputs(chat,files);
       files = null;
       turn.resources=new Map();
-      const blocks=await attachmentBlocks(chat,inputs.attachments,turn.resources);
+      turn.readTextFile=inputs.attachments.length>0;
       const python=await installedPython(root);
       checkCancelled();
       const modelId=body.model||chat.model||preferred.model;const model=catalog.find(m=>m.id===modelId);
@@ -1150,6 +1130,9 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         }
         checkCancelled();
       }
+      checkInputWorkspace();
+      const blocks=await attachmentBlocks(chat,inputs.attachments,turn.resources);
+      checkCancelled();
       const {fileKey,pageId,nodes}=selection;
       const binding={chatId:chat.id,requestId,sessionId:turn.sessionId,fileKey,pageId,nodes:nodes.map(({id})=>({id}))};
       chat.binding=binding;
