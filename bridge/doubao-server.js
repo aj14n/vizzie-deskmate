@@ -39,6 +39,8 @@ const origins = new Set(['null', 'https://www.figma.com', 'https://figma.com']);
 const skillPackageHeader = 'X-Vizzie-Skill-Package';
 const skillPackagePattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const equal = (a,b) => { const x=Buffer.from(a||''),y=Buffer.from(b||'');return x.length===y.length&&timingSafeEqual(x,y); };
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+const jsonDigest = value => sha256(JSON.stringify(value));
 const short = (s,n) => typeof s === 'string' ? s.slice(0,n) : '';
 const receiptLookupLimit = 128; // The executor retains at most this many journal entries.
 const receiptLookupTimeoutMs = 5000;
@@ -61,7 +63,7 @@ function removeManagedInstructions(root, workspace) {
   const file=path.join(workspace,'AGENTS.md');
   const info=fs.lstatSync(file,{throwIfNoEntry:false});
   const digest=info?.isFile()&&previousWorkspaceInstructionDigests.get(info.size);
-  if(!digest||createHash('sha256').update(fs.readFileSync(file)).digest('hex')!==digest)return;
+  if(!digest||sha256(fs.readFileSync(file))!==digest)return;
   fs.unlinkSync(file);
 }
 
@@ -77,18 +79,17 @@ function modifiesCanvas(op) {
 // identify outputs within a parent; a destination node identifies an edit.
 // Child aliases belong to the creation that owns them in this same batch.
 function canvasWriteIdentity(binding,operations) {
-  const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
   const targets=operations.map(op=>{
     if(!modifiesCanvas(op))return null;
     if(['create','clone','instance','image'].includes(op.op)){
       if(op.parentId?.startsWith?.('@'))return null;
       const name=op.props?.name || (op.as && operations.find(edit=>edit.op==='set' && edit.nodeId==='@'+op.as)?.props?.name);
-      return hash(['output',op.parentId || binding.pageId,name || [op.op,op.type,op.nodeId,op.assetId]]);
+      return jsonDigest(['output',op.parentId || binding.pageId,name || [op.op,op.type,op.nodeId,op.assetId]]);
     }
-    return op.nodeId?.startsWith?.('@') ? null : hash(['node',op.nodeId]);
+    return op.nodeId?.startsWith?.('@') ? null : jsonDigest(['node',op.nodeId]);
   });
   const creates=operations.every(op=>['create','clone','instance','image'].includes(op.op));
-  return {page:canvasTargetKey(binding),batch:hash(operations),targets,creates};
+  return {page:canvasTargetKey(binding),batch:jsonDigest(operations),targets,creates};
 }
 
 function priorCanvasWrite(chat,identity,selectedBatch) {
@@ -112,6 +113,7 @@ function priorCanvasWrite(chat,identity,selectedBatch) {
       }
       continue;
     }
+    // Pending calls with a different call ID still own this batch or target.
     if(!sameBatch && !previous.targets.some(target=>target && targets.has(target)))continue;
     if(receipt.state==='partial'){
       const created=receipt.result.created;
@@ -130,6 +132,18 @@ function rejectedBeforeWrite(msg,binding){
     proof.pageId===binding.pageId && Object.keys(proof).length===2;
 }
 
+const validNodeId=id=>typeof id==='string' && id.length<=160 && /^I?\d+:\d+(?:;I?\d+:\d+)*$/.test(id);
+function receiptDeliverables(items,fileKey) {
+  return items.slice(0,100).flatMap(item=>
+    item?.fileKey===fileKey && validNodeId(item.nodeId) && typeof item.name==='string'
+      ? [{fileKey,nodeId:item.nodeId,name:item.name.slice(0,300).replace(/[\x00-\x1f\x7f]/g,' ')}] : []);
+}
+
+function matchesCanvasCall(call,peer,msg){
+  return call?.peer===peer && msg.requestId===call.binding.requestId && msg.chatId===call.chat.id &&
+    msg.callId===call.callId && msg.digest===call.digest;
+}
+
 // Only relay the completed prefix and its actual node references, never private
 // inspector output, export data or arbitrary fields from the executor.
 function partialResult(value,binding,count){
@@ -138,11 +152,8 @@ function partialResult(value,binding,count){
     !Number.isSafeInteger(count) || value.completedOperations>=count ||
     !Array.isArray(value.created) || value.created.length>value.completedOperations+1 ||
     !Array.isArray(value.deliverables) || value.deliverables.length>value.completedOperations)return;
-  const validNode=id=>typeof id==='string' && id.length<=160 && /^I?\d+:\d+(?:;I?\d+:\d+)*$/.test(id);
-  if(!value.created.every(validNode))return;
-  const deliverables=value.deliverables.flatMap(item=>
-    item?.fileKey===binding.fileKey && validNode(item.nodeId) && typeof item.name==='string'
-      ? [{fileKey:binding.fileKey,nodeId:item.nodeId,name:item.name.slice(0,300).replace(/[\x00-\x1f\x7f]/g,' ')}] : []);
+  if(!value.created.every(validNodeId))return;
+  const deliverables=receiptDeliverables(value.deliverables,binding.fileKey);
   return {fileKey:binding.fileKey,pageId:binding.pageId,completedOperations:value.completedOperations,
     created:value.created,deliverables};
 }
@@ -764,11 +775,10 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     if(stillUnresolved(candidate)&&!msg.error&&(notApplied || partial || msg.state==='done'&&result?.fileKey===identity.fileKey&&result.pageId===identity.pageId&&
       Number.isSafeInteger(result.completedOperations)&&result.completedOperations>=1&&result.completedOperations<=100&&
       (receipt.operationCount===undefined||result.completedOperations===receipt.operationCount)&&Array.isArray(result.deliverables))) {
-      const deliverables=result?.deliverables.slice(0,100).flatMap(item=>{
-        if(item?.fileKey!==identity.fileKey||typeof item.nodeId!=='string'||item.nodeId.length>160||
-          !/^I?\d+:\d+(?:;I?\d+:\d+)*$/.test(item.nodeId)||typeof item.name!=='string')return [];
-        return [{fileKey:identity.fileKey,nodeId:item.nodeId,name:item.name.slice(0,300).replace(/[\x00-\x1f\x7f]/g,' ')}];
-      });
+      const {fileKey,pageId}=identity;
+      const evidence=notApplied ? {notApplied:true} : {
+        result:partial || {fileKey,pageId,deliverables:receiptDeliverables(result.deliverables,fileKey)},
+      };
       const {seq,updatedAt}=chat;
       const prior={...receipt};
       receipt.state=notApplied?'failed':partial?'partial':'done';
@@ -778,7 +788,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       try {
         event=store.event(chat,'canvas_finished',{
           callId:identity.callId,state:receipt.state,reconciled:true,
-          ...(notApplied ? {notApplied:true} : {result:partial || {fileKey:identity.fileKey,pageId:identity.pageId,deliverables}}),
+          ...evidence,
         },identity.requestId);
       } catch(error) {
         if(chat.seq!==seq)chat.events.pop();
@@ -876,7 +886,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     validateOperations(args.operations);
     const detail={batch:alias(callId),page:alias(canvasTargetKey(binding))};
     const key=operationKey(binding,callId);
-    const digest=createHash('sha256').update(JSON.stringify({binding,operations:args.operations})).digest('hex');
+    const digest=jsonDigest({binding,operations:args.operations});
     chat.toolReceipts ||= {};
     function replay(previous){if(previous.digest!==digest||previous.requestId!==binding.requestId)throw Error('画布调用 ID 已绑定其他操作。');if(previous.reconciled&&previous.state==='done')throw Error('此操作已核对完成，但原工具输出未保留。请勿重复写入。');if(previous.state==='done')return previous.result;throw Error('此操作结果尚未确认或已失败；请先用新的只读调用回读目标，不要重复写入。');}
     if(chat.toolReceipts[key])return replay(chat.toolReceipts[key]);
@@ -919,15 +929,11 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       // retry by hashing it against the original binding, even after restart.
       for(const old of unresolvedCanvasWrites.get(identity.page)?.values()??[]){
         if(old.chat!==chat || old.receipt.write || !stillUnresolved(old))continue;
-        const digest=createHash('sha256').update(JSON.stringify({binding:old.binding,operations:args.operations})).digest('hex');
+        const digest=jsonDigest({binding:old.binding,operations:args.operations});
         if(digest===old.receipt.digest)throw Error('上次修改仍在等待画布回执，未重复发送。');
       }
       const prior=priorCanvasWrite(chat,identity,turn.batchId);
       if(prior)return prior;
-    }
-    // An overlapping call with a different ID must not duplicate a pending mutation.
-    if(writes && [...canvasCalls.values()].some(call=>call.chat===chat && call.digest===digest)){
-      throw Error('同一批写入还在等待画布回执。请先回读，不要重复提交。');
     }
     let write;
     if(writes && (chat.delivery || chat.savedDeliveries ||
@@ -968,7 +974,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     return new Promise((resolve,reject)=>{
       // Include reconnect time and leave room to return the result within the MCP client's 60 s deadline.
       const timer=setTimeout(()=>loseCanvasCall(key,'画布回执超时，结果不确定。请先回读。'),expiresAt-Date.now()+12000);
-      const exports=new CanvasExports(chat,operations,()=>canvasCalls.has(key)&&turnActive(chat,binding.requestId)&&!chat.cancelRequested&&Date.now()<expiresAt);
+      const exports=new CanvasExports(chat,operations,()=>canvasCalls.has(key)&&turnActive(chat,binding.requestId)&&Date.now()<expiresAt);
       canvasCalls.set(key,{peer,chat,binding,callId,digest,writes,resolve,reject,timer,exports,startedAt:Date.now()});
       trace('dispatch',binding.requestId,{...detail,connection:alias(peer.connectionId),writes});
       peer.send(JSON.stringify({type:'canvas_call',operationKey:key,callId,digest,operations,binding,expiresAt,pinned}));
@@ -1276,7 +1282,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       const capability=randomBytes(32).toString('hex');
       const connectionId=turn.connection.id;
       turn.mcpConfig=mcpConfigFile(mcpRoot,chat.id,connectionId);
-      turn.mcpHash=createHash('sha256').update(capability).digest('hex');
+      turn.mcpHash=sha256(capability);
       mcpScopes.set(turn.mcpHash,{chat,turn,binding,selection,selectionImages:inputs.selectionImages,python});
       fs.writeFileSync(turn.mcpConfig,JSON.stringify({
         url:`http://127.0.0.1:${server.address().port}/mcp`,token:capability,requestId,chatId:chat.id,connectionId,
@@ -1348,7 +1354,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       const verifier = /^Setup ([0-9a-f]{64})$/.exec(req.headers.authorization || '')?.[1];
       if (!verifier) return send(401, { error: '无效的连接请求。' });
       if (!setupApproval || Date.now() >= setupApproval.expiresAt ||
-          !equal(setupApproval.challenge, createHash('sha256').update(verifier).digest('hex'))) {
+          !equal(setupApproval.challenge, sha256(verifier))) {
         return send(202, { pending: true });
       }
       setupApproval = undefined;
@@ -1356,7 +1362,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     }
     if(req.url==='/mcp'){
       const supplied=String(req.headers.authorization||'').replace(/^Bearer /,'');
-      const hash=createHash('sha256').update(supplied).digest('hex');
+      const hash=sha256(supplied);
       const scope=mcpScopes.get(hash);
       const active=()=>scope&&mcpScopes.get(hash)===scope&&scope.turn.prompted&&turnActive(scope.chat,scope.binding.requestId);
       if(!active()||req.headers['x-vizzie-request-id']!==scope.binding.requestId)return send(401,{error:'本轮 MCP 连接已过期。'});
@@ -1596,7 +1602,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       if(req.method==='POST'&&match[2]==='turn'){
         if(closing||maintenanceUntil>Date.now()||updater.status().phase==='installing'||knowledge?.switching())return send(503,{error:'连接程序正在维护，请稍后重试。'});
         const selection=validateTurn(body);
-        const fingerprint=createHash('sha256').update(JSON.stringify({
+        const fingerprint=jsonDigest({
           prompt:body.prompt,selection,previews:body.selection.nodes.map(n=>n.previewDataUrl||''),attachments:body.attachments||[],
           model:body.model||'',effort:body.effort||'',permissionMode:body.permissionMode||'',skill:body.skill||'',
           ...(body.skill && body.skillOffset ? {skillOffset:body.skillOffset}:{}),
@@ -1605,7 +1611,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
           expectedTeamVersion:body.expectedTeamVersion||'',...(body.expectedSkillHash?{expectedSkillHash:body.expectedSkillHash}:{}),
           ...(body.skill && body.minimumSkillVersion ? { minimumSkillVersion: body.minimumSkillVersion } : {}),
           ...(body.skill&&skillPackage?{skillPackage}:{}),
-        })).digest('hex');
+        });
         if(chat.requests[body.requestId])return chat.requests[body.requestId].fingerprint===fingerprint?send(200,{chatId:chat.id,requestId:body.requestId,state:chat.requestId===body.requestId?chat.state:chat.requests[body.requestId].state}):send(409,{error:'这条消息与之前发送的内容冲突，请先查看对话记录。'});
         if(chat.historyOnly)return send(409,{historyOnly:true,error:'请在新对话中继续。'});
         if(body.retryOf !== undefined && (!validId(body.retryOf) || chat.requests[body.retryOf]?.state !== 'failed')) {
@@ -1703,7 +1709,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         const call=canvasCalls.get(msg.operationKey);
         const ack={type:'canvas_export_ack',key:msg.key,digest:msg.digest};
         try{
-          if(!call||call.peer!==peer||msg.requestId!==call.binding.requestId||msg.chatId!==call.chat.id||msg.callId!==call.callId||msg.digest!==call.digest||
+          if(!matchesCanvasCall(call,peer,msg)||
             msg.key!==msg.operationKey+'/'+msg.index+'/'+msg.offset)throw Error('导出请求绑定无效或已结束。');
           const result=await call.exports.receive(msg);
           if(result.asset){
@@ -1718,7 +1724,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       else if(msg.type==='canvas_result'){
         const call=canvasCalls.get(msg.operationKey);
         if(!call)return hintCanvasReceipt(peer,msg);
-        if(call.peer!==peer||msg.requestId!==call.binding.requestId||msg.chatId!==call.chat.id||msg.callId!==call.callId||msg.digest!==call.digest)return;
+        if(!matchesCanvasCall(call,peer,msg))return;
         trace('receipt',call.binding.requestId,{batch:alias(call.callId),ms:Date.now()-call.startedAt,status:msg.error?'failed':'received'});
         const receipt=call.chat.toolReceipts[msg.operationKey];
         const partial=msg.error && call.writes && partialResult(msg.partial,call.binding,receipt.operationCount);
