@@ -7,7 +7,7 @@
   import DoubaoNodeLink from './DoubaoNodeLink.svelte';
   import DoubaoQuestion from './DoubaoQuestion.svelte';
   import DoubaoPermission from './DoubaoPermission.svelte';
-  import DoubaoText from './DoubaoText.svelte';
+  import DoubaoText, { unlinkedLayers } from './DoubaoText.svelte';
 
   let { messages, skills, chatId, token, state: chatState, executionOpen, interactionTurnActive,
     stopping, synchronized, sendingPermission, permission, permissionOptionLabel, answerQuestion,
@@ -66,7 +66,7 @@
   {@const permissions = [...reply.steps.filter((step: any) => step.role === 'permission'), ...reply.permissions]
     .filter(step => !stopped || step.resolution && !step.withdrawn)}
   {@const questions = reply.questions.filter(({ resolution }: any) => !stopped || resolution && (resolution.action !== 'cancel' || resolution.closedByUser))}
-  {@const layers = reply.canvas ? [...reply.canvas.primary, ...reply.canvas.more] : []}
+  {@const layers = reply.canvas ? unlinkedLayers([...reply.canvas.primary, ...reply.canvas.more], reply.body) : []}
   {@const unavailable = fileIndexReady || fileIndexFailed ? reply.unavailable : []}
   {@const failedIndex = fileIndexFailed && reply.requestId === lastFiles}
   {@const hasOutput = layers.length || reply.images.length || reply.files.length || reply.exports.length || unavailable.length}

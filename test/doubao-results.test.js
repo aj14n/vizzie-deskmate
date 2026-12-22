@@ -117,6 +117,21 @@ test('published images appear on arrival exactly once, without requiring a closi
   assert.doesNotMatch(t.view(), /missing_reply/);
 });
 
+test('inline canvas links replace duplicate result buttons, while code examples do not', () => {
+  const t = transcript();
+  t.start('write');
+  t.finish('write', { deliverables: [layer, { ...layer, nodeId: '2:4', name: 'Cover' }] });
+  const url = 'https://www.figma.com/design/designA/demo?node-id=';
+  t.text('See **[Poster](' + url + '2-3)** and the example `' + url + '2-4`.');
+  t.end();
+  assert.equal(t.view().match(/在画布定位「Poster」/g)?.length, 1);
+  assert.equal(t.view().match(/在画布定位「Cover」/g)?.length, 1);
+  const otherFile = t.view({ fileKey: 'another' });
+  assert.equal(otherFile.match(/href="https:\/\/www.figma.com\/design\/designA\/demo\?node-id=2-3"/g)?.length, 1);
+  assert.doesNotMatch(otherFile, /在 Figma 打开「Poster」/);
+  assert.match(otherFile, /在 Figma 打开「Cover」/);
+});
+
 test('a canvas export republished as an image or file has one download and retains its separate copy', async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'vd-reply-'));
   t.after(() => rm(root, { recursive: true, force: true }));

@@ -1,20 +1,13 @@
-<script lang="ts">
-  import { SvelteSet } from 'svelte/reactivity';
-  import DoubaoNodeLink from './DoubaoNodeLink.svelte';
+<script module lang="ts">
   import { figmaNodeTarget, isFigmaNodeLink } from '../../bridge/doubao-reply.js';
-  import { doubaoGeneratedImageLinks } from '../doubao-generated-image.js';
 
+  type Layer = { fileKey: string; nodeId: string; name?: string };
   type Part =
     | { type: 'text' | 'block' | 'code'; text: string }
     | { type: 'bold'; children: Part[] }
     | { type: 'images'; hrefs: string[] }
     | { type: 'status'; warning: boolean; text: string }
-    | { type: 'link'; text: string; href: string; target: { fileKey: string; nodeId: string } | null };
-
-  let { text, openNode, previewGeneratedImages = false, rich = false, currentFile }: {
-    text: string; openNode: (fileKey: string, nodeId: string) => void; previewGeneratedImages?: boolean; rich?: boolean; currentFile?: string;
-  } = $props();
-  const failedPreviews = new SvelteSet<string>();
+    | { type: 'link'; text: string; href: string; target: Layer | null };
 
   function tokenize(value: string, imageLinks?: Set<number>): Part[] {
     const parts: Part[] = [];
@@ -54,6 +47,31 @@
     if (start < value.length) parts.push({ type: 'text', text: value.slice(start) });
     return parts;
   }
+
+  export function unlinkedLayers(layers: Layer[], body: { text: string }[]) {
+    if (!layers.length) return layers;
+    const linked = new Set<string>();
+    const key = (layer: Layer) => layer.fileKey + '/' + layer.nodeId;
+    function collect(parts: Part[]) {
+      for (const part of parts) {
+        if (part.type === 'link' && part.target) linked.add(key(part.target));
+        if (part.type === 'bold') collect(part.children);
+      }
+    }
+    for (const { text } of body) if (/figma\.com\//i.test(text)) collect(tokenize(text));
+    return layers.filter(layer => !linked.has(key(layer)));
+  }
+</script>
+
+<script lang="ts">
+  import { SvelteSet } from 'svelte/reactivity';
+  import DoubaoNodeLink from './DoubaoNodeLink.svelte';
+  import { doubaoGeneratedImageLinks } from '../doubao-generated-image.js';
+
+  let { text, openNode, previewGeneratedImages = false, rich = false, currentFile }: {
+    text: string; openNode: (fileKey: string, nodeId: string) => void; previewGeneratedImages?: boolean; rich?: boolean; currentFile?: string;
+  } = $props();
+  const failedPreviews = new SvelteSet<string>();
 
   type Block = { type: 'paragraph'; parts: Part[] } | { type: 'list'; rows: Part[][] }
     | { type: 'table'; headers: Part[][]; rows: Part[][][] };
