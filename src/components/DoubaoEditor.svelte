@@ -18,11 +18,12 @@
 
   // Only restore from the model on a draft change or when a send clears it.
   // Rewriting the DOM while the IME owns it would reset composition and the caret.
-  let current: any;
+  let current: any, restored: string | undefined;
   let lastExample = '';
   $effect(() => {
-    if (current !== draft || (!draft?.skill && !draft?.prompt && node.textContent)) {
+    if (current !== draft || restored !== draft?.retry?.requestId || (!draft?.skill && !draft?.prompt && node.textContent)) {
       current = draft;
+      restored = draft?.retry?.requestId;
       lastExample = '';
       prefix = caret = null;
       const text = draft?.prompt || '';
@@ -146,6 +147,7 @@
 <div id="prompt-editor" class="vd-editor" class:is-empty={!composing && !draft?.skill && !draft?.prompt} bind:this={node}
   contenteditable={disabled ? 'false' : 'true'} role="textbox" tabindex="0" aria-label="设计需求" aria-multiline="true"
   data-placeholder={hasSkills ? '描述你的设计需求，或键入 / 选择技能…' : '描述你的设计需求…'} onkeydown={keydown} oninput={input}
-  oncompositionstart={() => composing = true} oncompositionend={() => { composing = false; input(); }}
+  oncompositionstart={() => { composing = true; if (draft) draft.composing = true; }}
+  oncompositionend={() => { composing = false; if (draft) delete draft.composing; input(); }}
   onpaste={e => { e.preventDefault(); document.execCommand('insertText', false, e.clipboardData?.getData('text/plain') || ''); }}
   ondrop={e => e.preventDefault()}></div>
