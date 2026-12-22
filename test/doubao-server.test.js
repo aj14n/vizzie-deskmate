@@ -22,6 +22,7 @@ import { CANVAS_CALL_ID_META, mcpConfigFile } from '../bridge/doubao-mcp-connect
 import { saveAsset } from '../bridge/doubao-assets.js';
 import { doubaoReplies } from '../bridge/doubao-reply.js';
 import { DoubaoStore } from '../bridge/doubao-store.js';
+import { DoubaoACP } from '../bridge/doubao-acp.js';
 import { acquireMaintenance } from '../scripts/doubao-service.js';
 import { releaseFeed } from '../src/doubao-updates.js';
 import { claimSetup, createSetup } from '../src/doubao-onboarding.js';
@@ -79,7 +80,7 @@ class FakeACP {
       prompt:(id,text,blocks)=>{
         this.clients.set(id,process);
         this.prompts.push({id,text,blocks,process});
-        if(this.onPrompt)return this.onPrompt();
+        if(this.onPrompt)return this.onPrompt(id,text,blocks);
         return new Promise(resolve=>{
           const finish=result=>{
             active.delete(id);
@@ -431,17 +432,14 @@ test('a failed discovery candidate backs off until a manual refresh recovers the
 });
 
 test('unselected design requests get the current-page delivery contract through session instructions', async t => {
-  const { b, fake, request } = await fixture(t);
-  const { id } = await createChat(request);
   const input = { ...body(), prompt: '做一张工作室开放日的入场证，上面写 OPEN STUDIO 和 14:00，留出姓名栏。' };
-  assert.equal((await request(`/chats/${id}/turn`, input)).status, 202);
-  await until(() => fake.prompts.length === 1);
+  const { chat, fake, id } = await runningTurn(t, {}, input);
   const client = await nativeClient(t, fake, id);
   const instructions = client.getInstructions();
   assert.match(instructions, /默认在当前 Figma 页交付.*原生可编辑部分。.*有无选区均按此默认/);
   assert.match(instructions, /无选区时.*检查 page 和子层.*空白空间与周围元素/);
   assert.match(instructions, /创作技能只返回图片或短链.*候选或素材.*继续完成.*可编辑成品/);
-  await assert.rejects(fs.access(path.join(b.store.get(id).cwd, 'AGENTS.md')), {code:'ENOENT'});
+  await assert.rejects(fs.access(path.join(chat.cwd, 'AGENTS.md')), {code:'ENOENT'});
   const result = await client.callTool({ name:'figma_context', arguments:{} });
   assert.deepEqual(JSON.parse(result.content[0].text), {...selection,liveCanvas:'offline'});
   assert.equal(fake.prompts[0].text, input.prompt);
@@ -485,9 +483,7 @@ test('resuming a chat removes managed instructions and preserves user edits and 
     ['first Deskmate managed file', firstDeskmate, managed],
     ['same-size user edit', custom, custom],
   ]) await t.test(version, async t => {
-    const { b, fake, request } = await fixture(t);
-    const { id } = await createChat(request);
-    const chat = b.store.get(id);
+    const { b, fake, request, chat, id } = await chatFixture(t);
     const workspace = path.join(b.store.root, 'workspaces', id);
     const file = path.join(workspace, 'AGENTS.md');
     await fs.mkdir(workspace, { recursive: true });
@@ -952,10 +948,13 @@ test('chat navigation, panel disconnect and unhealthy discovery retire the idle 
 
 test('native turns send only the user text and opted-in attachments, with frozen selection available by tool',async t=>{
   const { request, fake, chat, route } = await chatFixture(t);
+  const acp = new DoubaoACP(), sent = [];
+  acp.send = message => sent.push(message);
+  fake.onPrompt = acp.prompt.bind(acp);
   const title='春'.repeat(12000);
   const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII=';
   const brief='验收内容\r\n第二行\n';
-  const input={...body(),prompt:'  你好\n  ',selection:{...selection,nodes:[
+  const input={...body(),prompt:'  哪三张\n\n  ',selection:{...selection,nodes:[
     {id:'long',name:'标题',type:'TEXT',text:title+' tail',previewDataUrl:'data:image/png;base64,'+png},
     {id:'short',name:'说明',type:'TEXT',text:'冻结片段'},
     {id:'image',name:'背景',type:'RECTANGLE'},
@@ -967,20 +966,21 @@ test('native turns send only the user text and opted-in attachments, with frozen
     {name:'long.txt',mimeType:'text/plain',data:Buffer.alloc(65537,65).toString('base64')},
   ]};
   await request(route+'/turn',input);
-  await until(()=>fake.prompts.length===1);
-  const {id:sessionId,text,process:client}=fake.prompts[0];
-  const blocks=promptResources(fake.prompts[0]);
-  assert.equal(text,input.prompt);
+  await until(()=>sent.length>0);
+  const {id:sessionId,process:client}=fake.prompts[0];
+  assert.equal(sent[0].method,'session/prompt');
+  assert.equal(sent[0].params.sessionId,chat.sessionId);
+  const [message,...blocks]=sent[0].params.prompt;
+  assert.deepEqual(message,{type:'text',text:input.prompt});
   assert.equal(client.options.readTextFile,true);
-  assert.equal(blocks.length,input.attachments.length);
-  assert.deepEqual(blocks.map(b=>b.name),input.attachments.map(a=>a.name));
+  assert.deepEqual(blocks.map(({uri,...block})=>block),
+    input.attachments.map(({name,mimeType})=>({type:'resource_link',name,mimeType})));
   assert.equal(blocks[0].uri,blocks[1].uri);
   const user=chat.events.find(event=>event.kind==='user').data;
   assert.deepEqual(user.attachments.map(a=>a.name),input.attachments.map(a=>a.name));
   assert.ok(user.attachments.every(a=>a.unsaved && !a.data && !a.path));
   for(const [i,block] of blocks.entries()){
     const attachment=input.attachments[i];
-    assert.equal(block.mimeType,attachment.mimeType);
     if(i<2)assert.match(block.uri,/^file:/);
     else assert.match(block.uri,/^attachment:assets\/[a-f0-9]{64}\.\w+$/);
     const file=i<2?fileURLToPath(block.uri):path.join(chat.cwd,block.uri.slice('attachment:'.length));
@@ -1017,7 +1017,9 @@ test('native turns send only the user text and opted-in attachments, with frozen
   await until(()=>fake.responses.some(r=>r.id===23));
   assert.ok(fake.responses.find(r=>r.id===23).error);
   await request(route+'/cancel',{requestId:input.requestId});
+  acp.consume(Buffer.from(JSON.stringify({id:sent[0].id,result:{stopReason:'cancelled'}})+'\n'));
   await until(()=>chat.state==='cancelled');
+  assert.equal(sent.length,1);
   read(24,briefPath);
   assert.ok(fake.responses.find(r=>r.id===24).error);
 });
