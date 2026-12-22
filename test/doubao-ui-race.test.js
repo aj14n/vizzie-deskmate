@@ -44,7 +44,7 @@ function view(overrides = {}) {
     model: 'sol', effort: 'medium', skill: '', savedPermissionMode: 'ask_always',
     capabilities: { models: [], preferred: { model: 'sol', effort: 'medium' } },
     viewGeneration: 0, openingChat: '', executionOpen: {}, eventCache: new Map(), save: () => {},
-    selection: null, fileIndex: undefined, accountScope: undefined, waitingElsewhere: [], anyBusy:false, busy:false, addingFiles:false, creatingChat:false, confirmDiscard:false, promptInput:null, awayFromLatest:false,
+    selection: null, fileIndex: undefined, accountScope: undefined, waitingElsewhere: [], anyBusy:false, busy:false, addingFiles:false, creatingChat:false, confirmDiscard:false, promptInput:null, awayFromLatest:false, lastScrollTop:0,
     skillSyncRequest: undefined, skillSyncError: '', refreshBusy: false,
     lastNativeRefresh: 0, nativeSettleTimer: undefined, inventoryRevision: 0, readingInventory: 0, refreshing: false, teamRefreshPending: false, teamInstallPending: false,
     teamReturnTimer: undefined, teamConfig: null, knowledge: null, knowledgeRevision: 0, checkingKnowledge: false, knowledgeNotice: '', knowledgeUpdating: false, teamVersion: '',
@@ -2075,4 +2075,274 @@ test('the editor ignores a trailing IME caret break but preserves spaces and int
   assert.equal(prompt('你好',null,'','世界'),'你好\n世界');
   assert.equal(prompt(null,null,''),'\n');
   assert.equal(prompt('\u00a0'),' ');
+});
+
+test('a dropped acknowledgement reconnects to the original turn without another submission', async () => {
+  const calls = [];
+  const { context: panel } = view({
+    state: 'idle',
+    api: async (route, body) => {
+      calls.push([route, body?.requestId]);
+      if (body) throw Object.assign(Error('lost'), { network: true });
+      return {
+        requests: { request: { state: 'done' } }, seq: 3, state: 'done',
+        events: [event(1, 'user', { text:'task' }, 'request'), event(2, 'started', {}, 'request'),
+          event(3, 'finished', { state: 'done' }, 'request')],
+      };
+    },
+  });
+  await panel.submit();
+  assert.deepEqual(calls, [['/chats/A/turn', 'request'], ['/chats/A', undefined]]);
+  assert.equal(panel.state, 'done');
+  assert.equal(panel.events.length, 3);
+  assert.equal(panel.drafts.A.prompt, '');
+  assert.equal(panel.error, '');
+});
+
+test('an unverifiable send stays in the draft until a successful read and reuses the request id', async () => {
+  let online = false, id = 0;
+  const ids = [];
+  const { context: panel } = view({
+    state:'idle', makeId: () => String(++id), fail: e => panel.error = e.message,
+    api: async (route, body) => {
+      if (body) ids.push(body.requestId);
+      if (!online) throw Object.assign(Error('offline'), { network: true });
+      if (!body) return { requests:{}, seq:0, events:[], state:'idle' };
+    },
+  });
+  await panel.submit();
+  await panel.submit();
+  assert.deepEqual(ids, ['1']);
+  assert.equal(panel.drafts.A.prompt, 'task');
+  online = true;
+  await panel.submit();
+  assert.deepEqual(ids, ['1', '1']);
+  panel.receive(event(1, 'started', {}, '1'), 'A');
+  assert.equal(panel.drafts.A.prompt, '');
+});
+
+test('a later successful lookup restores an accepted turn instead of sending it again', async () => {
+  let online = false, writes = 0;
+  const { context: panel } = view({
+    state: 'idle', fail: e => panel.error = e.message,
+    api: async (route, body) => {
+      if (body) writes++;
+      if (!online) throw Object.assign(Error('offline'), { network:true });
+      return { requests:{request:{}}, events:[event(1,'user',{text:'task'},'request')], state:'connecting', seq:1 };
+    },
+  });
+  await panel.submit();
+  online = true;
+  await panel.submit();
+  assert.equal(writes, 1);
+  assert.equal(panel.state, 'connecting');
+  panel.receive(event(2, 'started', {}, 'request'), 'A');
+  assert.equal(panel.drafts.A.prompt, '');
+});
+
+test('preparation failure keeps the skill and file bytes, and a retry asks only if its page changed', async () => {
+  let pageId = 'p1', id = 0;
+  const requests = [];
+  const file = {name:'brief.png', id:'input', bytes:4, data:'data'};
+  const { context: panel } = view({
+    state:'idle', skill:'demo', selectedSkill:{}, makeId:()=>String(++id),
+    drafts:{A:{prompt:'',skill:'demo',attachments:[file]}},
+    snapshot: async()=>({fileKey:'file',pageId,pageName:pageId}),
+    api: async (route, body) => requests.push(body),
+  });
+  await panel.submit();
+  panel.receive(event(1, 'user', {text:''}, '1'), 'A');
+  panel.receive(event(2, 'finished', {state:'failed'}, '1'), 'A');
+  assert.equal(panel.drafts.A.skill, 'demo');
+  assert.equal(panel.drafts.A.attachments[0], file);
+  pageId = 'p2';
+  await panel.submit();
+  assert.equal(requests.length, 1);
+  assert.match(panel.error, /p2/);
+  await panel.submit(panel.drafts.A.targetWarning.token);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].selection.pageId, 'p2');
+  assert.equal(requests[1].attachments[0].data, 'data');
+  assert.notEqual(requests[0].requestId, requests[1].requestId);
+  panel.receive(event(3, 'started', {}, requests[1].requestId), 'A');
+  assert.equal(panel.drafts.A.attachments.length, 0);
+  assert.equal(panel.drafts.A.skill, '');
+});
+
+test('selection opt-out skips all exports for this turn and preserves the original selection', async () => {
+  const { figma, sent } = nativeHost();
+  let exports = 0;
+  const node = { name:'Frame', width:8, height:8, exportAsync() { exports++; throw Error(); } };
+  figma.currentPage.selection = Array(13).fill(node);
+  await figma.ui.onmessage({ type:'snapshot', requestId:'overflow', previewBudget:8 });
+  assert.match(sent.at(-1).error, /12/);
+  const calls = [];
+  const {context:panel} = view({
+    capabilities:{detachedSelection:true}, api: async (route, body) => calls.push(body),
+    async sendNative(message) {
+      await figma.ui.onmessage(message);
+      panel.native({...panel.nativeSender, data:{pluginMessage:sent.at(-1)}});
+    },
+  });
+  panel.draft = panel.drafts.A;
+  panel.toggleSelection();
+  await panel.submit();
+  assert.equal(calls[0].selection.detached, true);
+  assert.equal(calls[0].selection.nodes.length, 0);
+  assert.equal(exports, 0);
+  assert.equal(figma.currentPage.selection.length, 13);
+  panel.receive(event(1,'started',{},'request'), 'A');
+  assert.equal(panel.draft.detached, undefined);
+  figma.currentPage.selection = [node];
+  await figma.ui.onmessage({type:'snapshot', requestId:'preview', previewBudget:8});
+  assert.equal(exports, 1);
+  assert.match(sent.at(-1).error, /预览/);
+});
+
+test('an explicit disconnect is blocked by other work and can be cancelled without losing an attachment', () => {
+  const { context: panel } = view({anyBusy:true, drafts:{
+    A:{prompt:'',attachments:[]}, B:{prompt:'',attachments:[{id:'file',data:'content'}]},
+  }});
+  panel.disconnect();
+  assert.equal(panel.confirmDiscard, false);
+  assert.equal(panel.token, 'local');
+  panel.anyBusy = false;
+  panel.disconnect();
+  assert.equal(panel.confirmDiscard, true);
+  assert.equal(panel.drafts.B.attachments[0].data, 'content');
+  panel.confirmDiscard = false;
+  panel.disconnect();
+  assert.equal(panel.token, 'local');
+  panel.disconnect();
+  assert.equal(panel.token, '');
+  assert.equal(panel.drafts.B, undefined);
+});
+
+test('same account reconnect preserves unsent input while a new account on the same connector gets none', async () => {
+  let accountScope = 'a';
+  const { context: panel } = view({
+    api: async () => ({...liveCapabilities(), accountScope}),
+    fail: e => panel.error = e.message,
+  });
+  panel.validateCapabilities({...liveCapabilities(), accountScope});
+  await panel.syncInstalled();
+  assert.equal(panel.drafts.A.prompt, 'task');
+  accountScope = 'b';
+  await panel.syncInstalled();
+  assert.equal(panel.drafts.A, undefined);
+  assert.equal(panel.chatId, '');
+  assert.equal(panel.connected, false);
+});
+
+test('waiting for a question or permission always keeps stop available and surfaces other waiting chats', async () => {
+  for (const state of ['waiting_input','waiting_permission']) {
+    const calls = [];
+    const { context:panel } = view({
+      state, stopping:false, api: async route => calls.push(route),
+      waitingElsewhere:[row('B',1,state)], tick:async()=>{}, minimizeButton:null,
+    });
+    assert.equal(vm.runInContext(updateGuards.get('miniState'), panel), state);
+    await panel.stopTurn();
+    assert.deepEqual(calls, ['/chats/A/cancel']);
+    panel.state = 'idle';
+    assert.equal(vm.runInContext(updateGuards.get('miniState'), panel), state);
+    panel.draft = panel.drafts.A;
+    await panel.applyPanelState(false);
+    assert.equal(panel.drawer, true);
+    assert.equal(panel.draft.prompt, 'task');
+  }
+});
+
+test('canvas chat selection is local to a file and stores no draft data in plugin storage', async () => {
+  const stored = new Map();
+  async function visit(key, id) {
+    const {figma, sent} = nativeHost(undefined,key,stored);
+    figma.currentPage.selection = [];
+    if (id) await figma.ui.onmessage({type:'save-config', token:'a'.repeat(64), chatId:id, prompt:'private text'});
+    await figma.ui.onmessage({type:'init', requestId:key});
+    return sent.at(-1).config;
+  }
+  assert.equal((await visit('one','chat-a')).chatId, 'chat-a');
+  assert.equal((await visit('two')).chatId, '');
+  assert.equal((await visit('two','chat-b')).chatId, 'chat-b');
+  assert.equal((await visit('one')).chatId, 'chat-a');
+  assert.doesNotMatch(JSON.stringify([...stored]), /private text/);
+});
+
+test('late files and images follow the bottom until the reader scrolls up or edits a field', () => {
+  let resize, destroyed = false;
+  let top = 0;
+  const viewport = {
+    get scrollTop() { return top; },
+    set scrollTop(value) { top = Math.min(value, this.scrollHeight - this.clientHeight); },
+    clientHeight:300, scrollHeight:800,
+  };
+  const content = {parentElement:viewport, contains:el=>!!el};
+  const observed = [];
+  const {context:panel} = view({
+    messagesElement:viewport, minimized:false,
+    ResizeObserver:class {
+      constructor(fn) {resize=fn;}
+      observe(el) {observed.push(el);}
+      disconnect() {destroyed=true;}
+    },
+  });
+  const watcher = panel.watchMessages(content);
+  assert.deepEqual(observed, [content,viewport]);
+  resize();
+  assert.equal(viewport.scrollTop, 500);
+  // Chrome may dispatch the previous frame's scroll only after the next
+  // attachment list has already grown the message area.
+  viewport.scrollHeight = 1000;
+  panel.trackScroll();
+  resize();
+  assert.equal(viewport.scrollTop, 700);
+  viewport.scrollTop = 480;
+  panel.trackScroll();
+  viewport.scrollHeight = 1200;
+  resize();
+  assert.equal(viewport.scrollTop, 480);
+  viewport.scrollTop = 900;
+  panel.trackScroll();
+  panel.document.activeElement = {matches:()=>true};
+  viewport.scrollHeight = 1300;
+  resize();
+  assert.equal(viewport.scrollTop, 900);
+  panel.document.activeElement = null;
+  resize();
+  assert.equal(viewport.scrollTop, 1000);
+  watcher.destroy();
+  assert.equal(destroyed, true);
+});
+
+test('a missing placement acknowledgement triggers a single lookup without sending the image again', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const source = fs.readFileSync(new URL('../src/doubao-placement.js',import.meta.url), 'utf8');
+  const code = ts.transpileModule(source, {compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
+  const api = {}, calls = [];
+  vm.runInNewContext(code, {exports:api, require:()=>({makeId:()=>String(calls.length+1)}), setTimeout, clearTimeout});
+  const pending = api.requestPlacement(m=>calls.push(m),{action:'place', bytes:[4], chatId:'A', fileKey:'F',assetId:'image'});
+  t.mock.timers.tick(15000);
+  assert.deepEqual(calls.map(m=>m.action),['place','locate']);
+  assert.equal(calls[1].bytes,undefined);
+  assert.equal(calls[1].assetId,'image');
+  api.receivePlacement({requestId:'1', existing:false});
+  api.receivePlacement({requestId:'2', existing:true});
+  assert.equal((await pending).existing,true);
+});
+
+test('only explicit retry after a passive sync may opt in to a compatibility greeting', async () => {
+  const calls = [];
+  const capabilities = {...nativeTeam('missing'),teamSyncProtocol:1,passiveTeamSync:true};
+  const {context:panel} = view({
+    teamConfig:{skillPackage:'demo',enterpriseOnly:true},capabilities,
+    api:async (route,body)=>{
+      calls.push([route,JSON.stringify(body)]);
+      return {...capabilities,canRetryTeamSync:true};
+    },
+  });
+  await panel.syncTeamAfterInstall();
+  assert.deepEqual(calls,[['/team-plugin/sync','{}']]);
+  await panel.syncTeamAfterInstall();
+  assert.deepEqual(calls[1],['/team-plugin/sync','{"allowGreeting":true}']);
 });

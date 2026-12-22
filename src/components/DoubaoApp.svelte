@@ -169,6 +169,7 @@
   let draftAttachments = $state<HTMLDivElement>();
   let promptInput = $state<ReturnType<typeof DoubaoEditor>>();
   let messagesElement = $state<HTMLElement>();
+  let lastScrollTop = 0;
   let footer = $state<HTMLElement>();
   let historyButton = $state<HTMLButtonElement>();
   let minimizeButton = $state<HTMLButtonElement>();
@@ -534,6 +535,7 @@
       if (!viewport || minimized || view !== 'chat' || awayFromLatest || !viewport.clientHeight) return;
       if (content.contains(document.activeElement) && document.activeElement?.matches('textarea,input,[contenteditable]')) return;
       viewport.scrollTop = viewport.scrollHeight;
+      lastScrollTop = viewport.scrollTop;
     });
     observer.observe(content);
     observer.observe(content.parentElement!);
@@ -542,7 +544,12 @@
 
   function trackScroll() {
     if (!minimized && view === 'chat' && messagesElement?.clientHeight) {
-      awayFromLatest = messagesElement.scrollHeight - messagesElement.scrollTop - messagesElement.clientHeight > 4;
+      // A scroll event from our last follow can arrive after a larger layout
+      // has committed. A growing gap alone is not a reader scrolling up.
+      const { scrollTop, scrollHeight, clientHeight } = messagesElement;
+      if (scrollHeight - scrollTop - clientHeight <= 4) awayFromLatest = false;
+      else if (scrollTop < lastScrollTop) awayFromLatest = true;
+      lastScrollTop = scrollTop;
     }
   }
 
@@ -1635,7 +1642,7 @@
         delete currentDraft.attempt;
         throw e;
       }
-      if (chatId === targetId) await scrollToLatest();
+      if (chatId === targetId && !awayFromLatest) await scrollToLatest();
       try { await refreshHistory(); }
       catch { if (socket && connected && !syncRun) synchronizeEvents(socket); }
     } catch (e: any) {
