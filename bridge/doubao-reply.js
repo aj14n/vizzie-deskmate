@@ -279,12 +279,35 @@ function collectTurns(history, currentState) {
         ...(data.attachments?.length ? { attachments: data.attachments } : {}) });
     } else if (kind === 'started') {
       turn.started = true;
+      turn.sessionId = data.sessionId;
       const user = turn.headers.find(header => header.role === 'user');
       if (user && data.attachments?.length) user.attachments = data.attachments;
       turn.headers.push({ id: 'started:' + seq, role: 'status', model: data.modelName, effort: data.effort });
     } else if (kind === 'native') {
       turn.promptActivity = true;
       updateNative(turn, data, seq);
+    } else if (kind === 'history_checked') {
+      turn.checkingReply = false;
+    } else if (kind === 'native_history' && turn.sessionId && turn.sessionId === data.sessionId) {
+      // Keep canvas receipts, authorizations and assets intact. Replace only
+      // the native text projection, without replaying any tool call.
+      const statuses = new Map(data.tools.map(tool => [tool.toolCallId, tool.status]));
+      const attached = new Set([...turn.calls.values()].map(call => call.step));
+      for (const [id, step] of turn.tools) {
+        if (statuses.has(id)) step.status = statuses.get(id);
+        else if (!attached.has(step)) {
+          turn.steps = turn.steps.filter(item => item !== step);
+          turn.tools.delete(id);
+        }
+      }
+      turn.checkingReply = false;
+      turn.answers.clear();
+      for (const [i, item] of data.answers.entries()) {
+        const row = { id: 'history:' + seq + ':' + i, role: item.final ? 'assistant' : 'progress',
+          text: item.text, seq, updated: seq };
+        if (item.final) turn.answers.set(item.messageId, row);
+        else turn.steps.push(row);
+      }
     } else if (kind === 'delivery') {
       turn.delivery = data;
     } else if (kind === 'canvas_started') {
@@ -339,6 +362,7 @@ function collectTurns(history, currentState) {
           turn.finished = true;
           turn.finishedAt = event.at;
           turn.stopReason = data.stopReason;
+          turn.checkingReply = data.checkingReplyUntil > Date.now();
         }
       }
       // The revocation warning also fires for reads and cannot override a recovered receipt.
@@ -366,6 +390,7 @@ function collectTurns(history, currentState) {
 
 function replyBoundary(turn, answers) {
   const { lastStart, lastWork } = turn;
+  if (turn.terminalState === 'done' && [...turn.tools.values()].some(tool => runningToolStates.has(tool.status))) return Infinity;
   if (turn.terminalState !== 'done' || answers.some(row => row.updated > lastWork)) return lastWork;
   // A successful tool can report completion just after the final reply starts.
   // Failed or unconfirmed work cannot promote earlier progress to a final reply.
@@ -397,6 +422,7 @@ function turnOutcome(turn) {
   else if (finished && terminalState === 'failed' && hasUser) reply = 'not_sent';
   else reply = 'unknown';
 
+  if (turn.checkingReply && reply === 'missing_reply') reply = null;
   let verified = false, uncertain = false;
   for (const call of calls.values()) {
     if (!call.writes) continue;
@@ -529,7 +555,7 @@ function presentTurn(turn, files) {
     return file ? { ...asset, name: file.name, fallback: requestId + '/' + file.id } : asset;
   }
   return {
-    requestId, done, outcome, headers, notices, body, steps: history, current, permissions,
+    requestId, done, outcome, checkingReply: turn.checkingReply, headers, notices, body, steps: history, current, permissions,
     uncertainWork: uncertain.has('') ? '' : canvasDescription([...uncertain].join('、')),
     delivery:turn.delivery,
     sentAt: turn.sentAt, finishedAt: turn.finishedAt,
