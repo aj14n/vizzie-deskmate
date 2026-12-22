@@ -33,7 +33,14 @@
   type ReadSnapshot = { events: any[]; state: string; seq: number };
   type SyncRun = { request?: AbortController; timer?: ReturnType<typeof setTimeout> };
   type Attachment = { id: string; name: string; mimeType: string; bytes: number; data: string };
-  type Draft = { prompt: string; skill?: string; skillOffset?: number; attachments: Attachment[]; permissionMode?: string; targetWarning?: {message:string; token:string} };
+  type Attempt = {
+    requestId: string; prompt: string; skill?: string; files: string[];
+    pageId: string; fileKey: string; detached: boolean;
+  };
+  type Draft = {
+    prompt: string; skill?: string; skillOffset?: number; attachments: Attachment[]; permissionMode?: string;
+    detached?: boolean; selectionFailed?: boolean; attempt?: Attempt; retry?: Attempt; targetWarning?: {message:string; token:string};
+  };
   type TeamSkill = { name: string; displayName?: string; available: boolean; verified: boolean; packageHash?: string };
 
   const pluginName = 'Vizzie Deskmate Local 设计同桌';
@@ -52,9 +59,6 @@
     missing_reply: '未收到最终回复', unknown: '本轮结果未知',
     incomplete: '回复未完成', refused: '豆包未接受这项请求',
   };
-  function canvasStatusLabel(canvas?: string | null) {
-    return canvas === 'verified' || canvas === 'mixed' ? '画布已修改' : '';
-  }
   function replyStatusLabel(outcome?: ReturnType<typeof latestTurnOutcome>) {
     return replyLabels[outcome?.reply ?? ''];
   }
@@ -87,7 +91,9 @@
   let synchronization = $state<Synchronization>('syncing');
   let capabilities = $state<any>(null), chats = $state<any[]>([]), events = $state<any[]>([]);
   type ReplyFile = { id: string; name: string; bytes: number; reference: number };
-  let fileIndex = $state<{ chatId: string; token: string; files: Record<string, ReplyFile[]> }>();
+  let fileIndex = $state<{ chatId: string; token: string; through: string; files: Record<string, ReplyFile[]> }>();
+  let fileIndexFailed = $state(false), fileRetry = $state(0);
+  function retryFiles() { fileRetry++; }
   let executionOpen = $state<Record<string, boolean>>({});
   let selection = $state<any>(null), state = $state('idle'), model = $state(''), effort = $state('medium');
   let savedPermissionMode = $state('ask_always');
@@ -174,6 +180,7 @@
   let searchInput = $state<HTMLInputElement>();
   let picker = $state<ReturnType<typeof DoubaoSkillList>>();
   let otherExpanded = $state(false);
+  let confirmDiscard = $state(false);
   let drawer = $state(false), query = $state(''), tier = $state('all');
   let favorites = $state<string[]>([]), preview = $state<string | null>(null);
   let renaming = $state(''), renameInput = $state<HTMLInputElement>();
@@ -183,7 +190,7 @@
   let socket: WebSocket | null = null, reconnect: ReturnType<typeof setTimeout> | null = null, disposed = false;
   let viewGeneration = 0, socketGeneration = 0, executorProtocol = 0;
   let pagedReads = 0, executorReceiptLookup = 0, receiptLookup: { id: string; socket: WebSocket } | undefined;
-  let syncRun: SyncRun | undefined, cachePairing: string | undefined;
+  let syncRun: SyncRun | undefined, cachePairing: string | undefined, accountScope: string | undefined;
   const eventCache = new Map<string, EventStream>();
   const nativeInitId = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
   let nativeSender: { source: MessageEventSource | null; origin: string } | undefined;
@@ -208,9 +215,11 @@
   const teamVersion = $derived(team?.packages?.length === 1 ? team.packages[0].version : undefined);
   const selectionCount = $derived(selection?.total ?? selection?.nodes?.length ?? 0);
   const selectionTitle = $derived(selectionCount === 1 ? selection.nodes[0]?.name || '1 个图层' : selectionCount ? `${selectionCount} 个图层` : '未选中图层');
-  const selectionOverflow = $derived(selectionCount > 12);
+  const waitingElsewhere = $derived(chats.filter(chat => chat.id !== chatId && chat.state?.startsWith('waiting_')));
+  const anyBusy = $derived(busy || chats.some(chat => activeStates.includes(chat.state)));
   const chatTitle = $derived(chats.find(c => c.id === chatId)?.title || '新对话');
   const draft = $derived(drafts[chatId]);
+  const selectionOverflow = $derived(selectionCount > 12 && !draft?.detached);
   const skill = $derived(draft?.skill || '');
   const permissionMode = $derived(draft?.permissionMode ?? savedPermissionMode);
   const canSend = $derived(synchronized && !switching && !busy && !sending && !addingFiles && !openingChat && !selectionOverflow && (!skill || !!selectedSkill) && !!selectedModel &&
@@ -272,7 +281,8 @@
     fileIndex?.chatId === chatId && fileIndex.token === token ? fileIndex.files : {}));
   const welcome = $derived(!messages.length && !busy);
   const processing = $derived(busy && state !== 'waiting_permission' && state !== 'waiting_input');
-  const miniState = $derived(!connected ? 'interrupted' : ['connecting','finishing','cancelling'].includes(state) ? 'running' : state);
+  const miniState = $derived(!connected ? 'interrupted' : state.startsWith('waiting_') ? state
+    : waitingElsewhere[0]?.state ?? (anyBusy ? 'running' : state));
   const mini = $derived(miniStatus(miniState));
   const modelTitle = $derived((selectedModel?.name || selectedModel?.id || '暂无模型') +
     (selectedModel?.efforts?.includes(effort) ? ' · ' + (effortLabels[effort] || effort) : ''));
@@ -287,18 +297,34 @@
   const interactionTurnActive = $derived(['running', 'waiting_permission', 'waiting_input'].includes(state));
   const filesThrough = $derived(messages.some((turn: any) => turn.fileReferences.length)
     ? messages.findLast((turn: any) => turn.done)?.requestId : undefined);
+  const fileIndexReady = $derived(!!fileIndex && fileIndex.chatId === chatId && fileIndex.token === token && fileIndex.through === filesThrough);
 
   $effect(() => {
-    const id = chatId, pairing = token;
-    if (!id || !pairing || !connected || !filesThrough || view !== 'chat') return;
+    const id = chatId, pairing = token, through = filesThrough;
+    fileRetry;
+    fileIndexFailed = false;
+    if (!id || !pairing || !connected || !through || view !== 'chat') return;
     const abort = new AbortController();
-    void fetch(`${base}/chats/${id}/files`, {
-      headers: { Authorization: 'Bearer ' + pairing }, signal: abort.signal,
-    }).then(async response => {
-      const files = response.ok ? await response.json() : {};
-      if (!abort.signal.aborted) fileIndex = { chatId: id, token: pairing, files };
-    }).catch(() => {});
-    return () => abort.abort();
+    let timer: ReturnType<typeof setTimeout>;
+    async function readFiles(retry: boolean) {
+      const request = new AbortController();
+      const timeout = setTimeout(() => request.abort(), syncReadTimeout);
+      const stop = () => request.abort();
+      abort.signal.addEventListener('abort', stop, { once: true });
+      try {
+        const files = await api('/chats/' + id + '/files', undefined, request.signal);
+        if (!abort.signal.aborted) fileIndex = { chatId: id, token: pairing, through, files };
+      } catch {
+        if (abort.signal.aborted) return;
+        if (retry) timer = setTimeout(() => readFiles(false), 800);
+        else fileIndexFailed = true;
+      } finally {
+        clearTimeout(timeout);
+        abort.signal.removeEventListener('abort', stop);
+      }
+    }
+    void readFiles(true);
+    return () => { abort.abort(); clearTimeout(timer); };
   });
 
   function openNode(fileKey: string, nodeId: string) {
@@ -324,6 +350,7 @@
     } else {
       const follow = !awayFromLatest || state === 'waiting_permission' || state === 'waiting_input';
       if (draft && view !== 'chat') view = 'chat';
+      if (waitingElsewhere.length && !state.startsWith('waiting_')) drawer = true;
       refreshTeamOnReturn();
       await tick();
       if (follow) await scrollToLatest();
@@ -334,7 +361,7 @@
   async function api(route: string, body?: any, signal?: AbortSignal, scoped = false) {
     let response: Response;
     const connectionError = route.endsWith('/turn')
-      ? '连接中断。重连后请先查看对话，避免重复发送。'
+      ? '暂时无法确认发送结果，正在重新连接。'
       : '连不上本机连接器。请检查它是否在运行，再重新连接。';
     try {
       response = await fetch(base + route, {
@@ -356,9 +383,9 @@
       result = await response.json();
     } catch {
       throw Object.assign(Error(route.endsWith('/turn')
-        ? '没有收到发送结果。请先查看对话，避免重复发送。' : '无法读取连接程序的回复，请重新连接。'), { status: response.status });
+        ? '暂时无法确认发送结果。' : '无法读取连接程序的回复，请重新连接。'), { status: response.status, network: true });
     }
-    if (!response.ok) throw Object.assign(Error(result?.error || '操作未完成，请查看连接状态。'), { status: response.status, issue: result?.issue, missingBytes: result?.missingBytes, confirmTarget: result?.confirmTarget });
+    if (!response.ok) throw Object.assign(Error(result?.error || '操作未完成，请查看连接状态。'), { status: response.status, issue: result?.issue, code: result?.code, missingBytes: result?.missingBytes, confirmTarget: result?.confirmTarget });
     return result;
   }
 
@@ -395,6 +422,7 @@
     socket?.close();
     socket = null;
     eventCache.clear();
+    accountScope = undefined;
     chats = [];
     events = [];
     drafts = {};
@@ -478,7 +506,10 @@
       const next = eventState(event);
       if (next !== undefined) { stream.state = next; stream.stateSeq = seq; }
     }
-    if (added.length) stream.events = stream.events.concat(added);
+    if (added.length) {
+      stream.events = stream.events.concat(added);
+      if (drafts[id]?.attempt) settleDraft(drafts[id], added);
+    }
     if (snapshot && snapshot.seq >= stream.stateSeq && snapshot.seq <= stream.events.length) {
       stream.state = snapshot.state;
       stream.stateSeq = snapshot.seq;
@@ -493,12 +524,25 @@
   function showEvents(stream: EventStream) {
     events = stream.events;
     state = stream.state;
-    if (!minimized && !awayFromLatest) void scrollToLatest();
+  }
+
+  // File cards and image dimensions settle independently of chat events.
+  // Follow only the reader who was already at the bottom before layout changed.
+  function watchMessages(content: HTMLElement) {
+    const observer = new ResizeObserver(() => {
+      const viewport = messagesElement;
+      if (!viewport || minimized || view !== 'chat' || awayFromLatest || !viewport.clientHeight) return;
+      if (content.contains(document.activeElement) && document.activeElement?.matches('textarea,input,[contenteditable]')) return;
+      viewport.scrollTop = viewport.scrollHeight;
+    });
+    observer.observe(content);
+    observer.observe(content.parentElement!);
+    return { destroy: () => observer.disconnect() };
   }
 
   function trackScroll() {
-    if (!minimized && messagesElement) {
-      awayFromLatest = messagesElement.scrollHeight - messagesElement.scrollTop - messagesElement.clientHeight > 72;
+    if (!minimized && view === 'chat' && messagesElement?.clientHeight) {
+      awayFromLatest = messagesElement.scrollHeight - messagesElement.scrollTop - messagesElement.clientHeight > 4;
     }
   }
 
@@ -510,6 +554,7 @@
 
   async function showView(next: View, focus = true) {
     const previous = view;
+    confirmDiscard = false;
     view = next;
     drawer = false;
     preview = null;
@@ -557,7 +602,8 @@
         model = capabilities.preferred?.model || '';
         effort = capabilities.preferred?.effort || '';
       }
-      savedPermissionMode = chat.permissionMode || 'ask_always';
+      const cautious = ['ask_always', 'ask_risky'].find(mode => capabilities.permissionOptions?.some((o:any) => o.value === mode));
+      savedPermissionMode = !chat.events.length && cautious ? cautious : chat.permissionMode || 'ask_always';
       save();
       return true;
     } catch (e) {
@@ -591,12 +637,15 @@
     creatingChat = true;
     error = '';
     try {
-      if (await createChat()) {
+      const reuse = !busy && !events.length && !hasInput(drafts[chatId]) && !chats.find(c => c.id === chatId)?.renamed;
+      if (reuse || await createChat()) {
         await showView('chat', false);
         promptInput?.focus();
       }
-    } catch (e) { fail(e); }
-    finally { creatingChat = false; }
+    } catch (e: any) {
+      if (e?.code === 'history_full') drawer = true;
+      fail(e);
+    } finally { creatingChat = false; }
   }
 
   function receive(event: any, id: string) {
@@ -1148,6 +1197,10 @@
   }
 
   function validateCapabilities(next: any) {
+    if (accountScope && next.accountScope && accountScope !== next.accountScope) {
+      throw Object.assign(Error('豆包账号已切换，请重新打开插件。'), { issue: 'account_changed' });
+    }
+    if (next.accountScope) accountScope = next.accountScope;
     recordInstalled(next);
     if (next.canvas?.protocol !== executorProtocol) {
       connection = 'incompatible';
@@ -1217,7 +1270,8 @@
     refreshing = true;
     lastNativeRefresh = Date.now();
     try {
-      const next = await api('/team-plugin/sync', {}, request.signal, true);
+      const retry = capabilities.passiveTeamSync && capabilities.canRetryTeamSync;
+      const next = await api('/team-plugin/sync', retry ? { allowGreeting: true } : {}, request.signal, true);
       if (!current()) return;
       validateCapabilities(next);
       if (canSyncTeam(capabilities)) {
@@ -1282,6 +1336,7 @@
       if (!current()) return;
       if (cachePairing !== undefined && cachePairing !== token) {
         eventCache.clear();
+        accountScope = undefined;
         chats = [];
         events = [];
         chatId = '';
@@ -1304,6 +1359,14 @@
     } catch (e: any) {
       if (disposed || pairing !== token || generation !== socketGeneration && connection !== 'incompatible') return;
       if (blockChangedAccount(e)) return;
+      if (e?.code === 'history_full' && chats.length) {
+        chatId = '';
+        connectEvents();
+        await showView('chat', false);
+        drawer = true;
+        fail(e);
+        return;
+      }
       awaitingService = !!e?.network;
       if (connection !== 'incompatible') connection = 'offline';
       socket?.close();
@@ -1332,7 +1395,7 @@
     if (!pending || token) return;
     const started = Date.now();
     const remind = setTimeout(() => {
-      setupHint = '错过扫码或安装完成后仍未连接？请在豆包工作原对话中重试完整安装指令。若仍未连接，请检查 Figma 本地网络权限。';
+      setupHint = '已发送指令？可在豆包工作查看安装进度。';
     }, 60000);
     let timer: ReturnType<typeof setTimeout>;
     let controller: AbortController | undefined;
@@ -1447,14 +1510,14 @@
     return files.reduce((remaining, file) => remaining - file.bytes, MAX_INPUT_BYTES);
   }
 
-  function snapshot(previewBudget = MAX_INPUT_BYTES, requestId = makeId(), chatId?: string) {
+  function snapshot(previewBudget = MAX_INPUT_BYTES, requestId = makeId(), chatId?: string, detached = false) {
     return new Promise<any>((resolve, reject) => {
       const timer = setTimeout(() => {
         snapshots.delete(requestId);
         reject(Error('未能读取 Figma 选区，消息未发送。请回到画布后再发送。'));
       }, 15000);
       snapshots.set(requestId, { resolve, reject, timer });
-      sendNative({ type: 'snapshot', requestId, previewBudget, chatId });
+      sendNative({ type: 'snapshot', requestId, previewBudget, chatId, detached });
     });
   }
 
@@ -1463,12 +1526,71 @@
     if (currentDraft) currentDraft.permissionMode = value;
   }
 
+  function hasInput(value?: Draft) {
+    return !!(value?.prompt || value?.skill || value?.attachments.length);
+  }
+
+  function toggleSelection() {
+    if (!draft || sending || !capabilities?.detachedSelection) return;
+    draft.detached = !draft.detached;
+    delete draft.selectionFailed;
+    error = '';
+    popover = null;
+    promptInput?.focus();
+  }
+
+  function matchesDraft(value: Draft, attempt: Attempt) {
+    return value.prompt === attempt.prompt && (value.skill || '') === (attempt.skill || '') &&
+      !!value.detached === attempt.detached && value.attachments.length === attempt.files.length &&
+      value.attachments.every((file, index) => file.id === attempt.files[index]);
+  }
+
+  // An accepted HTTP request is not proof that the agent got the message.
+  // Keep the original draft until its own started event, even across chat switches.
+  function settleDraft(value: Draft, changes: any[]) {
+    const attempt = value.attempt;
+    if (!attempt) return;
+    for (const event of changes) {
+      if (event.requestId !== attempt.requestId) continue;
+      if (event.kind === 'started') {
+        if (matchesDraft(value, attempt)) {
+          value.prompt = '';
+          value.skill = '';
+          value.attachments = [];
+          delete value.detached;
+        }
+        delete value.attempt;
+        return;
+      }
+      if (event.kind === 'finished') {
+        if (matchesDraft(value, attempt)) value.retry = attempt;
+        delete value.attempt;
+        return;
+      }
+    }
+  }
+
+  // The connector journals the request before acknowledging a turn. If its
+  // response was lost, find that turn before considering another submission.
+  async function findSubmission(id: string, value: Draft, pairing: string) {
+    const requestId = value.attempt?.requestId;
+    if (!requestId) return true;
+    const chat = await api('/chats/' + id, undefined, AbortSignal.timeout(syncReadTimeout));
+    if (pairing !== token || drafts[id] !== value || value.attempt?.requestId !== requestId) return true;
+    const stream = rememberEvents(id, chat.events, chat);
+    settleDraft(value, stream.events);
+    if (chatId === id) showEvents(stream);
+    return !!chat.requests?.[requestId] || stream.events.some(event => event.requestId === requestId);
+  }
+
   async function submit(confirmTarget?: string) {
     if (!canSend) return;
     const targetId = chatId, currentDraft = drafts[targetId];
     const endpoint = socketGeneration, pairing = token;
     const text = currentDraft.prompt, files = [...currentDraft.attachments];
+    const detached = !!currentDraft.detached;
     delete currentDraft.targetWarning;
+    delete currentDraft.selectionFailed;
     const choice = { model, effort, skill, permissionMode: currentDraft.permissionMode ?? savedPermissionMode,
       minimumSkillVersion: skill ? teamConfig?.minimumSkillVersion : undefined,
       expectedSkillSource: skill && capabilities?.team?.nativeUpdates ? capabilities.team.packages[0]?.source : undefined,
@@ -1477,25 +1599,51 @@
     sending = true;
     error = '';
     try {
-      const requestId = makeId();
-      const captured = await snapshot(remainingInputBytes(files), requestId, targetId);
-      if (!synchronized || endpoint !== socketGeneration || pairing !== token) {
+      const previous = currentDraft.attempt;
+      if (previous && await findSubmission(targetId, currentDraft, pairing)) return;
+      if (detached && !capabilities?.detachedSelection) throw Error('连接已变化，请重新选择本条消息的选区。');
+      const sameAttempt = previous && matchesDraft(currentDraft, previous);
+      const requestId = sameAttempt ? previous.requestId : makeId();
+      const captured = await snapshot(remainingInputBytes(files), requestId, targetId, detached).catch(e => {
+        currentDraft.selectionFailed = true;
+        throw e;
+      });
+      if (!synchronized || endpoint !== socketGeneration || pairing !== token || drafts[targetId] !== currentDraft) {
         throw Error('消息未发送。请等连接和同步完成后再试。');
       }
-      await api(`/chats/${targetId}/turn`, { requestId, panelId: nativeInitId, prompt: text, selection: captured, attachments: files,
-        ...(typeof confirmTarget==='string'?{confirmTarget}:{}), ...choice },
-        undefined, !!choice.skill && capabilities?.teamSkillProtocol === 1);
-      if (currentDraft.prompt === text) currentDraft.prompt = '';
-      if (currentDraft.skill === choice.skill) currentDraft.skill = '';
-      currentDraft.attachments = currentDraft.attachments.filter(file => !files.includes(file));
+      const retry = currentDraft.retry || (sameAttempt && previous);
+      const target = JSON.stringify([captured.fileKey, captured.pageId]);
+      if (retry && !detached && matchesDraft(currentDraft, retry) && confirmTarget !== target &&
+          (retry.pageId !== captured.pageId || retry.fileKey !== captured.fileKey)) {
+        currentDraft.targetWarning = { message: '发送位置已切换到「' + captured.pageName + '」。', token: target };
+        error = currentDraft.targetWarning.message;
+        return;
+      }
+      currentDraft.attempt = { requestId, prompt:text, skill, files:files.map(file => file.id),
+        pageId:captured.pageId, fileKey:captured.fileKey, detached };
+      delete currentDraft.retry;
+      try {
+        await api(`/chats/${targetId}/turn`, { requestId, panelId: nativeInitId, prompt: text, selection: captured, attachments: files,
+          ...(typeof confirmTarget==='string' && confirmTarget !== target ? {confirmTarget}:{}), ...choice },
+          AbortSignal.timeout(60_000), !!choice.skill && capabilities?.teamSkillProtocol === 1);
+      } catch (e: any) {
+        if (currentDraft.attempt?.requestId !== requestId || pairing !== token || drafts[targetId] !== currentDraft) return;
+        if (e?.network || e?.status >= 500) {
+          if (await findSubmission(targetId, currentDraft, pairing)) return;
+          throw Error('消息未发送，草稿已保留。');
+        }
+        delete currentDraft.attempt;
+        throw e;
+      }
       if (chatId === targetId) await scrollToLatest();
       try { await refreshHistory(); }
       catch { if (socket && connected && !syncRun) synchronizeEvents(socket); }
-    } catch (e) {
+    } catch (e: any) {
       if (chatId === targetId && pairing === token) {
-        if (e instanceof Error && 'confirmTarget' in e && typeof e.confirmTarget==='string') {
-          currentDraft.targetWarning={message:e.message,token:e.confirmTarget};
+        if (typeof e?.confirmTarget === 'string') {
+          currentDraft.targetWarning = { message:e.message, token:e.confirmTarget };
         }
+        if (e?.status === 429 || e?.code === 'history_full') drawer = true;
         fail(e);
         if (socket && connected && !syncRun) synchronizeEvents(socket);
       }
@@ -1598,6 +1746,7 @@
 
   function windowKeydown(e: KeyboardEvent) {
     if (minimized || e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
+    if (confirmDiscard) { confirmDiscard = false; e.preventDefault(); return; }
     if (drawer) { closeDrawer(); e.preventDefault(); }
     else if (popover) {
       const trigger = popover === 'run' ? runButton : popover === 'skills' ? promptInput : selectionButton;
@@ -1822,7 +1971,12 @@
   }
 
   function disconnect() {
-    if (busy || updating || sending || creatingChat || openingChat) return;
+    if (anyBusy || updating || sending || creatingChat || openingChat || addingFiles) return;
+    if (!confirmDiscard && Object.values(drafts).some(hasInput)) {
+      confirmDiscard = true;
+      return;
+    }
+    confirmDiscard = false;
     stopSynchronization();
     ++socketGeneration;
     ++viewGeneration;
@@ -1832,6 +1986,7 @@
     socket = null;
     detectedVersion = installed.connector;
     token = chatId = error = '';
+    accountScope = undefined;
     catalogRequest?.abort();
     installed = { connector: '', manifest: false };
     releases = {};
@@ -1858,10 +2013,14 @@
 
   const historyGroups = $derived.by(() => {
     const today = new Date().setHours(0,0,0,0);
-    const sorted = chats.filter(c => c.seq || c.renamed || c.title !== '新对话').sort((a,b) => b.updatedAt - a.updatedAt);
+    const sorted = chats.filter(c => c.seq || c.renamed || c.title !== '新对话' || hasInput(drafts[c.id]))
+      .sort((a,b) => b.updatedAt - a.updatedAt);
+    const other = sorted.filter(c => !activeStates.includes(c.state));
     return [
-      {label:'今天', items:sorted.filter(c => c.updatedAt >= today)},
-      {label:'更早', items:sorted.filter(c => c.updatedAt < today)}
+      {label:'进行中', items:sorted.filter(c => activeStates.includes(c.state))
+        .sort((a,b) => Number(b.state.startsWith('waiting_')) - Number(a.state.startsWith('waiting_')))},
+      {label:'今天', items:other.filter(c => c.updatedAt >= today)},
+      {label:'更早', items:other.filter(c => c.updatedAt < today)}
     ].filter(g => g.items.length);
   });
 
@@ -1891,7 +2050,11 @@
       const result = await api('/chats/' + id + '/rename',{title});
       const current = chats.find(c => c.id === id);
       if (current && pairing === token) { current.title = result.title; current.renamed = true; }
-    } catch (e) { if (pairing === token) fail(e); }
+    } catch (e: any) {
+      if (pairing !== token) return;
+      if (e?.code === 'history_full') drawer = true;
+      fail(e);
+    }
   }
 </script>
 
@@ -2004,7 +2167,7 @@
 {/snippet}
 
 {#snippet setupAction()}
-  <button type="button" class="vd-action is-compact" disabled={connecting || busy || sending || updating}
+  <button type="button" class="vd-action is-compact" disabled={connecting || anyBusy || sending || updating || confirmDiscard}
     onclick={() => token ? disconnect() : showView('setup')}>{token ? '重新准备' : '返回引导'}</button>
 {/snippet}
 
@@ -2049,9 +2212,12 @@
     {@html icon('restore')}
   </button>
   <button id="history-drawer-btn" type="button" class="vd-conv-select" class:is-active={drawer} class:vd-hidden={view !== 'chat'}
-    title={drawer ? '收起历史对话' : '打开历史对话'} aria-label={drawer ? '收起历史对话' : '打开历史对话'} aria-expanded={drawer}
+    title={drawer ? '收起历史对话' : '打开历史对话'} aria-label={drawer ? '收起历史对话' : waitingElsewhere.length ? '历史对话，' + waitingElsewhere.length + ' 个等你处理' : '打开历史对话'} aria-expanded={drawer}
     aria-controls="history-drawer" bind:this={historyButton} onclick={() => { drawer = !drawer; preview=null; popover=null; }}>
     {@html icon('history')}
+    {#if waitingElsewhere.length && !drawer}
+      <span class="vd-history-alert" title="有对话等你处理">{waitingElsewhere.length}</span>
+    {/if}
   </button>
   <div class="vd-masthead" inert={drawer}>
     <div class="vd-brand"><span class="vd-logo">{@html mark()}</span><strong>Vizzie Deskmate</strong><span class="vd-brand-cn">设计同桌</span></div>
@@ -2069,7 +2235,7 @@
     <div class="vd-header-actions">
       <span class="vd-header-sep" aria-hidden="true"></span>
       <span id="conn-status" class="vd-conn">
-        <span class="vd-status-dot" class:is-online={!pending && connected} class:is-waiting={pending} class:is-running={!!setup} aria-hidden="true"></span>
+        <span class="vd-status-dot" class:is-online={!pending && connected} class:is-waiting={pending} aria-hidden="true"></span>
         <span id="conn-label">{switching ? '正在更新' : connectionLabel}</span>
       </span>
       <button id="settings-btn" type="button" class="vd-icon-btn" class:has-update={hasUpdate || knowledgeAttention} class:is-active={view==='settings'}
@@ -2081,11 +2247,20 @@
         disabled={connection==='initial' || resizingPanel} onclick={togglePanel}>{@html icon('minimize')}</button>
     </div>
   </div>
-  {#if error && !upgradingToConnect}
+  {#if view==='settings' && confirmDiscard}
+    <div class="vd-notice" role="alert">
+      <span>断开会丢弃未发送的草稿。</span>
+      <button class="vd-target-confirm" type="button" onclick={() => confirmDiscard = false}>取消</button>
+      <button class="vd-target-confirm" type="button" disabled={anyBusy} onclick={disconnect}>丢弃并断开</button>
+    </div>
+  {:else if error && !upgradingToConnect}
     <div class="vd-notice" role="alert">
       <span>{error}</span>
       {#if view==='chat' && draft?.targetWarning?.message===error}
         <button type="button" class="vd-target-confirm" disabled={!canSend} onclick={()=>submit(draft.targetWarning?.token)}>在当前页发送</button>
+      {/if}
+      {#if view==='chat' && error && selectionCount && !draft?.detached && capabilities?.detachedSelection && draft?.selectionFailed}
+        <button type="button" class="vd-target-confirm" onclick={toggleSelection}>仅提问</button>
       {/if}
       <button type="button" class="vd-icon-btn is-small" aria-label="关闭提示" onclick={() => error=''}>{@html icon('close')}</button>
     </div>
@@ -2095,24 +2270,36 @@
       <DoubaoWelcome visible={welcome} bind:canvas={welcomeCanvas} {skills} {skill} {favorites} {favorite} {choose} preview={previewSkill} {expand}
         showSkills={!!teamConfig} suggest={(text: string) => promptInput?.suggest(text)} disabled={!draft || sending} />
       {#if !welcome}
-        <DoubaoMessages {messages} {chatId} {token} {state} {executionOpen} {interactionTurnActive} {stopping} {synchronized}
+        <div class="vd-turns" use:watchMessages>
+          <DoubaoMessages {messages} {chatId} {token} {state} {executionOpen} {interactionTurnActive} {stopping} {synchronized}
           {sendingPermission} {permission} {answerQuestion} {openNode} {replyStatusLabel} {toast} {skills} {permissionOptionLabel}
-          {sendNative} fileKey={selection?.fileKey || ''} />
+          {sendNative} fileKey={selection?.fileKey || ''} pageId={selection?.pageId || ''} {fileIndexReady} {fileIndexFailed} {retryFiles} />
+        </div>
       {/if}
     </div>
     {#if popover}<button type="button" id="popover-scrim" class="vd-scrim" aria-label="关闭浮层" tabindex="-1" onclick={() => popover=null}></button>{/if}
     <div class="vd-footer" bind:this={footer}>
       <div class="vd-context-row">
-        <button id="selection-btn" type="button" class="vd-layer-ref vd-frame-pill" class:is-active={popover==='selection'} title={selectionTitle}
-          disabled={!selectionCount} aria-expanded={popover==='selection'} bind:this={selectionButton} onclick={() => togglePopover('selection')}>
-          {@html icon('layer')}
-          <span class="vd-frame-pill-text">{selection?.nodes?.[0]?.name || selectionTitle}{#if selectionCount > 1}{' '}<em>等 {selectionCount} 个图层</em>{/if}</span>
-          {#if selectionCount}{@html icon('pill-chev')}{/if}
+        <button id="selection-btn" type="button" class="vd-layer-ref vd-frame-pill" class:is-active={popover==='selection'} title={draft?.detached ? '恢复附带选区' : selectionTitle}
+          disabled={!selectionCount && !draft?.detached} aria-expanded={popover==='selection'} bind:this={selectionButton}
+          onclick={() => draft?.detached ? toggleSelection() : togglePopover('selection')}>
+          {#if draft?.detached}
+            仅提问 {@html icon('close', 12)}
+          {:else}
+            {@html icon('layer')}
+            <span class="vd-frame-pill-text">{selection?.nodes?.[0]?.name || selectionTitle}{#if selectionCount > 1}{' '}<em>等 {selectionCount} 个图层</em>{/if}</span>
+            {#if selectionCount}{@html icon('pill-chev')}{/if}
+          {/if}
         </button>
         <span id="page-context" class="vd-page-label" title={pageTitle}>{@html icon('page')}<span class="vd-page-label-text">{pageTitle}</span></span>
       </div>
       {#if selectionOverflow || (synchronized && skill && !selectedSkill)}
-        <div class="vd-notice" role="alert">{selectionOverflow ? '最多可附带 12 个图层，请缩小选区。' : '所选技能不可用，请删除标签或选择其他技能。'}</div>
+        <div class="vd-notice" role="alert">
+          <span>{selectionOverflow ? '最多附带 12 个图层，请缩小选区。' : '所选技能不可用，请删除标签或选择其他技能。'}</span>
+          {#if selectionOverflow && capabilities?.detachedSelection}
+            <button type="button" class="vd-target-confirm" onclick={toggleSelection}>仅提问</button>
+          {/if}
+        </div>
       {/if}
       <div class="vd-composer">
         <DoubaoEditor bind:this={promptInput} {hasSkills} {draft} selected={selectedSkill} {submit} {slash} {picker} {dismiss} disabled={!draft || sending} />
@@ -2120,7 +2307,7 @@
           <div id="draft-attachments" class="vd-draft-attachments vd-scroll" aria-label="待发送附件" bind:this={draftAttachments}>
             {#each draft.attachments as file (file.id)}
               {@const kind = file.name.split('.').pop()?.slice(0,5).toUpperCase() || 'FILE'}
-              <button type="button" class="vd-draft-chip is-new" title={'移除 '+file.name} aria-label={'移除 '+file.name}
+              <button type="button" class="vd-draft-chip is-new" disabled={sending} title={'移除 '+file.name} aria-label={'移除 '+file.name}
                 onclick={() => draft.attachments = draft.attachments.filter(f => f.id !== file.id)}>
                 <span class="vd-draft-chip-kind" data-kind={kind}>{kind}</span><span class="vd-draft-chip-name">{file.name}</span>
                 <span class="vd-draft-chip-size">{formatBytes(file.bytes)}</span><span class="vd-draft-chip-x">{@html icon('close')}</span>
@@ -2134,16 +2321,21 @@
             onclick={() => { popover=null; attachmentInput?.click(); }}>{@html icon('attach')}</button>
           {#if teamConfig}
             <button id="composer-skill-btn" type="button" title={hasSkills ? '选择技能 (/)' : '全部技能'} class="vd-skill-trigger"
-              class:is-active={popover==='skills'} disabled={!draft} onclick={() => hasSkills ? togglePopover('skills') : expand()}>
+              class:is-active={popover==='skills'} disabled={!draft || sending} onclick={() => hasSkills ? togglePopover('skills') : expand()}>
               {@html icon('skill')}<span>技能</span>{#if hasSkills}<span class="vd-kbd-hint">/</span>{/if}
             </button>
           {/if}
-          <button id="run-settings-btn" type="button" class="vd-model-btn" title={modelTitle} aria-label="运行设置"
+          <button id="run-settings-btn" type="button" class="vd-model-btn" title={permissionMode==='always_allow' ? '本对话已允许所有操作' : modelTitle} aria-label="运行设置"
             class:is-active={popover==='run'} aria-expanded={popover==='run'} bind:this={runButton} onclick={() => togglePopover('run')}>
-            <span class="vd-model-orb" aria-hidden="true"></span><span id="run-model-label" class="vd-model-label">{modelTitle}</span>{@html icon('model-chev')}
+            {#if permissionMode === 'always_allow'}
+              <span aria-hidden="true">{@html icon('shield', 13)}</span>
+            {:else}
+              <span class="vd-model-orb" aria-hidden="true"></span>
+            {/if}
+            <span id="run-model-label" class="vd-model-label">{modelTitle}</span>{@html icon('model-chev')}
           </button>
-          {#if processing}
-            <button id="stop-btn" type="button" class="vd-stop-btn" title="停止生成" disabled={stopping || state==='cancelling' || !connected} onclick={stopTurn}>
+          {#if busy}
+            <button id="stop-btn" type="button" class="vd-stop-btn" title="停止任务" disabled={stopping || state==='cancelling' || !connected} onclick={stopTurn}>
               <span class="vd-stop-ring" aria-hidden="true"></span>{@html icon('stop')}<span class="sr-only">停止</span>
             </button>
           {:else}
@@ -2177,6 +2369,9 @@
           <div class="vd-popover-head">
             <div class="vd-popover-title-row">
               <strong>当前选区 <span style="font:500 10px/1 var(--font-mono);color:var(--vd-faint)">{selectionCount} 个图层</span></strong>
+              {#if capabilities?.detachedSelection}
+                <button class="vd-mini-btn" type="button" onclick={toggleSelection}>不带选区提问</button>
+              {/if}
               <button id="selection-close-btn" type="button" class="vd-icon-btn is-small" aria-label="关闭当前选区" onclick={() => popover=null}>{@html icon('close')}</button>
             </div>
           </div>
@@ -2236,7 +2431,7 @@
             <p role="status">{teamStatusMessage || '暂时无法读取团队技能，请稍后刷新。'}</p>
           {/if}
           {#if manualSync}
-            {#if !syncing}
+            {#if !syncing && (!capabilities.passiveTeamSync || capabilities.canRetryTeamSync)}
               <p class="vd-sync-note">必要时会在独立的豆包会话里发一次「你好」。</p>
             {/if}
             {#if skillSyncError}<p role="status">{skillSyncError}</p>{/if}
@@ -2275,7 +2470,7 @@
           connectorVersion={installed.connector || detectedVersion}
           updating={updating || verifyingUpdate} {disconnect} {setupAction} {recovery}
           latest={!!releases.connector && !availableUpdate && !hasUpdate && !releaseError} phase={connectorUpdate.phase}
-          disconnectDisabled={busy || sending || updating || !!openingChat || creatingChat} />
+          disconnectDisabled={anyBusy || sending || addingFiles || updating || !!openingChat || creatingChat || confirmDiscard} />
       </div>
     </section>
   {/if}
@@ -2300,8 +2495,9 @@
             {#if drawer && renaming===chat.id}
               {@render titleInput(chat.id,chat.title)}
             {:else}
+              {@const title = !chat.seq && !chat.renamed ? drafts[chat.id]?.prompt || drafts[chat.id]?.attachments[0]?.name || chat.title : chat.title}
               <button type="button" class="vd-drawer-item-main" data-chat-id={chat.id} disabled={!connected || !!openingChat} onclick={() => selectChat(chat.id)}>
-                <span class="vd-drawer-item-title" title={chat.title}>{chat.title}</span>
+                <span class="vd-drawer-item-title" title={title}>{title}</span>
                 <span class="vd-drawer-item-meta">
                   {#if stateLabels[chat.state] && chat.state !== 'done'}
                     {@const working = ['connecting','running','finishing','cancelling'].includes(chat.state)}
@@ -2315,9 +2511,7 @@
                       {/if}
                     </span>
                   {/if}
-                  {#if chat.latestOutcome?.delivery}
-                    <span>已核验 {chat.latestOutcome.delivery.verified}/{chat.latestOutcome.delivery.total}</span>
-                  {/if}
+                  {#if chat.state?.startsWith('waiting_')}<span>{stateLabels[chat.state]}</span>{/if}
                   <span>{historyTime(chat.updatedAt)}</span>
                 </span>
               </button>

@@ -156,6 +156,7 @@ body { --cv-blue: #3B9BFF; color-scheme: dark; }
 .vd-frame.is-busy .vd-logo .mk-eyes { animation: mk-look 1.1s var(--ease-soft) infinite; }
 
 #history-drawer-btn { position: absolute; left: 8px; top: 9px; z-index: 46; }
+.vd-history-alert { position:absolute; right:-1px; top:0; background:var(--vd-warning); color:var(--vd-paper); min-width:14px; height:14px; line-height:14px; border-radius:8px; font-size:10px; font-weight:700; box-shadow:0 0 0 2px var(--vd-paper); }
 .vd-conv-bar { padding-left: 34px; flex: 1; min-width: 0; display: flex; align-items: center; gap: 2px; }
 .vd-conv-left { display: flex; align-items: center; gap: 2px; min-width: 0; flex: 1; }
 .vd-conv-select, .vd-new-chat, .vd-icon-btn {
@@ -253,6 +254,7 @@ body { --cv-blue: #3B9BFF; color-scheme: dark; }
    Chat body & messages
    --------------------------------------------------------------- */
 .vd-body { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; }
+.vd-turns { display:flex; flex-direction:column; flex:none; gap:22px; }
 .vd-messages {
   flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px 22px;
   display: flex; flex-direction: column; gap: 22px;

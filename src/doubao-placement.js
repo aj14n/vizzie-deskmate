@@ -17,7 +17,12 @@ export function requestPlacement(sendNative, request) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       pending.delete(requestId);
-      reject(Error('未收到画布回执，请检查画布后重试。'));
+      // A slow placement may already have reached the canvas. Locate the
+      // indexed layer via the same queue, never resubmit the image.
+      if (request.action === 'place') {
+        const { fileKey, chatId, assetId } = request;
+        resolve(requestPlacement(sendNative, { action: 'locate', fileKey, chatId, assetId }));
+      } else reject(Error('暂时无法定位图片，请重新连接画布。'));
     }, 15000);
     pending.set(requestId, { resolve, reject, timer });
     try {

@@ -14,8 +14,8 @@ import { doubaoReplies, latestTurnOutcome } from '../bridge/doubao-reply.js';
 const source = fs.readFileSync(new URL('../src/components/DoubaoApp.svelte', import.meta.url), 'utf8').match(/<script lang="ts">([\s\S]*?)<\/script>/)[1];
 const ast = ts.createSourceFile('DoubaoApp.ts', source, ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS);
 const tested = [
-  'cancel', 'submit', 'snapshot', 'addFiles', 'remainingInputBytes', 'openChat', 'registerChatView', 'changePermissionMode', 'teamSkills', 'skillReady', 'canCheckReleases', 'checkReleases', 'pair', 'watchSetup', 'saveSetup', 'finishSetup',
-  'canvasStatusLabel', 'permissionOptionLabel', 'togglePanel', 'applyPanelState', 'native', 'permission', 'connectEvents', 'receive', 'rememberEvents',
+  'cancel', 'stopTurn', 'submit', 'snapshot', 'addFiles', 'remainingInputBytes', 'openChat', 'registerChatView', 'changePermissionMode', 'teamSkills', 'skillReady', 'canCheckReleases', 'checkReleases', 'pair', 'watchSetup', 'saveSetup', 'finishSetup',
+  'hasInput', 'settleDraft', 'matchesDraft', 'findSubmission', 'disconnect', 'newChat', 'toggleSelection', 'watchMessages', 'trackScroll', 'permissionOptionLabel', 'togglePanel', 'applyPanelState', 'native', 'permission', 'connectEvents', 'receive', 'rememberEvents',
   'boundRecovery', 'recoverUpdate', 'copyUpdateHelp',
   'setLocalIssue', 'reachedVersion', 'clearVerifiedRecovery', 'decodeUpdate', 'noteUpdateDelay', 'readConnectorUpdate', 'scheduleConnectorUpdate', 'updateConnector', 'migrateLegacy', 'useMigrationHelper', 'validateCapabilities', 'recordInstalled',
   'readCapabilities', 'hasUnloadedTeamSkills', 'syncInstalled', 'refreshConnection', 'refreshTeamOnReturn', 'refreshFrom', 'watchNativeInstall', 'awaitingNativeSkills', 'syncTeamAfterInstall', 'canSyncTeam',
@@ -44,7 +44,7 @@ function view(overrides = {}) {
     model: 'sol', effort: 'medium', skill: '', savedPermissionMode: 'ask_always',
     capabilities: { models: [], preferred: { model: 'sol', effort: 'medium' } },
     viewGeneration: 0, openingChat: '', executionOpen: {}, eventCache: new Map(), save: () => {},
-    selection: null, fileIndex: undefined,
+    selection: null, fileIndex: undefined, accountScope: undefined, waitingElsewhere: [], anyBusy:false, busy:false, addingFiles:false, creatingChat:false, confirmDiscard:false, promptInput:null, awayFromLatest:false,
     skillSyncRequest: undefined, skillSyncError: '', refreshBusy: false,
     lastNativeRefresh: 0, nativeSettleTimer: undefined, inventoryRevision: 0, readingInventory: 0, refreshing: false, teamRefreshPending: false, teamInstallPending: false,
     teamReturnTimer: undefined, teamConfig: null, knowledge: null, knowledgeRevision: 0, checkingKnowledge: false, knowledgeNotice: '', knowledgeUpdating: false, teamVersion: '',
@@ -89,10 +89,8 @@ function view(overrides = {}) {
   return { context, requestSent, respond: () => finish({}) };
 }
 
-test('canvas status needs a successful write and permission labels preserve custom scope', () => {
+test('permission labels preserve custom scope', () => {
   const { context: panel } = view({ livePermissionLabels: { allow_once: '本次允许', allow_always: '始终允许' } });
-  for (const status of ['verified', 'mixed']) assert.equal(panel.canvasStatusLabel(status), '画布已修改');
-  for (const status of ['uncertain', null]) assert.equal(panel.canvasStatusLabel(status), '');
   assert.equal(panel.permissionOptionLabel({ kind: 'allow_once', name: 'Allow once' }), '本次允许');
   const scoped = '仅允许在当前文件夹中读取';
   assert.equal(panel.permissionOptionLabel({ kind: 'allow_always', name: scoped }), scoped);
@@ -1043,6 +1041,8 @@ test('submit clears only its own chat draft after navigation', async () => {
   await pending;
   assert.equal(a.context.state, 'running');
   assert.equal(a.context.drafts.B.prompt, 'B draft');
+  assert.equal(a.context.drafts.A.prompt, 'task');
+  a.context.receive(event(1,'started',{},'request'), 'A');
   assert.equal(a.context.drafts.A.prompt, '');
 });
 
@@ -1492,6 +1492,7 @@ test('submitting a selected skill carries its version and digest through the sna
   assert.equal(body.expectedTeamVersion, '0.2.3');
   assert.equal(body.minimumSkillVersion, '0.2.2');
   assert.equal(body.expectedSkillHash, 'hash-a');
+  context.receive(event(1,'started',{},'request'), 'A');
   context.skill = '';
   context.drafts.A.prompt = 'regular turn';
   await context.submit();
@@ -1540,8 +1541,8 @@ test('expired approval is identified when its original reply is restored', () =>
   assert.equal(turn.steps[0].resolution, '确认已失效');
 });
 
-function nativeHost(executeOperations) {
-  const calls = [], sent = [], stored = new Map();
+function nativeHost(executeOperations, fileKey = 'file-a', stored = new Map()) {
+  const calls = [], sent = [];
   const page = { type: 'PAGE', id: '1:1', selection: [{ id: '1:3' }] };
   const node = { type: 'FRAME', id: '2:1', parent: page };
   let position = { x: 40, y: 120 };
@@ -1551,7 +1552,7 @@ function nativeHost(executeOperations) {
     scrollAndZoomIntoView: nodes => calls.push(['zoom', ...nodes]),
   };
   const figma = {
-    fileKey: 'file-a', viewport, currentPage: page,
+    fileKey, viewport, currentPage: page,
     showUI: () => calls.push(['show']), on: () => {},
     setCurrentPageAsync: async page => calls.push(['page', page]),
     getNodeByIdAsync: async id => id === node.id ? node : null,
@@ -1601,9 +1602,13 @@ test('native collapse docks the existing panel and restores its position without
 
 test('node navigation distinguishes a different file and a deleted target', async () => {
   const { figma, calls, sent, node } = nativeHost();
+  const links = [];
+  figma.openExternal = url => links.push(url);
   await figma.ui.onmessage({ type: 'open-node', fileKey: 'other-file', nodeId: node.id });
+  assert.deepEqual(links, ['https://www.figma.com/design/other-file?node-id=2%3A1']);
+  await figma.ui.onmessage({ type: 'open-node', fileKey: '../invalid', nodeId: node.id });
   assert.equal(sent.at(-1).type, 'error');
-  assert.match(sent.at(-1).error, /另一个 Figma 文件.*打开设计同桌插件后重试/);
+  assert.equal(links.length, 1);
   await figma.ui.onmessage({ type: 'open-node', fileKey: figma.fileKey, nodeId: 'deleted' });
   assert.match(sent.at(-1).error, /已删除/);
   assert.deepEqual(calls, [['show']]);
@@ -1763,7 +1768,7 @@ test('copying starts automatic setup without a second user action', async t => {
   assert.equal(context.setup, undefined);
 });
 
-test('a slow install explains retry in the same conversation while polling continues', async t => {
+test('a slow install keeps polling without prompting another installation', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let grant, paired;
   const { context } = view({
@@ -1775,7 +1780,8 @@ test('a slow install explains retry in the same conversation while polling conti
   await settled();
   t.mock.timers.tick(60000);
   await settled();
-  assert.match(context.setupHint,/原对话.*重试/);
+  assert.match(context.setupHint,/查看安装进度/);
+  assert.doesNotMatch(context.setupHint,/重试/);
   grant='b'.repeat(64);
   t.mock.timers.tick(2000);
   await settled();
@@ -2045,6 +2051,7 @@ test('page confirmation preserves the draft, takes a fresh snapshot and only con
   assert.equal(requests[1].confirmTarget,undefined);
   await context.submit(context.drafts.A.targetWarning.token);
   assert.equal(requests[2].confirmTarget,'confirm-this-page');
+  context.receive(event(1,'started',{},'request'), 'A');
   assert.equal(context.drafts.A.prompt,'');
   assert.equal(context.drafts.A.targetWarning,undefined);
 });

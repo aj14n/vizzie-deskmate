@@ -110,9 +110,10 @@
           <strong>在豆包工作点击「新工作任务」，<br />粘贴并发送指令，自动执行安装</strong>
           {#if syncDelayed}
             <p role="status">暂未同步成功，请确认本机连接器正在运行。</p>
-          {:else if waiting && !manual}
+          {:else if connecting}
             <p class="connecting" role="status"><i class="spinner" aria-hidden="true"></i>连接中...</p>
-            {#if !connecting && !setupHint}<p>如弹出登录窗口，用飞书或豆包 App 扫码，在手机上确认后会自动继续。</p>{/if}
+          {:else if waiting && !manual && !setupHint}
+            <p>如弹出登录窗口，用飞书或豆包 App 扫码确认。</p>
           {/if}
         </li>
       </ol>
