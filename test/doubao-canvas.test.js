@@ -214,6 +214,46 @@ test('missing, started, partial, evicted and mismatched receipts never produce c
   assert.equal(r.creations(),1);
 });
 
+test('only a fresh pre-mutation refusal is journaled and can be read from the exact target',async()=>{
+  const r=runtime();
+  const {call,query,key}=receiptMessages(r,[{op:'set',nodeId:'4:999',props:{x:8}}]);
+  const proof={fileKey:query.fileKey,pageId:query.pageId};
+  await r.host.ui.onmessage(call);
+  assert.deepEqual({...r.sent.at(-1).notApplied},proof);
+  assert.equal(r.storage.get(key).state,'rejected');
+  await r.host.ui.onmessage(query);
+  assert.equal(r.sent.at(-1).state,'rejected');
+  assert.deepEqual({...r.sent.at(-1).notApplied},proof);
+  for(const invalid of [{...query,digest:'b'.repeat(64)},{...query,pageId:'9:0'}]){
+    await r.host.ui.onmessage(invalid);
+    assert.equal(r.sent.at(-1).state,'unavailable');
+    assert.equal(r.sent.at(-1).notApplied,undefined);
+  }
+  for(const prior of [{state:'started',digest:call.digest},{state:'started',digest:'b'.repeat(64)}]){
+    r.storage.set(key,prior);
+    await r.host.ui.onmessage(call);
+    assert.ok(r.sent.at(-1).error);
+    assert.equal(r.sent.at(-1).notApplied,undefined);
+    assert.equal(r.storage.get(key),prior);
+  }
+});
+
+test('the first setter can throw after changing a node even when no operation returned',async()=>{
+  const r=runtime(),n=r.create('FRAME');
+  const {call,query,key}=receiptMessages(r,[{op:'set',nodeId:n.id,props:{x:8}}]);
+  let writes=0,x=0;
+  Object.defineProperty(n,'x',{get:()=>x,set:value=>{x=value;writes++;throw Error('Setter failed');}});
+  await r.host.ui.onmessage(call);
+  assert.equal(x,8);
+  assert.ok(r.sent.at(-1).error);
+  assert.equal(r.sent.at(-1).notApplied,undefined);
+  assert.equal(r.storage.get(key).state,'started');
+  await r.host.ui.onmessage(query);
+  assert.equal(r.sent.at(-1).state,'unavailable');
+  await r.host.ui.onmessage(call);
+  assert.equal(writes,1);
+});
+
 test('existing mixed native text keeps fonts, weight, hyperlink and fills through local range edits',async()=>{
   const r=runtime();
   const prefix='周四 👍 报名。\n';
@@ -501,6 +541,7 @@ test('a call that expires in the queue never starts a later canvas mutation',asy
   const queued=r.message([{op:'create',type:'FRAME'}]);queued.expiresAt=Date.now()+10;
   await Promise.all([first,r.host.ui.onmessage(queued)]);
   assert.equal(r.creations(),0);assert.match(r.sent.at(-1).error,/已过期/);
+  assert.deepEqual({...r.sent.at(-1).notApplied},{fileKey:binding.fileKey,pageId:binding.pageId});
 });
 
 

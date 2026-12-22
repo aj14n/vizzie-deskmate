@@ -3600,7 +3600,7 @@ test('an unreadable or non-owned attachment stops the entire turn before prompt'
 
 async function hostedCanvas(t) {
   const {runtime}=await import('./doubao-canvas-fixture.js');
-  const {host}=runtime();
+  const {host,setFontWait}=runtime();
   const bridge=await fixture(t),{b,fake,request}=bridge,chat=b.store.create();
   const page={...selection,fileKey:host.fileKey,pageId:host.currentPage.id};
   const peer=await canvasPeer(t,bridge,page,1,host);
@@ -3613,8 +3613,118 @@ async function hostedCanvas(t) {
     assert.equal((await request('/chats/'+chat.id+'/cancel',{requestId:chat.requestId})).status,202);
     await until(()=>chat.state==='cancelled');
   };
-  return {host,chat,peer,submit,stop};
+  return {host,chat,peer,submit,stop,setFontWait,bridge,page};
 }
+
+test('invalid batch parameters never reserve the output and a new call can correct them',async t=>{
+  const {host,peer,submit,chat,stop}=await hostedCanvas(t);
+  const client=await submit('Create two cards');
+  const draw=(client,name,valid)=>client.callTool({name:'figma_operations',arguments:{description:'Make card',operations:[
+    {op:'create',type:'FRAME',as:'card',props:{name},...(valid?{deliverable:true}:{})},
+    {op:'create',type:'TEXT',parentId:'@card',props:{characters:name},...(valid?{}:{deliverable:'@card'})},
+  ]}});
+  for(const name of ['First','Second']){
+    const response=await draw(client,name,false);
+    assert.equal(response.isError,true);
+    assert.match(response.content[0].text,/交付节点标记无效/);
+  }
+  assert.equal(peer.calls().length,0);
+  assert.equal(chat.events.some(e=>e.kind==='canvas_started'),false);
+  assert.equal(Object.keys(chat.toolReceipts??{}).length,0);
+  assert.equal((await draw(client,'First',true)).isError,undefined);
+  await stop();
+  const next=await submit('Continue');
+  assert.equal((await draw(next,'Second',true)).isError,undefined);
+  assert.deepEqual(host.currentPage.children.map(n=>n.name),['First','Second']);
+  assert.equal(peer.calls().length,2);
+});
+
+test('a failed precondition permits a new invocation but never replays the rejected call',async t=>{
+  const {host,peer,submit,chat,stop,setFontWait}=await hostedCanvas(t);
+  const client=await submit('Add title');
+  const run=callId=>client.callTool({name:'figma_operations',arguments:{callId,description:'Create title',operations:[
+    {op:'inspect',nodeId:'page'},
+    {op:'create',type:'TEXT',props:{characters:'Title',fontName:{family:'Fixture',style:'Book'}},deliverable:true},
+  ]}});
+  const original=randomUUID();
+  setFontWait(async()=>{throw Error('Font missing');});
+  const response=await run(original);
+  assert.equal(response.isError,true);
+  assert.equal(host.currentPage.children.length,0);
+  assert.equal(chat.toolReceipts[peer.calls()[0].operationKey].state,'failed');
+  setFontWait(async()=>{});
+  assert.equal((await run(original)).isError,true);
+  assert.equal(peer.calls().length,1);
+  assert.equal((await run(randomUUID())).isError,undefined);
+  assert.equal(host.currentPage.children.length,1);
+  await stop();
+  const {doubaoReplies}=await import('../bridge/doubao-reply.js');
+  const reply=doubaoReplies(chat.events,chat.state).at(-1);
+  assert.equal(reply.outcome.canvas,'verified');
+  assert.equal(reply.canvas.needsReadback,false);
+  assert.equal(reply.uncertainWork,'');
+});
+
+test('a lost pre-mutation refusal requires the original journal before allowing a new write',async t=>{
+  const {bridge,page,host,chat,peer,submit,stop,setFontWait}=await hostedCanvas(t);
+  const client=await submit('Create a title');
+  const draw=client=>client.callTool({name:'figma_operations',arguments:{description:'Add title',operations:[
+    {op:'create',type:'TEXT',props:{name:'Title',fontName:{family:'Fixture',style:'Book'}},deliverable:true},
+  ]}});
+  setFontWait(async()=>{throw Error('Font missing');});
+  host.ui.postMessage=message=>{
+    if(message.type==='canvas_result')void peer.close();
+    else peer.send(message);
+  };
+  assert.equal((await draw(client)).isError,true);
+  const receipt=chat.toolReceipts[peer.calls()[0].operationKey];
+  assert.equal(receipt.state,'unknown');
+  assert.equal(host.currentPage.children.length,0);
+  await stop();
+  const next=await submit('Continue');
+  const other=await canvasPeer(t,bridge,page);
+  const [lookup]=other.lookups();
+  const rejection={...lookup,type:'canvas_receipt_result',state:'rejected',notApplied:{fileKey:page.fileKey,pageId:page.pageId}};
+  other.send({...rejection,requestId:chat.requestId});
+  other.send({...rejection,notApplied:{...rejection.notApplied,pageId:'9:0'}});
+  await other.flush();
+  assert.equal(receipt.state,'unknown');
+  assert.equal((await draw(next)).isError,true);
+  assert.equal(other.calls().length,0);
+  await other.close();
+
+  const recovered=await canvasPeer(t,bridge,page,1,host);
+  await until(()=>receipt.state==='failed');
+  assert.equal(recovered.calls().length,0);
+  const {doubaoReplies}=await import('../bridge/doubao-reply.js');
+  assert.equal(doubaoReplies(chat.events,chat.state)[0].outcome.canvas,null);
+  setFontWait(async()=>{});
+  assert.equal((await draw(next)).isError,undefined);
+  assert.equal(host.currentPage.children.length,1);
+});
+
+test('an older or mismatched write error remains ambiguous regardless of its text',async t=>{
+  const bridge=await fixture(t),{b,request,fake}=bridge,chat=b.store.create();
+  await request('/chats/'+chat.id+'/turn',body());
+  await until(()=>fake.prompts.length===1);
+  const peer=await canvasPeer(t,bridge,selection,null);
+  const client=await nativeClient(t,fake,chat.id);
+  const draw=name=>client.callTool({name:'figma_operations',arguments:{description:name,operations:[
+    {op:'create',type:'FRAME',props:{name}},
+  ]}});
+  for(const [index,proof] of [undefined,{fileKey:selection.fileKey,pageId:'9:0'}].entries()){
+    const name='Card '+index;
+    const pending=draw(name);
+    await until(()=>peer.calls().length===index+1);
+    const {operationKey,callId,digest,binding}=peer.calls()[index];
+    peer.send({type:'canvas_result',operationKey,callId,digest,chatId:chat.id,requestId:binding.requestId,
+      error:'交付节点标记无效。',notApplied:proof});
+    assert.equal((await pending).isError,true);
+    assert.equal(chat.toolReceipts[operationKey].state,'unknown');
+    assert.equal((await draw(name)).isError,true);
+    assert.equal(peer.calls().length,index+1);
+  }
+});
 
 test('a stopped canvas batch keeps exactly eight editable outputs across continuation',async t=>{
   const {host,peer,submit,stop}=await hostedCanvas(t);

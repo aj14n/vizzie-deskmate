@@ -10,3 +10,4 @@ export const CANVAS_PROTOCOL: number;
 export const EXPORT_FORMATS: Record<string, [string, string]>;
 export const MAX_EXPORT_BYTES: number;
 export const EXPORT_CHUNK_BYTES: number;
+export function validateOperations(operations: unknown): void;
