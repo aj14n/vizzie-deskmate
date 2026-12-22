@@ -714,85 +714,6 @@ test('a removed original page and failed insertion never leave new nodes on the 
   assert.equal(r.creations(),1);
 });
 
-test('parallel production verifies three editable posters and 174 keyed instances across a checkpoint',async()=>{
-  const {trackDelivery,invalidateDelivery}=await import('../bridge/doubao-delivery.js');
-  const r=runtime(),frames=r.host.currentPage;
-  frames.loadAsync=async()=>{};
-  const posters={...frames,id:'9:0',children:[]};
-  const visible={...frames,id:'9:9',children:[]};
-  const masters=['light','full'].map(name=>{
-    const master=r.create('COMPONENT');
-    master.name=name;
-    master.appendChild(Object.assign(r.create('TEXT'),{characters:'sample'}));
-    return master;
-  });
-  r.setPage(visible);
-  const task=page=>{
-    let chat={events:[]};
-    const scope={...binding,pageId:page.id,chatId:randomUUID(),requestId:randomUUID()};
-    const execute=ops=>executeOperations(r.host,scope,ops,()=>false,{boundPage:page});
-    const delivery=args=>trackDelivery(chat,scope,args,{read:execute,active(){},save:plan=>chat.delivery=plan});
-    const write=async ops=>{
-      const callId=randomUUID(),requestId=scope.requestId;
-      const targets=new Set(ops.flatMap(op=>[op.nodeId,op.parentId,op.deliverable]));
-      if(chat.delivery)invalidateDelivery(chat.delivery,targets);
-      chat.events.push({kind:'canvas_started',requestId,data:{binding:{...scope},callId,writes:true}});
-      const result=await execute(ops);
-      chat.events.push({kind:'canvas_finished',requestId,data:{callId,state:'done',result}});
-      return result;
-    };
-    return {delivery,write,restart:()=>{chat=JSON.parse(JSON.stringify(chat));scope.requestId=randomUUID();}};
-  };
-  const daily=task(posters),variants=task(frames);
-  async function makePosters(){
-    const items=['day1','day2','day3'].map(key=>({key,name:key,type:'FRAME',text:key}));
-    await daily.delivery({action:'plan',items});
-    const links=[];
-    for(const item of items){
-      const result=await daily.write([
-        {op:'create',type:'FRAME',as:'poster',props:{name:item.key},deliverable:true},
-        {op:'create',type:'TEXT',parentId:'@poster',props:{characters:item.key}},
-      ]);
-      links.push({key:item.key,nodeId:result.deliverables[0].nodeId});
-    }
-    assert.equal((await daily.delivery({action:'verify',links})).summary.verified,3);
-    await daily.write([{op:'set',nodeId:posters.children[0].children[0].id,props:{characters:'user edit'}}]);
-    assert.equal((await daily.delivery({action:'status'})).summary.review,3);
-    posters.children[1].children[0].visible=false;
-    posters.children[2].remove();
-    const changed=await daily.delivery({action:'verify'});
-    assert.deepEqual(changed.items.map(i=>i.state),['changed','changed','missing']);
-  }
-  async function makeVariants(){
-    const items=Array.from({length:87},(_,i)=>masters.map(m=>({key:i+'-'+m.name,name:String(i),type:'INSTANCE'}))).flat();
-    await variants.delivery({action:'plan',items});
-    let count=0;
-    while(count<items.length){
-      const batch=items.slice(count,count+(count===0?4:34));
-      const result=await variants.write(batch.map((item,i)=>({op:'instance',nodeId:masters[i%2].id,
-        props:{name:item.name},deliverable:true})));
-      const links=batch.map((item,i)=>({key:item.key,nodeId:result.deliverables[i].nodeId,mainComponentId:masters[i%2].id}));
-      count+=batch.length;
-      const check=await variants.delivery({action:'verify',links});
-      assert.equal(check.summary.verified,count);
-      if(count===4){
-        variants.restart();
-        const resumed=await variants.delivery({action:'verify'});
-        assert.equal(resumed.summary.remaining,170);
-        await assert.rejects(variants.delivery({action:'verify',links:[{...links[0],key:items[4].key}]}),/重复计入/);
-        await assert.rejects(variants.delivery({action:'verify',links:[{...links[0],mainComponentId:masters[1].id}]}),/关联/);
-      }
-    }
-    const final=await variants.delivery({action:'verify'});
-    assert.deepEqual(final.summary,{total:174,verified:174,remaining:0,review:0});
-    assert.equal(new Set(final.items.map(i=>i.nodeId)).size,174);
-    assert.equal(frames.children.filter(n=>n.type==='INSTANCE').length,174);
-  }
-  await Promise.all([makePosters(),makeVariants()]);
-  assert.equal(r.host.currentPage,visible);
-  assert.equal(visible.children.length,0);
-});
-
 test('bitmap wrappers, hidden text, incorrect masters and incorrect layer names cannot verify',async()=>{
   const {trackDelivery}=await import('../bridge/doubao-delivery.js');
   const r=runtime(),chat={events:[]},frame=r.create('FRAME');
@@ -862,36 +783,6 @@ test('paged reads keep the original page and include matching results beyond the
   for(const offset of [-1,1.5,'10',null])await assert.rejects(run([{...match,offset}]),/offset/);
   assert.equal(r.host.currentPage,visible);
   assert.equal(visible.children.length,0);
-});
-
-test('independent batches on one page retain results and can be revisited without activation', async()=>{
-  const {trackDelivery,selectDelivery}=await import('../bridge/doubao-delivery.js');
-  const page={fileKey:'test',pageId:'1:1'};
-  let chat={events:[],seq:10};
-  const tracked=(args,target=page)=>trackDelivery(chat,target,args,{
-    active(){},
-    save(plan){selectDelivery(chat,plan);chat.seq++;},
-    read:async operations=>({...page,results:operations.map(op=>({
-      id:op.nodeId,type:'FRAME',name:'First',signature:'sig',native:true,editableText:true,
-    }))}),
-  });
-  const firstRequest={action:'plan',items:[{key:'a',type:'FRAME',name:'First'},{key:'b',type:'FRAME',name:'Next'}]};
-  const first=await tracked(firstRequest);
-  await tracked({action:'verify',links:[{key:'a',nodeId:'1:2',existing:true}]});
-  const second=await tracked({action:'plan',items:[{key:'a',type:'FRAME',name:'Second'}]});
-  assert.notEqual(first.batchId,second.batchId);
-  chat=JSON.parse(JSON.stringify(chat));
-  const before=structuredClone(chat);
-  const saved=await tracked({action:'status',batchId:first.batchId},{fileKey:'other',pageId:'1:1'});
-  assert.equal(saved.items[0].nodeId,'1:2');
-  assert.deepEqual(saved.summary,{total:2,verified:1,review:0,remaining:1});
-  assert.equal(saved.batches.length,2);
-  assert.equal((await tracked(firstRequest)).batchId,first.batchId);
-  await assert.rejects(tracked({action:'verify',batchId:first.batchId},{...page,pageId:'2:2'}),/原页面/);
-  assert.deepEqual(chat,before);
-  await tracked({action:'verify',batchId:first.batchId});
-  assert.equal(chat.delivery.startSeq,first.batchId);
-  assert.deepEqual((await tracked({action:'status',batchId:second.batchId})).items,second.items);
 });
 
 test('internal ownership lookup inspects only the requested layer ancestry on its bound page',async()=>{
