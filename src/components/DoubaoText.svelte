@@ -1,4 +1,5 @@
 <script module lang="ts">
+  import { doubaoGeneratedImageLinks } from '../doubao-generated-image.js';
   import { figmaNodeTarget, isFigmaNodeLink } from '../../bridge/doubao-reply.js';
 
   type Layer = { fileKey: string; nodeId: string; name?: string };
@@ -6,7 +7,6 @@
     | { type: 'text' | 'block' | 'code'; text: string }
     | { type: 'bold'; children: Part[] }
     | { type: 'images'; hrefs: string[] }
-    | { type: 'status'; warning: boolean; text: string }
     | { type: 'link'; text: string; href: string; target: Layer | null };
 
   function tokenize(value: string, imageLinks?: Set<number>): Part[] {
@@ -48,36 +48,11 @@
     return parts;
   }
 
-  export function unlinkedLayers(layers: Layer[], body: { text: string }[]) {
-    if (!layers.length) return layers;
-    const linked = new Set<string>();
-    const key = (layer: Layer) => layer.fileKey + '/' + layer.nodeId;
-    function collect(parts: Part[]) {
-      for (const part of parts) {
-        if (part.type === 'link' && part.target) linked.add(key(part.target));
-        if (part.type === 'bold') collect(part.children);
-      }
-    }
-    for (const { text } of body) if (/figma\.com\//i.test(text)) collect(tokenize(text));
-    return layers.filter(layer => !linked.has(key(layer)));
-  }
-</script>
-
-<script lang="ts">
-  import { SvelteSet } from 'svelte/reactivity';
-  import DoubaoNodeLink from './DoubaoNodeLink.svelte';
-  import { doubaoGeneratedImageLinks } from '../doubao-generated-image.js';
-
-  let { text, openNode, previewGeneratedImages = false, rich = false, currentFile }: {
-    text: string; openNode: (fileKey: string, nodeId: string) => void; previewGeneratedImages?: boolean; rich?: boolean; currentFile?: string;
-  } = $props();
-  const failedPreviews = new SvelteSet<string>();
-
   type Block = { type: 'paragraph'; parts: Part[] } | { type: 'list'; rows: Part[][] }
     | { type: 'table'; headers: Part[][]; rows: Part[][][] };
 
   // Preserve fenced content and signed image URLs. Parse only the structured text the panel renders.
-  const blocks = $derived.by(() => {
+  function parseBlocks(text: string, rich: boolean, previewGeneratedImages: boolean): Block[] {
     const value = (text || '').trim();
     const images = previewGeneratedImages ? doubaoGeneratedImageLinks(value) : undefined;
     const result: Block[] = [];
@@ -86,11 +61,7 @@
     }
     const lines = value.split(/\r?\n/);
     const bullet = /^\s*[-*+]\s+/;
-    const cells = (line: string) => line.trim().slice(1, -1).split('|').map((cell): Part[] => {
-      // Only explicit status markers get a colored dot. Never infer a result from the label.
-      const marker = cell.trim().match(/^(✅|⚠️?)\s+(.+)$/u);
-      return marker ? [{ type: 'status', warning: marker[1] !== '✅', text: marker[2] }] : tokenize(cell.trim());
-    });
+    const cells = (line: string) => line.trim().slice(1, -1).split('|').map(cell => tokenize(cell.trim()));
     const row = (line: string) => /^\s*\|.+\|\s*$/.test(line);
     const table = (i: number) => row(lines[i]) && /^\s*\|(?:\s*:?-{3,}:?\s*\|)+\s*$/.test(lines[i + 1]);
     let i = 0;
@@ -113,7 +84,43 @@
       }
     }
     return result;
-  });
+  }
+
+  export function unlinkedLayers(layers: Layer[], body: { text: string }[], previewGeneratedImages: boolean) {
+    if (!layers.length) return layers;
+    const linked = new Set<string>();
+    const key = (layer: Layer) => layer.fileKey + '/' + layer.nodeId;
+    function collect(parts: Part[]) {
+      for (const part of parts) {
+        if (part.type === 'link' && part.target) linked.add(key(part.target));
+        if (part.type === 'bold') collect(part.children);
+      }
+    }
+    for (const { text } of body) {
+      if (!/figma\.com\//i.test(text)) continue;
+      for (const block of parseBlocks(text, true, previewGeneratedImages)) {
+        if (block.type === 'paragraph') collect(block.parts);
+        else if (block.type === 'list') block.rows.forEach(collect);
+        else {
+          block.headers.forEach(collect);
+          for (const row of block.rows) row.forEach(collect);
+        }
+      }
+    }
+    return layers.filter(layer => !linked.has(key(layer)));
+  }
+</script>
+
+<script lang="ts">
+  import { SvelteSet } from 'svelte/reactivity';
+  import DoubaoNodeLink from './DoubaoNodeLink.svelte';
+
+  let { text, openNode, previewGeneratedImages = false, rich = false, currentFile }: {
+    text: string; openNode: (fileKey: string, nodeId: string) => void; previewGeneratedImages?: boolean; rich?: boolean; currentFile?: string;
+  } = $props();
+  const failedPreviews = new SvelteSet<string>();
+
+  const blocks = $derived(parseBlocks(text, rich, previewGeneratedImages));
 </script>
 
 {#snippet content(tokens: Part[])}
@@ -132,8 +139,6 @@
           </span>
         {/each}
       </span>
-    {:else if part.type === 'status'}
-      <span class="vd-tag" class:is-ok={!part.warning} class:is-warn={part.warning}>{part.text}</span>
     {:else if part.type === 'link'}
       {#if part.target && (!currentFile || part.target.fileKey === currentFile)}
         <DoubaoNodeLink name={part.text} fileKey={part.target.fileKey} nodeId={part.target.nodeId} {openNode} inline />
@@ -176,7 +181,6 @@
 <style>
   .text { white-space:pre-wrap; overflow-wrap:anywhere; min-width: 0; }
   table { white-space: normal; }
-  .vd-tag { white-space: normal; }
   a { font:inherit; color:var(--vd-accent); text-decoration:underline; }
   .generated-images { display:grid; grid-template-columns:minmax(0,1fr); gap:10px; }
   .generated-image { display:grid; grid-template-columns:minmax(0,1fr); gap:5px; justify-items:start; }

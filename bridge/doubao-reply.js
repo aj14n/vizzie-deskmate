@@ -9,7 +9,7 @@ const toolNames = new Map(Object.entries({
   read: '读取文件', read_file: '读取文件', read_text_file: '读取文件',
   write: '写入文件', write_file: '写入文件', edit: '编辑文件',
   glob: '查找文件', grep: '搜索文件内容',
-  figma_context: '读取 Figma 选区', figma_operations: '操作 Figma 画布', figma_delivery: '核验画布成品',
+  figma_context: '读取 Figma 选区', figma_operations: '操作 Figma 画布', figma_delivery: '查看画布作品',
   publish_image: '展示图片', publish_file: '提供文件下载', local_runtime: '查找本地工作目录',
 }));
 const toolKinds = new Map(Object.entries({
@@ -17,20 +17,29 @@ const toolKinds = new Map(Object.entries({
   search: '搜索', execute: '运行命令', fetch: '获取数据',
 }));
 
-export function doubaoToolLabel(tool, fallback = '工具操作') {
+function toolInfo(tool, fallback) {
   const title = typeof tool?.title === 'string' ? tool.title : '';
-  const match = title.match(/^\s*([\w-]+)(?:[:：]\s*([\s\S]+))?\s*$/);
+  const match = title.match(/^\s*(?:vizzie-figma\s*\/\s*)?([\w-]+)(?:[:：]\s*([\s\S]+))?\s*$/i);
   const name = match?.[1].toLowerCase().replace(/^mcp__vizzie[-_]figma__/, '');
   const label = toolNames.get(name);
-  if (label) return { text: label, detail: match[2] };
+  if (label) return { name, text: label, detail: match[2] };
   return { text: title.trim() ? title : toolKinds.get(tool?.kind) || fallback };
 }
+
+export function doubaoToolLabel(tool, fallback = '工具操作') {
+  const { name, ...label } = toolInfo(tool, fallback);
+  return label;
+}
+
+const deliveryActions = new Map(Object.entries({
+  plan: '保存作品清单', status: '查看作品清单', verify: '检查画布作品',
+}));
 
 const canvasActions = new Map(Object.entries({
   inspect: ['查看图层', '查看@'], find: ['查找图层', '在@中查找图层'],
   text_ranges: ['读取文字', '读取@的文字'], fonts: ['查看字体'],
   main_component: ['查看主组件', '查看@的主组件'], export: ['导出设计', '导出@'],
-  export_image_fill: ['读取图片', '读取@的图片'], create: ['创建图层'],
+  export_image_fill: ['读取图片', '读取@的图片'], create: ['创建图层', '创建@'],
   set: ['修改图层', '修改@'], image: ['放入图片'], clone: ['复制图层', '复制@'],
   text_edit: ['修改文字', '修改@的文字'], reparent: ['移动图层', '移动@'], remove: ['删除图层', '删除@'],
   replace_image_fill: ['替换图片', '替换@的图片'], instance: ['创建实例', '用@创建实例'],
@@ -52,7 +61,7 @@ function canvasPermission(operations, selection, description) {
   for (const operation of operations) {
     const [action, named] = canvasActions.get(operation?.op) || ['操作画布'];
     const id = operation?.nodeId;
-    const name = id && nodes.get(id);
+    const name = operation?.op === 'create' ? operation.props?.name : id && nodes.get(id);
     if (named && typeof name === 'string' && name.trim() && name.trim() !== id) {
       actions.add(named.replace('@', () => '「' + name.trim() + '」'));
     } else if (operations.length === 1 && (description.startsWith(action.slice(0, 2))
@@ -67,14 +76,16 @@ function canvasPermission(operations, selection, description) {
 
 // Describe known requests from the actual arguments. A command's title cannot attest to its effects.
 export function permissionSummary(tool, selection) {
-  const { text, detail } = doubaoToolLabel(tool, '豆包未提供操作说明');
+  const { name, text, detail } = toolInfo(tool, '豆包未提供操作说明');
   const input = tool?.rawInput;
   if (typeof input?.command === 'string' || text === '运行命令') {
     return { text: '在本机运行命令', detail: tool?.description || input?.description || detail, command: input?.command };
   }
-  if (text === '操作 Figma 画布' && Array.isArray(input?.operations) && input.operations.length) {
+  const scope = [selection?.fileName, selection?.pageName].filter(Boolean).join(' / ');
+  if (name === 'figma_context') return { text, detail: scope };
+  if (name === 'figma_delivery') return { text: deliveryActions.get(input?.action) || tool.title, detail: scope };
+  if (name === 'figma_operations' && Array.isArray(input?.operations) && input.operations.length) {
     const description = canvasDescription(tool.description) || canvasDescription(input.description) || canvasDescription(detail);
-    const scope = [selection?.fileName, selection?.pageName].filter(Boolean).join(' / ');
     return { text: canvasPermission(input.operations, selection, description), detail: scope };
   }
   const path = input?.path || input?.file_path;
@@ -319,6 +330,10 @@ function collectTurns(history, currentState) {
         ]);
         step.withdrawn = data.outcome === 'cancelled';
         step.resolution = step.withdrawn ? '确认已失效' : decisions.get(kind) || '已处理';
+        if (!step.withdrawn) {
+          const summary = permissionSummary(step.tool, turn.headers.find(row => row.role === 'user')?.selection);
+          step.text = [summary.text, summary.detail].filter(Boolean).join(' · ');
+        }
       }
       // Closing a turn expires outstanding prompts after the final text.
       if (data.outcome !== 'cancelled') turn.lastWork = seq;
