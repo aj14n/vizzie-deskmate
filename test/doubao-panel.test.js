@@ -1,95 +1,281 @@
 import test from 'node:test';
-import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { promisify } from 'node:util';
+import { runPanel } from './doubao-panel-browser.js';
 
-// Run inside the built panel. Only the Figma host and the connector are simulated.
-function stopWhileWaiting() {
-  const chat = { id: 'A', state: 'idle', events: [], seq: 0, updatedAt: Date.now() };
-  const cancels = [];
-  window.postMessage = ({ pluginMessage }) => {
-    if (pluginMessage?.type !== 'init') return;
-    const init = { ...pluginMessage, protocol: 4, config: { token: 'test', chatId: chat.id } };
-    dispatchEvent(new MessageEvent('message', { data: { pluginMessage: init } }));
+// Only the Figma host and connector are simulated. Exercise the shipped editor and controls.
+async function session({ $, tick, native, check }) {
+  const config = document.createElement('script');
+  config.id = 'vizzie-team-config';
+  config.type = 'application/json';
+  config.textContent = JSON.stringify({ skillPackage: 'team', enterpriseOnly: true, minimumSkillVersion: '1.0.0' });
+  document.head.append(config);
+  const capabilities = {
+    connected: true, canvas: { protocol: 4 }, detachedSelection: true, models: [{ id: 'model' }],
+    permissionOptions: [{ value: 'ask_risky' }, { value: 'ask_always' }], teamSkillProtocol: 1,
+    team: { nativeUpdates: true, status: 'ready', packages: [{ source: 'enterprise', version: '2.0.0', skills: [
+      { name: 'poster', available: true, verified: true, packageHash: 'digest' },
+    ] }] },
   };
-  window.fetch = async (url, options) => {
+  const [a, b, c] = ['A', 'B', 'C'].map(id => ({ id, title: id, state: 'idle', seq: 0, events: [], updatedAt: Date.now() }));
+  Object.assign(a, { state: 'failed', permissionMode: 'always_allow', seq: 2, events: [
+    { seq: 1, requestId: 'older', kind: 'user', data: { text: 'earlier message' } },
+    { seq: 2, requestId: 'older', kind: 'finished', data: { state: 'failed', error: 'Earlier failure' } },
+  ] });
+  const socket = Promise.withResolvers(), posts = [];
+  const figma = { pageId: 'one', snapshots: [] };
+  window.postMessage = async ({ pluginMessage: message }) => {
+    if (message?.type === 'init') {
+      figma.panelId = message.requestId;
+      native({ ...message, protocol: 4, config: { token: 'test', chatId: a.id } });
+    }
+    if (message?.type === 'snapshot') {
+      figma.snapshots.push(message);
+      if (figma.error) return native({ type: 'error', requestId: message.requestId, error: figma.error });
+      await figma.delay;
+      native({ ...message, selection: { fileKey: 'doc', pageId: figma.pageId, detached: message.detached } });
+    }
+  };
+  window.WebSocket = class { constructor() { socket.resolve(this); } send() {} close() {} };
+  window.fetch = async (url, { body, headers }) => {
     const path = new URL(url).pathname;
-    if (path === '/capabilities') return Response.json({ connected: true, canvas: { protocol: 4 }, models: [] });
-    if (path === '/chats') return Response.json([chat]);
-    if (path === '/chats/A' || path === '/chats/A/events') return Response.json(chat);
-    if (path.endsWith('/cancel')) {
-      const { promise, resolve } = Promise.withResolvers();
-      const ack = () => resolve({ ok: true, json: async () => ({}) });
-      cancels.push({ path, requestId: JSON.parse(options.body).requestId, ack });
-      return promise;
+    if (path === '/capabilities' || path === '/refresh') return Response.json(capabilities);
+    if (path === '/chats') return Response.json(body ? c : [a, b]);
+    if (path.endsWith('/turn') || path.endsWith('/cancel')) {
+      const post = { path, ...JSON.parse(body), scope: headers['X-Vizzie-Skill-Package'], ...Promise.withResolvers() };
+      posts.push(post);
+      return post.promise;
     }
-    return Response.json({});
+    return Response.json([a, b, c].find(chat => path.startsWith('/chats/' + chat.id)) || {});
   };
-  const tick = () => new Promise(resolve => setTimeout(resolve, 0));
-  const stop = () => document.getElementById('stop-btn');
-  async function run(socket) {
-    const deliver = message => socket.onmessage({ data: JSON.stringify(message) });
-    await deliver({ type: 'ready' });
-    await tick();
-    const emit = (requestId, kind, data) => deliver({ type: 'event', chatId: chat.id,
-      event: { seq: ++chat.seq, requestId, kind, data } });
-    for (const [id, kind, data] of [
-      ['turn-a', 'permission', { id: 'read', tool: { title: 'Read' }, options: [{ kind: 'allow_once', optionId: 'once' }] }],
-      ['turn-b', 'question', { id: 'style', fields: [{ key: 'color', title: 'Color' }] }],
-    ]) {
-      emit(id, 'user', { text: id });
-      emit(id, 'started', {});
-      if (kind === 'permission') {
-        emit(id, 'canvas_started', { callId: 'write', writes: true, binding: { requestId: id, fileKey: 'doc', pageId: '1:1' } });
-        emit(id, 'canvas_finished', { callId: 'write', state: 'unknown' });
-      }
-      emit(id, kind, data);
-      await tick();
-      const button = stop();
-      button?.getAnimations().forEach(animation => animation.finish());
-      if (!button?.checkVisibility({ opacityProperty: true, visibilityProperty: true }) || button.disabled) throw Error(id + ' cannot stop');
-      const { x, y, width, height } = button.getBoundingClientRect();
-      const target = document.elementFromPoint(x + width / 2, y + height / 2);
-      if (!button.contains(target)) throw Error(id + ' stop is obscured');
-      button.click();
-      await tick();
-      if (cancels.at(-1)?.requestId !== id || !stop()?.disabled) throw Error(id + ' did not stop its own turn');
-      if (kind === 'permission') emit(id, 'finished', { state: 'cancelled' });
-    }
-    if (!document.body.innerText.includes('已停止') || !document.querySelector('[role="alert"]')?.checkVisibility()) {
-      throw Error('stopping must not hide a pending write warning or the stop result');
-    }
-    cancels[0].ack();
-    await tick();
-    if (!stop()?.disabled) throw Error('old response unlocked next stop');
-    cancels[1].ack();
-    await tick();
-    if (stop()?.disabled !== false) throw Error('second stop did not settle');
-    return cancels.map(({ path, requestId }) => [path, requestId]);
-  }
-  window.WebSocket = class {
-    send() {}
-    constructor() {
-      setTimeout(() => run(this).catch(String).then(result => document.body.textContent = JSON.stringify(result)));
-    }
+  const ws = await socket.promise;
+  const deliver = message => ws.onmessage({ data: JSON.stringify(message) });
+  const emit = (chat, { requestId }, kind, data = {}) => {
+    const event = { seq: ++chat.seq, requestId, kind, data };
+    chat.events.push(event);
+    deliver({ type: 'event', chatId: chat.id, event });
   };
+  const click = selector => {
+    const button = $(selector);
+    check(button && !button.disabled, 'not clickable ' + selector);
+    button.click();
+    return tick();
+  };
+  const editor = () => $('[role=textbox]');
+  const type = (...text) => {
+    editor().replaceChildren(...text);
+    editor().dispatchEvent(new Event('input', { bubbles: true }));
+    return tick();
+  };
+  await deliver({ type: 'ready' });
+  await tick();
+  return { a, b, emit, deliver, figma, capabilities, posts, click, editor, type };
 }
 
-test('the built panel stops both waiting turns and ignores a late response', async t => {
-  const chrome = [process.env.CHROME_BIN, '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/usr/bin/google-chrome', '/usr/bin/chromium', 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'].find(path => path && existsSync(path));
-  const panel = new URL('../public-doubao/index.html', import.meta.url);
-  if (!chrome || !existsSync(panel)) return t.skip('requires Chrome and npm run build');
-  const dir = mkdtempSync(join(tmpdir(), 'vd-panel-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const file = join(dir, 'panel.html');
-  writeFileSync(file, readFileSync(panel, 'utf8').replace('<head>', () => '<head><script>(' + stopWhileWaiting + ')()</script>'));
-  const { stdout } = await promisify(execFile)(chrome, ['--headless', '--use-mock-keychain', '--user-data-dir=' + dir, '--no-first-run',
-    '--disable-background-networking', '--virtual-time-budget=1000', '--dump-dom', pathToFileURL(file).href], { timeout: 15000 });
-  assert.deepEqual(JSON.parse(stdout.match(/<body>([^<]+)<\/body>/)?.[1] ?? 'null'),
-    [['/chats/A/cancel', 'turn-a'], ['/chats/A/cancel', 'turn-b']]);
-});
+test('selection and retry belong to the original draft across chats and pages', t => runPanel(t, async ({
+  $, tick, native, check, a, b, emit, deliver, figma, capabilities, posts, click, editor, type,
+}) => {
+  // Leave A while Figma is still capturing the selection. Its request and replies belong to A.
+  await click('#run-settings-btn');
+  await click('[data-run-perm=ask_risky]');
+  await click('#run-close-btn');
+  await click('#composer-skill-btn');
+  await click('[data-select=poster]');
+  await type($('[data-skill=poster]'), ' design');
+  const drop = new DataTransfer(), input = $('input[type=file]');
+  drop.items.add(new File(['abc'], 'brief.txt'));
+  input.files = drop.files;
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+  while (!$('#draft-attachments')) await tick();
+  figma.error = 'Selection unavailable';
+  await click('#send-btn');
+  check(!posts.length && document.body.innerText.includes(figma.error), 'capture error must block submission');
+  delete figma.error;
+  const capture = Promise.withResolvers();
+  figma.delay = capture.promise;
+  await click('#send-btn');
+  await click('#history-drawer-btn');
+  await click('[data-chat-id=B]');
+  await tick();
+  // Match A's cursor so a misrouted message would render instead of waiting behind a gap.
+  const previous = { requestId: 'previous-b' };
+  emit(b, previous, 'user', { text: 'B history' });
+  emit(b, previous, 'finished', { state: 'done' });
+  await type('B draft');
+  capture.resolve();
+  await tick();
+  const first = posts[0], snapshot = figma.snapshots.at(-1);
+  check(first?.path === '/chats/A/turn' && first.panelId === figma.panelId && first.requestId === snapshot.requestId &&
+    snapshot.chatId === a.id && snapshot.previewBudget === 16 * 1024 * 1024 - 3, 'snapshot owner or budget');
+  check(first.skill === 'poster' && first.prompt === ' design' && first.permissionMode === 'ask_risky' &&
+    first.expectedTeamVersion === '2.0.0' && first.minimumSkillVersion === '1.0.0' && first.expectedSkillHash === 'digest' &&
+    first.scope === 'team' && first.attachments[0].data === 'YWJj', 'lost the original skill, attachment or permission');
+  first.resolve(Response.json({}));
+  emit(a, first, 'user', { text: first.prompt });
+  await tick();
+  const log = $('#messages-area').innerText;
+  check($('#send-btn')?.disabled === false && editor().textContent === 'B draft' && log.includes('B history') && !log.includes('design'), 'A replaced B');
+  emit(a, first, 'finished', { state: 'failed', error: 'Preparation failed' });
+  a.state = 'failed';
+  await tick();
+
+  await click('#send-btn');
+  const other = posts[1];
+  check(other?.path === '/chats/B/turn' && other.permissionMode === 'ask_always' && other.prompt === 'B draft' &&
+    !other.scope && !other.skill && !other.minimumSkillVersion && !other.attachments.length, 'B inherited A settings');
+  other.resolve(Response.json({}));
+
+  // A preparation failure restores the skill and attachment. A page change requires an explicit confirmation.
+  await click('#history-drawer-btn');
+  await click('[data-chat-id=A]');
+  check($('[data-skill=poster]') && $('#draft-attachments') && document.body.innerText.includes('Preparation failed'), 'lost draft');
+  check($('#messages-area').innerText.includes('earlier message') && !$('#messages-area').innerText.includes('design'), 'wrong history hidden');
+  figma.pageId = 'two';
+  await click('#send-btn');
+  check(posts.length === 2, 'sent to another page');
+  await click('.vd-target-confirm');
+  const confirmed = posts[2];
+  check(confirmed?.selection.pageId === figma.pageId && confirmed.retryOf === first.requestId && confirmed.requestId !== first.requestId &&
+    confirmed.permissionMode === 'ask_risky' && confirmed.attachments[0].data === 'YWJj', 'wrong retry');
+  figma.pageId = 'one';
+  confirmed.resolve(Response.json({ confirmTarget: 'changed' }, { status: 409 }));
+  await tick();
+  await click('#send-btn');
+  check(posts.at(-1) !== confirmed && !posts.at(-1).confirmTarget, 'implicit target confirmation');
+  posts.at(-1).resolve(Response.json({ confirmTarget: 'changed' }, { status: 409 }));
+  await tick();
+  await click('.vd-target-confirm');
+  check(posts.at(-1).confirmTarget === 'changed', 'missing target confirmation');
+  posts.at(-1).resolve(Response.json({ code: 'history_full' }, { status: 409 }));
+  await tick();
+  check($('#history-drawer-btn').ariaExpanded === 'true' && $('#draft-attachments'), 'history limit lost the draft');
+  await click('#history-drawer-btn');
+  await click('#send-btn');
+  const rejected = posts.at(-1);
+  rejected.resolve(Response.json({}));
+  emit(a, rejected, 'user', { text: rejected.prompt });
+  emit(a, rejected, 'started');
+  emit(a, rejected, 'finished', { state: 'failed', historyOnly: true, rejected: true });
+  await tick();
+  check(!$('#send-btn') && $('#draft-attachments'), 'read-only chat accepted a send');
+  await click('#btn-new-chat');
+  check(posts.at(-1) === rejected && $('[data-skill=poster]') && $('#draft-attachments'), 'draft transfer failed or auto-sent');
+
+  native({ type: 'selection', selection: { total: 13 } });
+  await tick();
+  check($('#send-btn').disabled, 'selection overflow ignored');
+  await click('.vd-target-confirm');
+  capabilities.detachedSelection = false;
+  await deliver({ type: 'ready' });
+  await tick();
+  await click('#selection-btn');
+  check($('#send-btn').disabled && $('#draft-attachments'), 'cannot undo opt-out after a downgrade');
+  capabilities.detachedSelection = true;
+  await deliver({ type: 'ready' });
+  await tick();
+  await click('.vd-target-confirm');
+  await click('#send-btn');
+  check(posts.at(-1).path === '/chats/C/turn' && posts.at(-1).selection.detached, 'selection opt-out ignored');
+}, session));
+
+test('a pending or unconfirmed send never overwrites a newer turn or replays it', t => runPanel(t, async ({
+  $, tick, check, b, emit, posts, click, editor, type,
+}) => {
+  await click('#history-drawer-btn');
+  await click('[data-chat-id=B]');
+  await tick();
+  await type('哪里', document.createElement('br'), '  继续 ');
+  // A stream can finish before its HTTP acknowledgement. An old acknowledgement cannot unlock a new send.
+  await click('#send-btn');
+  const plain = posts[0];
+  check(plain?.path === '/chats/B/turn' && plain.prompt === '哪里\n  继续 ' && !plain.scope, 'B request changed');
+  await click('#run-settings-btn');
+  await click('[data-run-perm=ask_risky]');
+  await click('#run-close-btn');
+  emit(b, plain, 'user', { text: plain.prompt });
+  emit(b, plain, 'started');
+  await tick();
+  await type('next');
+  editor().dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'Enter' }));
+  await tick();
+  check(posts.length === 1, 'sent while busy');
+  emit(b, plain, 'finished', { state: 'done' });
+  b.state = 'done';
+  await tick();
+  await click('#send-btn');
+  plain.resolve(Response.json({}));
+  await tick();
+  check(posts.length === 2 && $('#send-btn').disabled, 'late response unlocked the next send');
+
+  // An incomplete lookup cannot authorize another POST. A definitive miss can reuse the same request.
+  const pending = posts[1];
+  check(plain.permissionMode === 'ask_always' && pending.permissionMode === 'ask_risky', 'permission edit applied to the wrong turn');
+  pending.reject();
+  await tick();
+  await click('#send-btn');
+  check(posts.length === 2 && editor().textContent === 'next', 'unverified send replayed or lost');
+  b.requests = {};
+  await click('#send-btn');
+  const retry = posts[2];
+  check(retry?.requestId === pending.requestId, 'retry changed request ID');
+  b.requests[retry.requestId] = {};
+  retry.reject();
+  await tick();
+  await click('#send-btn');
+  check(posts.length === 3, 'already accepted send replayed');
+  await type('new draft');
+  emit(b, retry, 'user', { text: retry.prompt });
+  emit(b, retry, 'started');
+  emit(b, retry, 'finished', { state: 'done' });
+  await tick();
+  check(editor().textContent === 'new draft', 'old start erased edits');
+
+  // The connector recorded the whole turn before the HTTP response was lost.
+  await click('#send-btn');
+  const accepted = posts[3], { requestId } = accepted;
+  b.events.push(
+    { seq: ++b.seq, requestId, kind: 'user', data: { text: accepted.prompt } },
+    { seq: ++b.seq, requestId, kind: 'started', data: {} },
+    { seq: ++b.seq, requestId, kind: 'finished', data: { state: 'done' } },
+  );
+  accepted.reject();
+  await tick();
+  check(posts.length === 4 && !editor().textContent && $('#messages-area').innerText.includes('new draft'), 'lost acknowledgement');
+}, session));
+
+test('the built panel stops both waiting turns and ignores a late response', t => runPanel(t, async ({ $, tick, check, a, emit, posts }) => {
+  const stop = () => $('#stop-btn');
+  for (const [id, kind, data] of [
+    ['turn-a', 'permission', { id: 'read', tool: { title: 'Read' }, options: [{ kind: 'allow_once', optionId: 'once' }] }],
+    ['turn-b', 'question', { id: 'style', fields: [{ key: 'color', title: 'Color' }] }],
+  ]) {
+    const turn = { requestId: id };
+    emit(a, turn, 'user', { text: id });
+    emit(a, turn, 'started', {});
+    if (kind === 'permission') {
+      emit(a, turn, 'canvas_started', { callId: 'write', writes: true, binding: { requestId: id, fileKey: 'doc', pageId: '1:1' } });
+      emit(a, turn, 'canvas_finished', { callId: 'write', state: 'unknown' });
+    }
+    emit(a, turn, kind, data);
+    await tick();
+    const button = stop();
+    button?.getAnimations().forEach(animation => animation.finish());
+    if (!button?.checkVisibility({ opacityProperty: true, visibilityProperty: true }) || button.disabled) throw Error(id + ' cannot stop');
+    const { x, y, width, height } = button.getBoundingClientRect();
+    const target = document.elementFromPoint(x + width / 2, y + height / 2);
+    if (!button.contains(target)) throw Error(id + ' stop is obscured');
+    button.click();
+    button.click();
+    await tick();
+    if (posts.at(-1)?.requestId !== id || !stop()?.disabled) throw Error(id + ' did not stop its own turn');
+    if (kind === 'permission') emit(a, turn, 'finished', { state: 'cancelled' });
+  }
+  if (!document.body.innerText.includes('已停止') || !document.querySelector('[role="alert"]')?.checkVisibility()) {
+    throw Error('stopping must not hide a pending write warning or the stop result');
+  }
+  posts[0].resolve(Response.json({}));
+  await tick();
+  if (!stop()?.disabled) throw Error('old response unlocked next stop');
+  posts[1].resolve(Response.json({}));
+  await tick();
+  if (stop()?.disabled !== false) throw Error('second stop did not settle');
+  check(posts.length === 2 && posts.every(c => c.path === '/chats/A/cancel'), 'duplicate or misrouted stop');
+}, session));
