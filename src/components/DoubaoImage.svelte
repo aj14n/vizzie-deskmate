@@ -11,7 +11,7 @@
 
   let { asset, chatId, token, compact = false, output = false, attachment = false,
     sendNative, fileKey = '', toast }: {
-    asset: { id: string; name?: string; mimeType?: string; bytes?: number; width?: number; height?: number; unsaved?: boolean };
+    asset: { id: string; name?: string; mimeType?: string; bytes?: number; width?: number; height?: number; unsaved?: boolean; fallback?: string };
     chatId: string; token: string; compact?: boolean; output?: boolean; attachment?: boolean;
     fileKey?: string; sendNative?: (message: any) => void; toast?: (text: string) => void;
   } = $props();
@@ -40,15 +40,16 @@
     let objectUrl: string;
     url = error = dimensions = '';
     blob = undefined;
-    void fetch(`http://localhost:${CONNECTOR_PORT}/chats/${chatId}/assets/${asset.id}`, {
-      headers: { Authorization: 'Bearer ' + token },
-      signal: abort.signal,
-    }).then(async response => {
+    const base = `http://localhost:${CONNECTOR_PORT}/chats/${chatId}/`;
+    const options = { headers: { Authorization: 'Bearer ' + token }, signal: abort.signal };
+    const { fallback, mimeType } = asset;
+    void fetch(base + 'assets/' + asset.id, options).then(async response => {
+      if (fallback && [400, 404].includes(response.status)) response = await fetch(base + 'files/' + fallback, options);
       if (!response.ok) throw Error();
       const data = await response.blob();
       if (abort.signal.aborted) return;
-      blob = data;
-      url = objectUrl = URL.createObjectURL(data);
+      blob = data.type === 'application/octet-stream' && mimeType ? data.slice(0, data.size, mimeType) : data;
+      url = objectUrl = URL.createObjectURL(blob);
     }).catch(() => {
       if (!abort.signal.aborted) error = '图片加载失败。';
     });

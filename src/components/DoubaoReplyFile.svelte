@@ -3,7 +3,7 @@
   import { icon } from '../v7-icons.js';
 
   let { file, chatId, requestId, token, exported = false }: {
-    file: { id: string; name: string }; chatId: string; requestId: string; token: string; exported?: boolean;
+    file: { id: string; name: string; fallback?: string }; chatId: string; requestId: string; token: string; exported?: boolean;
   } = $props();
 
   const extension = $derived(file.name.includes('.') ? file.name.split('.').at(-1)?.toUpperCase().slice(0, 4) : 'FILE');
@@ -15,9 +15,10 @@
     error = '';
     try {
       const route = exported ? `assets/${file.id}` : `files/${requestId}/${file.id}`;
-      const response = await fetch(`http://localhost:${CONNECTOR_PORT}/chats/${chatId}/${route}`, {
-        headers: { Authorization: 'Bearer ' + token },
-      });
+      const base = `http://localhost:${CONNECTOR_PORT}/chats/${chatId}/`;
+      const headers = { Authorization: 'Bearer ' + token };
+      let response = await fetch(base + route, { headers });
+      if (file.fallback && [400, 404].includes(response.status)) response = await fetch(base + 'files/' + file.fallback, { headers });
       if (response.status === 404) {
         error = '文件无法下载，可能已更改或被移除。';
         return;

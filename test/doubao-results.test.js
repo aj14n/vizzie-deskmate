@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, unlink, writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
@@ -117,6 +117,42 @@ test('published images appear on arrival exactly once, without requiring a closi
   assert.doesNotMatch(t.view(), /missing_reply/);
 });
 
+test('a canvas export republished as an image or file has one download and retains its separate copy', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'vd-reply-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const turn = transcript();
+  const { events, requestId } = turn;
+  const id = randomUUID();
+  const chat = { id, cwd: path.join(root, 'workspaces', id), events, state: 'done', replyFiles: {} };
+  await mkdir(chat.cwd, { recursive: true });
+  const digest = text => createHash('sha256').update(text).digest('hex');
+  const image = { id: digest('image'), name: 'export.png', exported: true };
+  turn.add('export', image);
+  turn.add('image', { ...image, source: 'published' });
+  assert.match(turn.view(), /放入并定位/);
+  turn.add('export', { id: digest('drawing'), name: 'export.svg', exported: true });
+  for (const [name, content] of [['Poster.png', 'image'], ['Poster.svg', 'drawing'], ['export.png', 'different']]) {
+    await writeFile(path.join(chat.cwd, name), content);
+    turn.add('file', await verifyReplyFile(root, chat, requestId, name));
+  }
+  turn.end();
+  chat.replyFiles[requestId] = await recordReplyFiles(root, chat, requestId, chat.state);
+  const index = await listReplyFiles(root, chat);
+  const [reply] = doubaoReplies(events, 'done', index);
+  assert.deepEqual(reply.images.map(asset => asset.name), ['Poster.png']);
+  assert.deepEqual(reply.exports.map(asset => asset.name), ['Poster.svg']);
+  assert.deepEqual(reply.files.map(file => file.name), ['export.png']);
+  assert.deepEqual(reply.unavailable, []);
+  for (const asset of [...reply.images, ...reply.exports]) {
+    const [request, file] = asset.fallback.split('/');
+    assert.equal(digest(await readReplyFile(root, chat, request, file)), asset.id);
+  }
+  const html = turn.view({}, index);
+  assert.equal(html.match(/title="下载文件"/g)?.length, 2);
+  assert.equal(html.match(/放入并定位/g)?.length, 1);
+  assert.doesNotMatch(html, /重新查找/);
+});
+
 test('prior assistant text remains readable if a trailing read fails', () => {
   const t = transcript();
   t.text('第二版更适合。');
@@ -190,6 +226,30 @@ test('permissions distinguish reads from removals and preserve commands without 
   assert.deepEqual(summary([{ op: 'inspect' }, { op: 'remove' }]), { text: '查看图层、删除图层', detail: 'Campaign / Launch' });
   const command = 'example-tool --input demo.txt';
   assert.equal(permissionSummary({ title: 'Bash', rawInput: { command } }).command, command);
+});
+
+test('stopping withdraws pending prompts without hiding earlier answers or decisions', () => {
+  const t = transcript();
+  const prompt = (id, command) => t.add('permission', { id, tool: { title: 'Bash', rawInput: { command } },
+    options: [{ optionId: 'once', kind: 'allow_once' }] });
+  const ask = (id, title) => t.add('question', { id, fields: [{ key: 'choice', title }] });
+  prompt('yes', 'first-command');
+  t.add('permission_resolved', { id: 'yes', outcome: 'selected', optionId: 'once' });
+  ask('picked', 'Color');
+  t.add('question_resolved', { id: 'picked', action: 'accept', answerPairs: [{ title: 'Color', answer: 'Blue' }] });
+  prompt('pending', 'second-command');
+  ask('pending-question', 'Style');
+  const assertStopped = html => {
+    assert.match(html, /已允许本次操作/);
+    assert.match(html, /first-command/);
+    assert.match(html, /Color.*Blue/s);
+    assert.doesNotMatch(html, /second-command|Style|失效/);
+  };
+  assertStopped(t.view({ stopping: true }));
+  t.add('permission_resolved', { id: 'pending', outcome: 'cancelled' });
+  t.add('question_resolved', { id: 'pending-question', action: 'cancel' });
+  t.end('cancelled');
+  assertStopped(t.view());
 });
 
 test('attachment-only requests keep the original file name on setup failure', () => {
