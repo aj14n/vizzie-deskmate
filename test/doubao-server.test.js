@@ -2998,3 +2998,75 @@ test('MCP checks pagination support on the dispatching panel before a mixed batc
     result:{fileKey:selection.fileKey,pageId:selection.pageId,results:[{total:200,next:null,nodes:[]}]}});
   assert.deepEqual(JSON.parse((await read).content[0].text).results,[{total:200,next:null,nodes:[]}]);
 });
+
+test('discovery loss reaches paired panels without closing the canvas or prompting', async t => {
+  const bridge = await fixture(t);
+  const peer = await canvasPeer(t, bridge);
+  bridge.b.client.emit('disconnect', Error('private diagnostic'));
+  await until(() => peer.messages.length > 1);
+  assert.deepEqual(peer.messages[1], { type: 'doubao_disconnected' });
+  assert.equal((await (await bridge.request('/capabilities')).json()).connected, true);
+  assert.equal(bridge.fake.prompts.length, 0);
+});
+
+test('login can lag behind OS startup without losing pairing, accepting work or blocking maintenance', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-cold-'));
+  t.after(() => fs.rm(root, {recursive:true, force:true}));
+  const token = randomBytes(32).toString('hex');
+  await fs.writeFile(path.join(root,'pairing-token'), token);
+  const windows = process.platform === 'win32';
+  const binary = path.join(root, windows ? 'doubao.cmd' : 'doubao');
+  const launcher = windows ? path.join(root,'node_modules','@bytedance','doubao-cli','scripts','run.cjs') : binary;
+  await fs.mkdir(path.dirname(launcher),{recursive:true});
+  const flag = path.join(root,'attempted');
+  await fs.writeFile(launcher, `#!/usr/bin/env node
+    const fs = require('node:fs');
+    if (!fs.existsSync(${JSON.stringify(flag)})) {
+      fs.writeFileSync(${JSON.stringify(flag)}, 'yes');
+      process.exit(1);
+    }
+    console.log('User ID: 1234');
+  `, {mode:0o755});
+  const probe = net.createServer();
+  probe.listen(0,'127.0.0.1');
+  await once(probe,'listening');
+  const {port} = probe.address();
+  await new Promise(resolve => probe.close(resolve));
+  const pending = fixture(t, {root, port, binary, identity:undefined, retryStartup:true});
+  for (let i=0;i<100;i++) {
+    if (await fs.stat(flag).catch(()=>null)) break;
+    await delay(10);
+  }
+  const url = 'http://127.0.0.1:'+port;
+  assert.equal((await (await fetch(url+'/health')).json()).connected,false);
+  assert.equal((await fetch(url+'/capabilities')).status,401);
+  const headers = {Authorization:'Bearer '+token};
+  const status = await fetch(url+'/capabilities',{headers});
+  assert.equal(status.status,503);
+  assert.equal((await status.json()).issue,'doubao_starting');
+  assert.equal((await fetch(url+'/chats',{headers,method:'POST',body:'{}'})).status,503);
+  const release = await acquireMaintenance(root,port);
+  await release();
+  const {request,fake} = await pending;
+  assert.equal((await (await request('/capabilities')).json()).connected, true);
+  assert.deepEqual(await (await request('/chats')).json(),[]);
+  assert.equal(await fs.readFile(path.join(root,'pairing-token'),'utf8'),token);
+  assert.equal(fake.prompts.length,0);
+});
+
+test('shutdown drains the service even with a stalled panel HTTP request', async t => {
+  const {b,close} = await fixture(t);
+  const client = net.connect(b.server.address().port, '127.0.0.1');
+  client.on('error', () => {});
+  t.after(() => client.destroy());
+  await once(client,'connect');
+  client.write('GET /health HTTP/1.1\r\nHost: localhost');
+  await delay(20);
+  let timedOut = false;
+  const guard = setTimeout(() => { timedOut = true; client.destroy(); }, 3500);
+  try {
+    await close();
+    assert.equal(b.server.listening,false);
+    assert.equal(timedOut,false);
+  } finally { clearTimeout(guard); }
+});

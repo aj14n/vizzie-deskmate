@@ -15,7 +15,7 @@ const source = fs.readFileSync(new URL('../src/components/DoubaoApp.svelte', imp
 const ast = ts.createSourceFile('DoubaoApp.ts', source, ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS);
 const tested = [
   'cancel', 'submit', 'snapshot', 'addFiles', 'remainingInputBytes', 'openChat', 'registerChatView', 'changePermissionMode', 'teamSkills', 'skillReady', 'canCheckReleases', 'checkReleases', 'pair', 'watchSetup', 'saveSetup', 'finishSetup',
-  'canvasStatusLabel', 'permissionOptionLabel', 'togglePanel', 'applyPanelState', 'native', 'permission', 'connectEvents', 'receive', 'rememberEvents',
+  'canvasStatusLabel', 'permissionOptionLabel', 'togglePanel', 'applyPanelState', 'native', 'permission', 'connectEvents', 'connectionFailure', 'checkHealth', 'reconnectEvents', 'retryConnection', 'receive', 'rememberEvents',
   'boundRecovery', 'recoverUpdate', 'copyUpdateHelp',
   'setLocalIssue', 'reachedVersion', 'clearVerifiedRecovery', 'decodeUpdate', 'noteUpdateDelay', 'readConnectorUpdate', 'scheduleConnectorUpdate', 'updateConnector', 'migrateLegacy', 'useMigrationHelper', 'validateCapabilities', 'recordInstalled',
   'readCapabilities', 'hasUnloadedTeamSkills', 'syncInstalled', 'refreshConnection', 'refreshTeamOnReturn', 'refreshFrom', 'watchNativeInstall', 'awaitingNativeSkills', 'syncTeamAfterInstall', 'canSyncTeam',
@@ -55,9 +55,9 @@ function view(overrides = {}) {
     reviewedCatalog: true, recoveryVersion: '0.2.15', releases: { connector: { version: '0.2.15' } },
     needsMigration: false, parseConnectorCatalog, applySkillMinimum, checkingReleases: false, releaseError: false,
     catalogRequest: undefined, catalogPairing: undefined, checkedAt: 0, updateInterval: 1800000, updateRetryInterval: 60000,
-    submittingUpdate: false, awaitingUpdateReceipt: false, updating: false, verifyingUpdate: false, offlineWithoutCatalog: false, updater: 'unknown', downloadingHelper: false,
+    submittingUpdate: false, awaitingUpdateReceipt: false, updating: false, verifyingUpdate: false, connectorOffline: false, updater: 'unknown', downloadingHelper: false,
     connectorUpdate: { phase: 'idle' }, installed: { connector: '0.2.22', manifest: true }, migrationHint: '', migrationTarget: '', hasNewerRelease, executorProtocol: 4,
-    reconnect: null, showView: async () => {}, recoveryNeeded: false,
+    checkingHealth: false, missedHealth: null, linkIssue: '', reconnect: null, showView: async () => {}, recoveryNeeded: false,
     socket: null, WebSocket: { OPEN: 1 }, socketGeneration: 0, token: 'local', syncRun: undefined,
     disposed: false, connection: 'online', synchronization: 'synced', chats: [], minimized: true, latestTurnOutcome,
     AbortSignal, AbortController, setTimeout, clearTimeout, syncReadTimeout: 5000,
@@ -79,7 +79,7 @@ function view(overrides = {}) {
     ['updating', () => context.submittingUpdate || context.awaitingUpdateReceipt || ['preparing', 'waiting', 'installing'].includes(context.connectorUpdate.phase)],
   ]) Object.defineProperty(context, name, { get });
   // Evaluate the actual scheduling guards with the same state as the panel.
-  for (const name of ['availableUpdate', 'autoEnabled', 'retryPending', 'canAutoUpdate']) {
+  for (const name of ['awaitingService', 'availableUpdate', 'autoEnabled', 'retryPending', 'canAutoUpdate']) {
     const expression = updateGuards.get(name);
     Object.defineProperty(context, name, { get: () => vm.runInContext(expression, context) });
   }
@@ -613,7 +613,7 @@ test('both an accepted and an unacknowledged update expose recovery after a stal
 test('cold offline startup with no catalog offers repair without inventing an installer version', async () => {
   let now = 1_000, copied;
   const { context } = view({
-    Date: { now: () => now }, connection: 'offline', offlineWithoutCatalog: true, releases: {}, recoveryVersion: undefined,
+    Date: { now: () => now }, connection: 'offline', connectorOffline: true, releases: {}, recoveryVersion: undefined,
     api: async () => { throw Object.assign(Error('unreachable'), { network: true }); },
     copyRepairInstruction: async info => { copied = info; },
   });
@@ -737,7 +737,7 @@ test('copy can be repeated, including after a clipboard failure, without launchi
 
 test('reconnecting during a repeated copy clears the offline acknowledgment', async () => {
   const { context, ws } = reconnectingPanel(route => route === '/chats' ? [] : { seq: 2, state: 'done', events: [] });
-  context.offlineWithoutCatalog = true;
+  context.connectorOffline = true;
   context.recoveryVersion = undefined;
   context.copyRepairInstruction = async () => {};
   await context.recoverUpdate('copy','repair');
@@ -745,7 +745,7 @@ test('reconnecting during a repeated copy clears the offline acknowledgment', as
   context.copyRepairInstruction = () => new Promise(resolve => { finish = resolve; });
   const copying = context.recoverUpdate('copy', 'repair');
   assert.equal(context.copyMessage, context.copiedUpdateHelp);
-  context.offlineWithoutCatalog = false;
+  context.connectorOffline = false;
   ws.message({ type: 'ready' });
   await settled();
   assert.equal(context.connected, true);
@@ -2068,4 +2068,104 @@ test('the editor ignores a trailing IME caret break but preserves spaces and int
   assert.equal(prompt('你好',null,'','世界'),'你好\n世界');
   assert.equal(prompt(null,null,''),'\n');
   assert.equal(prompt('\u00a0'),' ');
+});
+
+test('a paired panel bounds a stalled socket handshake and retries without dropping the draft', async () => {
+  const panel = reconnectingPanel(() => []);
+  await panel.advance(8000);
+  assert.equal(panel.ws.readyState, 3);
+  assert.equal(panel.context.connection, 'reconnecting');
+  assert.equal(panel.context.token, 'local');
+  assert.equal(panel.context.drafts.A.prompt, 'task');
+  assert.deepEqual(panel.delays(), [2000]);
+});
+
+test('failed CLI discovery on a cold open keeps the pairing and retries even with a release catalog', async () => {
+  const { context } = view({
+    connection: 'offline', draft: undefined, cachePairing: undefined,
+    api: async route => route === '/capabilities' ? { ...liveCapabilities(), connected: false } : { phase: 'idle' },
+    fail: e => { context.error = e.message; },
+    showView: async next => { context.view = next; },
+  });
+  await context.connect();
+  assert.equal(context.connection, 'offline');
+  assert.equal(context.awaitingService, true);
+  assert.equal(context.token, 'local');
+  assert.equal(context.view, 'settings');
+});
+
+test('an expired pairing during an event outage stops the loop and waits for explicit authorization', async () => {
+  const panel = reconnectingPanel(() => assert.fail('no history before authorization'),
+    () => { throw Object.assign(Error('expired'),{status:401}); });
+  panel.context.connectorUpdate = {phase:'installing'};
+  panel.ws.close();
+  await panel.advance(2000);
+  assert.equal(panel.context.updating,false);
+  assert.equal(panel.context.view, 'settings');
+  assert.equal(panel.context.linkIssue, 'authorization');
+  assert.equal(panel.context.awaitingService, false);
+  assert.equal(panel.context.token, 'local');
+  assert.deepEqual(panel.delays(), []);
+});
+
+test('recovering CLI discovery preserves the active socket and never sends a task', async () => {
+  let healthy = true;
+  const panel = reconnectingPanel(route => route === '/chats' ? [] : {seq:2,state:'running',events:[]},
+    () => ({...liveCapabilities(), connected:healthy}));
+  panel.ws.message({type:'ready'});
+  await settled();
+  healthy = false;
+  panel.ws.message({type:'doubao_disconnected'});
+  await settled();
+  assert.equal(panel.context.linkIssue,'doubao');
+  assert.equal(panel.context.socket,panel.ws);
+  healthy = true;
+  await panel.context.syncInstalled();
+  assert.equal(panel.context.linkIssue,'');
+  assert.equal(panel.context.synchronized,true);
+  assert.equal(panel.context.drafts.A.prompt,'task');
+});
+
+test('wake probes recover a legacy CLI outage and tolerate one missed HTTP response', async () => {
+  const panel = reconnectingPanel(route => route === '/chats' ? [] : {seq:2,state:'running',events:[]});
+  const {context, ws} = panel;
+  ws.message({type:'ready'});
+  await settled();
+  let checks = 0;
+  context.base = 'http://localhost:12345';
+  context.fetch = async url => {
+    assert.equal(url,context.base+'/health');
+    return {ok:true,json:async () => ({product:'vizzie-deskmate',connected:false})};
+  };
+  context.syncInstalled = () => checks++;
+  await context.checkHealth();
+  assert.equal(checks,1);
+  assert.equal(context.linkIssue,'doubao');
+  context.fetch = async () => {throw Error('unresponsive');};
+  await context.checkHealth();
+  assert.equal(context.socket,ws);
+  await context.checkHealth();
+  assert.notEqual(context.socket,ws);
+  assert.equal(context.connection,'reconnecting');
+  assert.equal(context.drafts.A.prompt,'task');
+  assert.equal(context.token,'local');
+});
+
+test('a temporary login check failure defers history until the paired account is verified', async () => {
+  const {context} = view({
+    teamConfig: exampleTeamConfig, connection: 'offline', draft: undefined, cachePairing: undefined,
+    api: async (route, body, signal, scoped) => {
+      if (route === '/connector-update') return {phase:'idle'};
+      assert.equal(route,'/capabilities');
+      const next = teamCapabilities('unconfigured');
+      if (scoped) next.team = {status:'unavailable',issue:'account_unavailable'};
+      return next;
+    },
+    refreshHistory: () => assert.fail('must not load prior account data')
+  });
+  await context.connect();
+  assert.equal(context.connection,'offline');
+  assert.equal(context.linkIssue,'doubao');
+  assert.equal(context.awaitingService,true);
+  assert.equal(context.token,'local');
 });

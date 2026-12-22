@@ -4,7 +4,7 @@
   import { createSetup, preparationInstruction, validSetup } from '../doubao-onboarding.js';
   import { copyInstruction } from '../doubao-update-help.js';
 
-  let { canvas = $bindable(), team, installTeam, setup, saveSetup, connecting, ready, expired, setupHint,
+  let { canvas = $bindable(), team, installTeam, setup, saveSetup, existing, connecting, ready, expired, setupHint,
     syncDelayed, retrySetupSync } = $props();
   const modifier = /Mac/i.test(navigator.platform) ? '⌘' : 'Ctrl';
   let copying = $state(false), manual = $state(''), message = $state(''), recopied = $state(false);
@@ -77,7 +77,7 @@
     {/if}
     <div class="guide" inert={ready} aria-hidden={ready}>
       <h2 id={ready ? undefined : 'setup-title'} aria-live="polite">
-        {expired ? '准备指令已过期' : syncDelayed ? '连接超时' : '开始使用设计同桌'}
+        {expired ? '准备指令已过期' : syncDelayed ? '连接超时' : existing ? '授权本机连接器' : '开始使用设计同桌'}
       </h2>
       <ol aria-label="首次连接步骤">
         {#if team?.enterpriseOnly}
@@ -90,7 +90,7 @@
         <li class:done={waiting && !manual} aria-current={!waiting || manual ? 'step' : undefined}>
           <span class="marker" aria-hidden="true">{#if waiting && !manual}{@html icon('tick', 14)}{:else}{copyStep}{/if}</span>
           <div class="row">
-            <strong>{manual ? '手动复制安装指令' : waiting ? '安装指令已复制' : '复制连接器安装指令'}</strong>
+            <strong>{manual ? '手动复制指令' : waiting ? '指令已复制' : existing ? '复制授权指令' : '复制连接器安装指令'}</strong>
             {#if setup}
               <button class="vd-recopy" type="button" onclick={copy} disabled={copying} aria-live="polite">
                 {@html icon(recopied ? 'tick' : 'copy')}{recopied ? '已复制' : '重新复制'}
@@ -107,7 +107,7 @@
         </li>
         <li aria-current={waiting && !manual ? 'step' : undefined} class:delayed={syncDelayed}>
           <span class="marker" aria-hidden="true">{syncDelayed ? '!' : copyStep + 1}</span>
-          <strong>在豆包工作点击「新工作任务」，<br />粘贴并发送指令，自动执行安装</strong>
+          <strong>在豆包工作点击「新工作任务」，<br />粘贴并发送指令，{existing ? '完成授权' : '自动执行安装'}</strong>
           {#if syncDelayed}
             <p role="status">暂未同步成功，请确认本机连接器正在运行。</p>
           {:else if waiting && !manual}
@@ -120,7 +120,7 @@
       {#if message}<p role="alert">{message}</p>{/if}
       {#if !waiting}
         <button class="action vd-prepare" type="button" onclick={copy} disabled={copying}>
-          {@html icon('copy', 16)}{copying ? '正在复制…' : expired ? '复制新指令' : '复制安装指令'}
+          {@html icon('copy', 16)}{copying ? '正在复制…' : expired ? '复制新指令' : existing ? '复制授权指令' : '复制安装指令'}
         </button>
       {:else if syncDelayed}
         <button class="action" type="button" onclick={retrySetupSync}>{@html icon('refresh', 15)}重新连接</button>
