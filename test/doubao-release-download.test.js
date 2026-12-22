@@ -33,7 +33,7 @@ async function packageBytes(extra = {}, changeRecord = () => {}) {
   return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
 }
 
-function mockFeed(t, zip, downloadResponse) {
+function mockFeed(t, zip) {
   const manifest = { version, commit, sha256: sha(zip), size: zip.length };
   const responses = {
     ['GET ' + latestManifest]: () => Response.redirect(taggedManifest, 302),
@@ -52,7 +52,6 @@ function mockFeed(t, zip, downloadResponse) {
     assert.equal(options.redirect, 'manual');
     const request = (options.method || 'GET') + ' ' + url;
     requests.push(request);
-    if (downloadResponse && options.method === 'GET' && [download, cdn].includes(url)) return downloadResponse(url);
     assert.ok(responses[request], 'Unexpected request: ' + request);
     return responses[request]();
   });
@@ -74,11 +73,11 @@ test('local selection requires the exact ZIP and the same live release proof as 
   assert.equal(await fs.readFile(path.join(prepared, 'scripts/install-doubao.mjs'), 'utf8'), 'test fixture; never execute');
   assert.equal(JSON.parse(await fs.readFile(path.join(prepared, 'release.json'))).version, version);
   if (process.platform !== 'win32') assert.equal((await fs.stat(prepared)).mode & 0o777, 0o700);
+  await assert.rejects(prepareLocalConnectorRelease('1.2.2', directory, input), { issue: 'release_changed' });
   const changed = Buffer.from(zip);
   changed[0] ^= 1;
   await fs.writeFile(input, changed);
   await assert.rejects(prepareLocalConnectorRelease(version, directory, input), { issue: 'package_invalid' });
-  await assert.rejects(prepareLocalConnectorRelease('1.2.2', directory, input), { issue: 'release_changed' });
 });
 
 test('invalid names, manifest substitutions and oversize expanded files fail without a partially prepared directory', async t => {
@@ -98,74 +97,59 @@ test('invalid names, manifest substitutions and oversize expanded files fail wit
   });
 });
 
-test('the fixed release URL can stream an anonymous GitHub asset and produce a verified installation', async t => {
+test('anonymous download verifies the tagged manifest and live ZIP before staging a usable release', async t => {
   const directory = await privateDirectory(t), zip = await packageBytes();
-  const requests = [];
-  mockFeed(t, zip, url => {
-    requests.push(url);
-    if (url === download) return Response.redirect(cdn, 302);
-    assert.equal(url, cdn);
-    return new Response(zip);
-  });
-  const staged = await prepareConnectorRelease(version, directory);
-  assert.deepEqual(requests, [download, cdn]);
-  assert.deepEqual(JSON.parse(await fs.readFile(staged + '.proof.json', 'utf8')), { version, commit, sha256: sha(zip) });
-  assert.equal(JSON.parse(await fs.readFile(path.join(staged, 'release.json'))).version, version);
-});
-
-test('failed downloads do not leave a partially staged installation', async t => {
-  const directory = await privateDirectory(t), zip = await packageBytes();
-  let response;
-  mockFeed(t, zip, url => {
-    assert.equal(url, download);
-    return response;
-  });
-  for (const [invalid, issue] of [
-    [Response.redirect('https://example.test/package.zip', 302), 'package_invalid'],
-    [Response.redirect('http://release-assets.githubusercontent.com/fixture', 302), 'package_invalid'],
-    [new Response(null, { status: 404 }), 'package_pending'],
-    [new Response(null, { status: 403 }), 'network'],
-    [new Response(zip.subarray(1)), 'package_invalid'],
-    [new Response(Buffer.alloc(zip.length + 1)), 'package_invalid'],
-    [new Response(Buffer.alloc(zip.length)), 'package_invalid'],
-  ]) {
-    response = invalid;
-    await assert.rejects(prepareConnectorRelease(version, directory), { issue });
-    assert.deepEqual(await fs.readdir(directory), []);
-  }
-});
-
-test('cutover rechecks the source and rejects a withdrawn or replaced release after waiting', async t => {
-  const zip = await packageBytes(), proof = {version, commit, sha256: sha(zip)};
-  const { manifest, responses } = mockFeed(t, zip);
-  await confirmConnectorRelease(version, proof);
-  manifest.commit = 'b'.repeat(40);
-  await assert.rejects(confirmConnectorRelease(version, proof), { updateError: 'release_changed' });
-  manifest.commit = commit;
-  manifest.sha256 = 'c'.repeat(64);
-  await assert.rejects(confirmConnectorRelease(version, proof), { updateError: 'release_changed' });
-  responses['GET ' + latestManifest] = () => new Response(null, {status:410});
-  await assert.rejects(confirmConnectorRelease(version, proof), { updateError: 'release_changed' });
-});
-
-test('release checks read the tagged manifest directly and verify its live ZIP', async t => {
-  const directory = await privateDirectory(t), zip = await packageBytes();
-  const {manifest, requests, responses} = mockFeed(t, zip);
+  const { requests } = mockFeed(t, zip);
   const staged = await prepareConnectorRelease(version, directory);
   assert.deepEqual(requests, [
     'GET ' + latestManifest, 'GET ' + taggedManifest, 'GET ' + cdnManifest,
     'HEAD ' + download, 'HEAD ' + cdn, 'GET ' + download, 'GET ' + cdn,
   ]);
+  assert.equal(JSON.parse(await fs.readFile(path.join(staged, 'release.json'))).version, version);
+  assert.equal(await fs.readFile(path.join(staged, 'scripts/install-doubao.mjs'), 'utf8'), 'test fixture; never execute');
   const proof = JSON.parse(await fs.readFile(staged + '.proof.json', 'utf8'));
-  assert.deepEqual(proof, {version,commit,sha256:manifest.sha256});
+  assert.deepEqual(proof, { version, commit, sha256: sha(zip) });
   await confirmConnectorRelease(version, proof);
-  manifest.sha256 = 'b'.repeat(64);
-  await assert.rejects(confirmConnectorRelease(version, proof), {updateError:'release_changed'});
-  manifest.sha256 = proof.sha256;
-  responses['HEAD ' + cdn] = () => new Response(null,{status:404});
-  await assert.rejects(confirmConnectorRelease(version, proof), {updateError:'release_changed'});
-  responses['GET ' + latestManifest] = () => new Response(null,{status:404});
-  await assert.rejects(confirmConnectorRelease(version, proof), {updateError:'release_changed'});
+});
+
+test('failed downloads do not leave a partially staged installation', async t => {
+  const zip = await packageBytes();
+  for (const [name, invalid, issue] of [
+    ['foreign origin', Response.redirect('https://example.test/package.zip', 302), 'package_invalid'],
+    ['insecure redirect', Response.redirect('http://release-assets.githubusercontent.com/fixture', 302), 'package_invalid'],
+    ['missing', new Response(null, { status: 404 }), 'package_pending'],
+    ['forbidden', new Response(null, { status: 403 }), 'network'],
+    ['truncated', new Response(zip.subarray(1)), 'package_invalid'],
+    ['oversized', new Response(Buffer.alloc(zip.length + 1)), 'package_invalid'],
+    ['wrong digest', new Response(Buffer.alloc(zip.length)), 'package_invalid'],
+  ]) await t.test(name, async t => {
+    const directory = await privateDirectory(t);
+    const { responses } = mockFeed(t, zip);
+    responses['GET ' + download] = () => invalid;
+    await assert.rejects(prepareConnectorRelease(version, directory), { issue });
+    assert.deepEqual(await fs.readdir(directory), []);
+  });
+});
+
+test('cutover rejects a release replaced or withdrawn while waiting', async t => {
+  const zip = await packageBytes(), proof = { version, commit, sha256: sha(zip) };
+  await t.test('new version', async t => {
+    mockFeed(t, zip);
+    const previous = { ...proof, version: '1.2.2' };
+    await assert.rejects(confirmConnectorRelease(previous.version, previous), { updateError: 'release_changed' });
+  });
+  const manifest = { ...proof, size: zip.length };
+  for (const [name, request, response] of [
+    ['new commit', 'GET ' + cdnManifest, Response.json({ ...manifest, commit: 'b'.repeat(40) })],
+    ['new digest', 'GET ' + cdnManifest, Response.json({ ...manifest, sha256: 'c'.repeat(64) })],
+    ['withdrawn manifest', 'GET ' + latestManifest, new Response(null, { status: 410 })],
+    ['missing manifest', 'GET ' + latestManifest, new Response(null, { status: 404 })],
+    ['missing ZIP', 'HEAD ' + cdn, new Response(null, { status: 404 })],
+  ]) await t.test(name, async t => {
+    const { responses } = mockFeed(t, zip);
+    responses[request] = () => response;
+    await assert.rejects(confirmConnectorRelease(version, proof), { updateError: 'release_changed' });
+  });
 });
 
 test('an unavailable release never falls back to another source', async t => {
