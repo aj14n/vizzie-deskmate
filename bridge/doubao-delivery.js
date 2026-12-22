@@ -33,9 +33,8 @@ export function deliverySummary(plan) {
 
 // A later mutation can change an already checked output, even indirectly
 // through a component. A complete batch always needs a fresh final check.
-export function invalidateDelivery(plan,operations,owners) {
+export function invalidateDelivery(plan,targets) {
   const complete=plan.items.every(item=>item.state==='verified');
-  const targets=owners??new Set(operations.flatMap(op=>[op.nodeId,op.parentId,op.deliverable]));
   let changed=false;
   for(const item of plan.items)if(item.state==='verified' && (complete||targets.has(item.nodeId))){
     item.state='unverified';
@@ -52,11 +51,6 @@ const batchId=plan=>plan.startSeq??0;
 function batches(chat) {
   return [chat.delivery,...Object.values(chat.savedDeliveries??{})].filter(Boolean);
 }
-function pageDelivery(chat,binding) {
-  if(chat.delivery && samePage(chat.delivery,binding))return chat.delivery;
-  return batches(chat).filter(plan=>samePage(plan,binding)).sort((a,b)=>batchId(b)-batchId(a))[0];
-}
-
 export function selectDelivery(chat,plan) {
   if(chat.delivery && batchId(chat.delivery)!==batchId(plan)){
     chat.savedDeliveries??={};
@@ -100,11 +94,11 @@ function linkItems(chat,plan,links) {
   const {items}=plan;
   if(links===undefined)return items.filter(item=>item.nodeId);
   if(!Array.isArray(links)||!links.length||links.length>100)throw Error('每批核验 1–100 件成品。');
-  const written=writtenNodes(chat,plan),keys=new Set();
+  const written=writtenNodes(chat,plan),available=new Map(items.map(item=>[item.key,item]));
   const linked=links.map(link=>{
-    const item=items.find(i=>i.key===link?.key);
-    if(!item||keys.has(item.key)||!field(link.nodeId)||link.nodeId.startsWith('@'))throw Error('编号或节点 ID 无效，不能重复登记。');
-    keys.add(item.key);
+    const item=available.get(link?.key);
+    if(!item||!field(link.nodeId)||link.nodeId.startsWith('@'))throw Error('编号或节点 ID 无效，不能重复登记。');
+    available.delete(item.key);
     if(item.nodeId!==link.nodeId) {
       if(item.nodeId && item.state!=='missing')throw Error('该编号已有节点，请先核验原节点，不要重复制作。');
       if(!written.has(link.nodeId)&&link.existing!==true)throw Error('未找到成品写入回执。请先检查已有节点或用 deliverable 标记新成品。');
@@ -155,6 +149,7 @@ async function includeOwners(binding,targets,pages,{read,active}){
 export async function deliveryWrite(chat,binding,operations,selectedId,checked,reader) {
   const pages=batches(chat).filter(plan=>samePage(plan,binding));
   const selected=pages.find(plan=>batchId(plan)===selectedId);
+  const selectedNames=selected && new Map(selected.items.map(item=>[item.key,item.name]));
   const targets=new Set(),names=new Set(),plans=new Set(),checks=[];
   let unnamed=false;
   for(const op of operations){
@@ -169,16 +164,17 @@ export async function deliveryWrite(chat,binding,operations,selectedId,checked,r
   }
   await includeOwners(binding,targets,pages,reader);
   for(const plan of pages){
-    const sameTask=item=>!selected || selected===plan || selected.items.some(other=>other.key===item.key && other.name===item.name);
     const linked=new Set();
     let related=selected===plan;
     for(const item of plan.items){
-      const creating=names.has(item.name) && sameTask(item);
+      const creating=names.has(item.name) && (!selectedNames || selectedNames.get(item.key)===item.name);
       if(creating)related=true;
       if(!item.nodeId)continue;
       linked.add(item.nodeId);
-      if(targets.has(item.nodeId))plans.add(plan);
-      if(targets.has(item.nodeId)||creating)checks.push({item,creating});
+      if(creating || targets.has(item.nodeId)){
+        checks.push({item,creating});
+        plans.add(plan);
+      }
     }
     if(related)plans.add(plan);
     if(!names.size && !unnamed || selected && !related)continue;
@@ -186,63 +182,67 @@ export async function deliveryWrite(chat,binding,operations,selectedId,checked,r
       (related || names.has(output.name) || unnamed));
     if(existing)throw Error('画布上已有「'+existing.name+'」的写入记录。先查看该图层（'+existing.nodeId+'），不要重复创建。');
   }
-  const changed=await checkDeliveryWrite(binding,checks,checked,reader);
-  return {plan:selected??plans.values().next().value,plans,targets,changed};
-}
-
-async function readProofs({fileKey,pageId},batch,read,active) {
-  const result=await read(batch.map(item=>({op:'check_delivery',nodeId:item.nodeId,text:item.text})));
-  active();
-  if(result?.fileKey!==fileKey || result.pageId!==pageId ||
-     result.results?.length!==batch.length)throw Error('无法核对原页面的回读结果。');
-  return batch.map((item,index)=>{
-    const proof=result.results[index];
-    if(proof?.id!==item.nodeId)throw Error('回读结果与节点不匹配。');
-    if(proof.missing===true)return {state:'missing'};
-    if(!field(proof.signature))throw Error('未收到有效的图层核验信息，请检查插件版本。');
-    if(proof.type!==item.type||proof.name!==item.name||!proof.native||
-      (item.requireText && proof.editableText!==true)||(item.text && proof.matches!==true)||
-      (item.type==='INSTANCE' && proof.mainComponentId!==item.mainComponentId)||
-      (item.signature && item.signature!==proof.signature))return {state:'changed'};
-    return {state:'verified',signature:proof.signature};
-  });
-}
-
-// A failed read can never turn into permission to create or overwrite an item.
-async function checkDeliveryWrite(binding,checks,checked,{read,active}) {
   const pending=checks.map(({item})=>item).filter(item=>!checked.has(item));
-  for(let index=0;index<pending.length;index+=50){
-    const batch=pending.slice(index,index+50);
-    const proofs=await readProofs(binding,batch,read,active);
-    batch.forEach((item,i)=>{Object.assign(item,proofs[i]);checked.add(item);});
-  }
+  await refreshItems(binding,pending,reader,updates=>{
+    for(const [item,proof] of updates){
+      Object.assign(item,proof);
+      checked.add(item);
+    }
+  });
   const changed=[];
   for(const {item,creating} of checks){
     if(item.state==='changed')changed.push(item);
     if(item.state==='missing')throw Error('原图层「'+item.name+'」已找不到，未替换或重建。');
     if(creating)throw Error('画布上已有「'+item.name+'」（'+item.nodeId+'），未重复创建。');
   }
-  return changed;
+  return {plan:selected??plans.values().next().value,plans,targets,changed};
+}
+
+function proofFor(item,proof) {
+  if(proof?.id!==item.nodeId)throw Error('回读结果与节点不匹配。');
+  if(proof.missing===true)return {state:'missing'};
+  if(!field(proof.signature))throw Error('未收到有效的图层核验信息，请检查插件版本。');
+  if(proof.type!==item.type||proof.name!==item.name||!proof.native||
+    (item.requireText && proof.editableText!==true)||(item.text && proof.matches!==true)||
+    (item.type==='INSTANCE' && proof.mainComponentId!==item.mainComponentId)||
+    (item.signature && item.signature!==proof.signature))return {state:'changed'};
+  return {state:'verified',signature:proof.signature};
+}
+
+// Validate the entire read before updating any item or granting a write.
+async function refreshItems(binding,items,{read,active},commit) {
+  for(let i=0;i<items.length;i+=50){
+    const batch=items.slice(i,i+50);
+    const result=await read(batch.map(item=>({op:'check_delivery',nodeId:item.nodeId,text:item.text})));
+    active();
+    if(!result || !samePage(binding,result) || result.results?.length!==batch.length)throw Error('无法核对原页面的回读结果。');
+    commit(batch.map((item,index)=>[item,proofFor(item,result.results[index])]));
+  }
 }
 
 // Only the host can establish proof. A plan or a textual agent claim is never a receipt.
-export async function trackDelivery(chat,binding,args,{read,save,active}) {
+export async function trackDelivery(chat,binding,args,reader) {
   const {fileKey,pageId}=binding;
   const saved=batches(chat);
-  const current=args?.batchId===undefined ? (args?.action==='status'?saved[0]:pageDelivery(chat,binding))
-    : saved.find(plan=>batchId(plan)===args.batchId);
+  const {save}=reader;
   const describe=plan=>({batchId:batchId(plan),fileKey:plan.fileKey,pageId:plan.pageId,name:plan.items[0]?.name,
     summary:deliverySummary(plan)});
   const report=plan=>({...describe(plan),items:plan.items.map(({signature,...item})=>item)});
   if(args?.action==='plan'){
     const items=makeItems(args.items);
-    const spec=({key,name,type,text,requireText})=>({key,name,type,text,requireText});
-    const existing=saved.find(p=>samePage(p,binding) &&
-      JSON.stringify(items.map(spec))===JSON.stringify(p.items.map(spec)));
+    const fields=['key','name','type','text','requireText'];
+    const existing=saved.find(p=>samePage(p,binding) && items.length===p.items.length &&
+      items.every((item,i)=>fields.every(field=>item[field]===p.items[i][field])));
     if(existing)return report(existing);
     const plan={fileKey,pageId,items,startSeq:chat.seq??chat.events.length};
     save(plan);
     return report(plan);
+  }
+  let current=chat.delivery;
+  if(args?.batchId!==undefined)current=saved.find(plan=>batchId(plan)===args.batchId);
+  else if(args?.action==='status')current=saved[0];
+  else if(!current || !samePage(current,binding)){
+    current=saved.filter(plan=>samePage(plan,binding)).sort((a,b)=>batchId(b)-batchId(a))[0];
   }
   if(!current && args?.action==='status' && args.batchId===undefined)return {batches:[],items:[],unlinked:[]};
   if(!current)throw Error('尚未登记这项画布任务。');
@@ -262,12 +262,10 @@ export async function trackDelivery(chat,binding,args,{read,save,active}) {
   for(const item of selected)item.state='unverified';
   // Persist the mapping before checking. A lost read must never invite a second creation.
   save(plan);
-  for(let i=0;i<selected.length;i+=50){
-    const batch=selected.slice(i,i+50);
-    const proofs=await readProofs(binding,batch,read,active);
+  await refreshItems(binding,selected,reader,updates=>{
     if(chat.delivery!==plan)throw Error('原任务已变化，未更新作品记录。');
-    batch.forEach((item,index)=>Object.assign(item,proofs[index]));
+    for(const [item,proof] of updates)Object.assign(item,proof);
     save(plan);
-  }
+  });
   return report(plan);
 }
