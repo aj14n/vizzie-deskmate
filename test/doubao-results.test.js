@@ -11,6 +11,7 @@ import { render } from 'svelte/server';
 import { readElicitation, validateElicitationAnswer } from '../bridge/doubao-elicitation.js';
 import { doubaoReplies, permissionSummary } from '../bridge/doubao-reply.js';
 import { listReplyFiles, readReplyFile, recordReplyFiles, verifyReplyFile } from '../bridge/doubao-reply-files.js';
+import { publishImage } from '../bridge/doubao-assets.js';
 
 const components = registerHooks({
   resolve(id, context, next) {
@@ -233,6 +234,63 @@ test('all published files can be retrieved, missing historical artifacts retain 
   assert.match(missing, /重新查找/);
   assert.ok(!missing.includes(root));
   assert.match(turn.view({ fileIndexFailed: true }), /重新加载文件/);
+});
+
+test('repeated file declarations use the original reference without shifting later downloads', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'vd-repeated-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const turn = transcript();
+  const { events, requestId } = turn;
+  const id = randomUUID();
+  const chat = { id, cwd: path.join(root, 'workspaces', id), events, state: 'done', replyFiles: {} };
+  await mkdir(chat.cwd, { recursive: true });
+  for (const name of ['first.txt', 'next.txt']) {
+    await writeFile(path.join(chat.cwd, name), name);
+    turn.add('file', await verifyReplyFile(root, chat, requestId, name));
+  }
+  for (const [index, name] of ['first.txt', 'first.txt', 'next.txt'].entries()) {
+    turn.add('native', { sessionUpdate: 'agent_message_chunk', messageId: 'm' + index,
+      content: { type: 'text', text: name + '\n\nPath: ' + path.join(chat.cwd, name) } });
+  }
+  turn.end();
+  chat.replyFiles[requestId] = await recordReplyFiles(root, chat, requestId, chat.state);
+  const index = await listReplyFiles(root, chat);
+  assert.deepEqual(index[requestId].map(f => f.reference), [1, 3]);
+  const [reply] = doubaoReplies(events, 'done', index);
+  assert.deepEqual(reply.body, []);
+  assert.deepEqual(reply.unavailable, []);
+  assert.equal(turn.view({}, index).match(/title="下载文件"/g)?.length, 2);
+  assert.doesNotMatch(turn.view({}, index), /重新查找/);
+  for (const file of index[requestId]) {
+    assert.equal((await readReplyFile(root, chat, requestId, file.id)).toString(), file.name);
+  }
+});
+
+test('a matching retained image remains downloadable after only its working copy is removed', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'vd-retained-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const turn = transcript();
+  const { events, requestId } = turn;
+  const id = randomUUID();
+  const chat = { id, cwd: path.join(root, 'workspaces', id), events, state: 'done', replyFiles: {} };
+  await mkdir(chat.cwd, { recursive: true });
+  const file = path.join(chat.cwd, 'poster.png');
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+  await writeFile(file, png);
+  turn.add('file', await verifyReplyFile(root, chat, requestId, file));
+  const image = await publishImage(chat, file);
+  turn.add('image', { ...image, source: 'published' });
+  turn.end();
+  chat.replyFiles[requestId] = await recordReplyFiles(root, chat, requestId, chat.state);
+  const [{ id: fileId }] = chat.replyFiles[requestId];
+  await unlink(file);
+  const index = await listReplyFiles(root, chat);
+  assert.deepEqual(await readReplyFile(root, chat, requestId, fileId), png);
+  assert.doesNotMatch(turn.view({}, index), /重新查找|下载文件/);
+  assert.match(turn.view({}, index), /放入并定位/);
+  await writeFile(image.path, 'changed');
+  assert.equal(await readReplyFile(root, chat, requestId, fileId), null);
+  assert.match(turn.view({}, await listReplyFiles(root, chat)), /重新查找/);
 });
 
 test('history pairs only submitted fields and never assigns old flattened answers to guessed questions', () => {

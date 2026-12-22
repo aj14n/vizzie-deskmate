@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { readFlags, readBoundedAsset } from './doubao-assets.js';
+import { assetBytes, readFlags, readBoundedAsset } from './doubao-assets.js';
 import { MAX_EXPORT_BYTES } from './doubao-operation-contract.js';
 import { doubaoReplies } from './doubao-reply.js';
 import { validId } from './doubao-store.js';
@@ -124,15 +124,30 @@ export async function listReplyFiles(root, chat) {
     const assets = new Set([...turn.images, ...turn.exports].map(asset => asset.id));
     for (const candidate of referencesFor(chat, turn, latest)) {
       const opened = await openReplyFile(chat, directory, turn.requestId, candidate);
-      if (!opened) continue;
-      await opened.handle.close();
+      let file = opened?.file;
+      if (opened) await opened.handle.close();
+      else if (await retainedCopy(chat, turn, candidate)) {
+        const { id, name, bytes, reference } = candidate.recorded;
+        file = { id, name, bytes, reference };
+      } else continue;
       // Canvas exports and published images use the same content digest as recorded files.
       const digest = candidate.recorded?.digest;
-      if (assets.has(digest)) opened.file.assetId = digest;
-      (files[turn.requestId] ||= []).push(opened.file);
+      if (assets.has(digest)) file.assetId = digest;
+      (files[turn.requestId] ||= []).push(file);
     }
   }
   return files;
+}
+
+// Never substitute a namesake or an image belonging only to another request.
+async function retainedCopy(chat, turn, { reference, recorded }) {
+  if (!reference.published || !recorded?.digest || recorded.name !== reference.name
+    || ![...turn.images, ...turn.exports].some(asset => asset.id === recorded.digest)) return null;
+  try {
+    return (await assetBytes(chat, recorded.digest)).bytes;
+  } catch {
+    return null;
+  }
 }
 
 export async function readReplyFile(root, chat, requestId, id) {
@@ -143,7 +158,10 @@ export async function readReplyFile(root, chat, requestId, id) {
   for (const candidate of referencesFor(chat, turn, latestReferences(turns))) {
     if (candidate.recorded && candidate.recorded.id !== id) continue;
     const opened = await openReplyFile(chat, directory, requestId, candidate);
-    if (!opened) continue;
+    if (!opened) {
+      if (candidate.recorded?.id === id) return retainedCopy(chat, turn, candidate);
+      continue;
+    }
     const { file, handle, info } = opened;
     try {
       if (file.id !== id) continue;
