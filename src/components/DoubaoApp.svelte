@@ -39,7 +39,7 @@
   };
   type Draft = {
     prompt: string; skill?: string; skillOffset?: number; attachments: Attachment[]; permissionMode?: string;
-    detached?: boolean; selectionFailed?: boolean; attempt?: Attempt; retry?: Attempt; targetWarning?: {message:string; token:string};
+    detached?: boolean; selectionFailed?: boolean; restored?: string[]; attempt?: Attempt; retry?: Attempt; targetWarning?: {message:string; token:string};
   };
   type TeamSkill = { name: string; displayName?: string; available: boolean; verified: boolean; packageHash?: string };
 
@@ -280,8 +280,15 @@
     }
   }
 
-  const messages = $derived(doubaoReplies(events, state,
+  const replies = $derived(doubaoReplies(events, state,
     fileIndex?.chatId === chatId && fileIndex.token === token ? fileIndex.files : {}));
+  // Only suppress a confirmed non-dispatch that this panel restored in full.
+  // Keep the journal intact so reopening without that draft still shows it.
+  const messages = $derived(replies.filter(reply =>
+    reply.outcome?.reply !== 'not_sent' || !draft?.restored?.includes(reply.requestId)));
+  const failedDraft = $derived(draft?.retry && matchesDraft(draft, draft.retry)
+    ? replies.find(reply => reply.requestId === draft.retry?.requestId && reply.outcome?.reply === 'not_sent')
+    : undefined);
   const welcome = $derived(!messages.length && !busy);
   const processing = $derived(busy && state !== 'waiting_permission' && state !== 'waiting_input');
   const miniState = $derived(!connected ? (token ? 'interrupted' : 'idle') : state.startsWith('waiting_') ? state
@@ -1543,7 +1550,8 @@
   }
 
   function toggleSelection() {
-    if (!draft || sending || !capabilities?.detachedSelection) return;
+    if (!draft || sending || state === 'connecting' && draft.attempt) return;
+    if (!draft.detached && !capabilities?.detachedSelection) return;
     draft.detached = !draft.detached;
     delete draft.selectionFailed;
     error = '';
@@ -1575,7 +1583,10 @@
         return;
       }
       if (event.kind === 'finished') {
-        if (matchesDraft(value, attempt)) value.retry = attempt;
+        if (matchesDraft(value, attempt)) {
+          value.retry = attempt;
+          if (event.data?.state === 'failed') value.restored = [...(value.restored || []), attempt.requestId];
+        }
         delete value.attempt;
         return;
       }
@@ -1636,7 +1647,7 @@
         error = currentDraft.targetWarning.message;
         return;
       }
-      currentDraft.attempt = { requestId, prompt:text, skill, files:files.map(file => file.id),
+      currentDraft.attempt = { requestId, prompt:text, skill:choice.skill, files:files.map(file => file.id),
         pageId:captured.pageId, fileKey:captured.fileKey, detached };
       delete currentDraft.retry;
       try {
@@ -1912,9 +1923,10 @@
   }
 
   async function choose(item: any) {
-    if (!item.ready || !draft) return;
+    const target = inputDraft;
+    if (!item.ready || !target || sending) return;
     await showView('chat', false);
-    promptInput?.insert(item);
+    if (inputDraft === target && !sending) promptInput?.insert(item);
   }
 
   function skillLayout(list: HTMLElement) {
@@ -2299,7 +2311,7 @@
     <div class="vd-footer" bind:this={footer}>
       <div class="vd-context-row">
         <button id="selection-btn" type="button" class="vd-layer-ref vd-frame-pill" class:is-active={popover==='selection'} title={draft?.detached ? '恢复附带选区' : selectionTitle}
-          disabled={!selectionCount && !draft?.detached} aria-expanded={popover==='selection'} bind:this={selectionButton}
+          disabled={!inputDraft || sending || !selectionCount && !draft?.detached} aria-expanded={popover==='selection'} bind:this={selectionButton}
           onclick={() => draft?.detached ? toggleSelection() : togglePopover('selection')}>
           {#if draft?.detached}
             仅提问 {@html icon('close', 12)}
@@ -2311,9 +2323,11 @@
         </button>
         <span id="page-context" class="vd-page-label" title={pageTitle}>{@html icon('page')}<span class="vd-page-label-text">{pageTitle}</span></span>
       </div>
-      {#if selectionOverflow || (synchronized && skill && !selectedSkill)}
+      {#if selectionOverflow || (synchronized && skill && !selectedSkill) || (failedDraft && !error && !sending)}
         <div class="vd-notice" role="alert">
-          <span>{selectionOverflow ? '最多附带 12 个图层，请缩小选区。' : '所选技能不可用，请删除标签或选择其他技能。'}</span>
+          <span>{selectionOverflow ? '最多附带 12 个图层，请缩小选区。' :
+            synchronized && skill && !selectedSkill ? '所选技能不可用，请删除标签或选择其他技能。' :
+            failedDraft?.notices[0]?.text || replyLabels.not_sent}</span>
           {#if selectionOverflow && capabilities?.detachedSelection}
             <button type="button" class="vd-target-confirm" onclick={toggleSelection}>仅提问</button>
           {/if}
@@ -2509,7 +2523,8 @@
             {#if drawer && renaming===chat.id}
               {@render titleInput(chat.id,chat.title)}
             {:else}
-              {@const title = !chat.seq && !chat.renamed ? drafts[chat.id]?.prompt || drafts[chat.id]?.attachments[0]?.name || chat.title : chat.title}
+              {@const unsent = !chat.seq && !chat.renamed && drafts[chat.id]}
+              {@const title = unsent && (unsent.prompt.trim() || unsent.attachments[0]?.name || skills.find(s => s.name === unsent.skill)?.displayName) || chat.title}
               <button type="button" class="vd-drawer-item-main" data-chat-id={chat.id} disabled={!connected || !!openingChat} onclick={() => selectChat(chat.id)}>
                 <span class="vd-drawer-item-title" title={title}>{title}</span>
                 <span class="vd-drawer-item-meta">
