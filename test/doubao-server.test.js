@@ -2938,9 +2938,13 @@ test('only the approved page can receive writes, with one decision for a turn an
   assert.match(permission.tool.title,/Book.*Autumn/);
   assert.equal(peer.calls().length,0);
   const allow=id=>request(route+'/permission',{id,optionId:'allow_once'});
+  const realClock=Date.now;
+  const waiting=t.mock.method(Date,'now',()=>realClock()+50_000);
   assert.equal((await allow(permission.id)).status,200);
   await answerWrite(0);
+  assert.ok(peer.calls()[0].expiresAt>Date.now());
   assert.equal((await first).isError,undefined);
+  waiting.mock.restore();
   const second=write(client,'two');
   await answerWrite(1);
   assert.equal((await second).isError,undefined);
@@ -2959,6 +2963,16 @@ test('only the approved page can receive writes, with one decision for a turn an
   await cancelled;
   await until(()=>chat.state==='cancelled');
   assert.equal((await allow(pending.id)).status,409);
+  await request(route+'/turn',body());
+  await until(()=>fake.prompts.length===3);
+  const reopened=await nativeClient(t,fake,chat.id);
+  const interrupted=write(reopened,'four');
+  await until(()=>chat.state==='waiting_permission');
+  const expiring=chat.events.at(-1).data;
+  await peer.close();
+  assert.equal((await interrupted).isError,true);
+  assert.equal((await allow(expiring.id)).status,409);
+  assert.equal(chat.state,'running');
   assert.equal(peer.calls().length,2);
 });
 
