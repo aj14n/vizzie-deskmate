@@ -55,18 +55,24 @@ test('platform preparation stages Node in the install root and reuses byte-ident
   });
 });
 
-test('prepared dependencies must match the platform, lockfiles and actual bytes', async t => {
+test('prepared dependencies must match the platform, digest and actual bytes', async t => {
   const platform = 'darwin-arm64';
-  const { base, source, write, digest } = await fixture(t, platform);
+  const { source, write, digest } = await fixture(t, platform);
   assert.equal(await preparedDependencies(source), null);
   await assert.rejects(preparedDependencies(source, digest, 'win32-x64'), /校验/);
   await assert.rejects(preparedDependencies(source, '0'.repeat(64), platform), /校验/);
   await write('prepared/production.zip', 'different dependencies');
   await assert.rejects(preparedDependencies(source, digest, platform), /校验/);
-
-  await write('package-lock.json', 'different lockfile');
-  await assert.rejects(stagePreparedNode(source, base, platform), /校验/);
 });
+
+for (const file of ['package-lock.json', 'scripts/doubao-python-requirements.txt']) {
+  test('a changed ' + file + ' prevents staging the prepared runtime', async t => {
+    const platform = 'darwin-arm64';
+    const { base, source, write } = await fixture(t, platform);
+    await write(file, 'different lockfile');
+    await assert.rejects(stagePreparedNode(source, base, platform), /校验/);
+  });
+}
 
 test('an existing runtime with changed executable bytes is never executed or replaced silently', async t => {
   const platform = 'darwin-arm64';

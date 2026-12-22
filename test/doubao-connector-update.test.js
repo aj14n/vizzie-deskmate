@@ -92,10 +92,11 @@ test('worker conceals downloader diagnostics and never installs after verificati
   const { runUpdate } = await import('../scripts/run-connector-update.mjs');
   const info = await installation(t), updater = connectorUpdater({...info, launch(){}});
   updater.start('0.2.16');
-  await runUpdate(info.base, info.root, readUpdate(info.root).id, {
-    prepare: async () => { throw Error('internal private diagnostic'); },
-    install: () => assert.fail('invalid archive installation'),
-  });
+  const prepare = t.mock.fn(async () => { throw Error('internal private diagnostic'); });
+  const install = t.mock.fn();
+  await runUpdate(info.base, info.root, readUpdate(info.root).id, { prepare, install });
+  assert.equal(prepare.mock.callCount(), 1);
+  assert.equal(install.mock.callCount(), 0);
   assert.equal(updater.status().phase,'failed');
   assert.doesNotMatch(JSON.stringify(updater.status()), /private diagnostic/);
   assert.equal(JSON.parse(await fs.readFile(path.join(info.base,'installation.json'))).version,info.current);
@@ -148,6 +149,8 @@ test('a stale worker cannot switch releases or overwrite a new request even if i
   assert.equal(updater.status().phase,'failed');
   updater.start(proof.version);
   assert.notEqual(readUpdate(info.root).id,old.id);
+  // Even a fresh heartbeat from the previous worker cannot restore its ownership.
+  await fs.writeFile(receipt, JSON.stringify({ ...old, updatedAt: Date.now() }));
   await assert.rejects(confirmConnectorRelease(proof.version,proof),{updateError:'release_changed'});
   assert.throws(() => recordUpdate(info.root,old.id,{phase:'installing'}));
   assert.equal(updater.status().phase,'preparing');
@@ -277,17 +280,18 @@ test('a failed loopback health check is a local recovery issue',async t=>{
 });
 
 test('automatic download ignores the former opt-out and starts once even during a turn', async t => {
-  const info = await installation(t), launches = [];
+  const info = await installation(t), launch = t.mock.fn();
   await fs.writeFile(path.join(info.root, 'connector-preferences.json'), '{"autoUpdate":false}');
-  const controller = () => connectorUpdater({ ...info, ready: () => true, launch: (...args) => launches.push(args) });
+  const controller = () => connectorUpdater({ ...info, ready: () => true, launch });
   const start = () => controller().start('0.2.16', true, undefined, true);
-  assert.equal(start().phase, 'preparing');
-  assert.equal(start().phase, 'preparing');
-  recordUpdate(info.root, launches[0][2][3], { phase: 'failed', issue: 'doubao_login' });
+  const first = start();
+  assert.equal(first.phase, 'preparing');
+  assert.deepEqual(start(), first);
+  recordUpdate(info.root, first.attemptId, { phase: 'failed', issue: 'doubao_login' });
   assert.equal(start().phase, 'failed');
-  assert.equal(launches.length, 1);
+  assert.equal(launch.mock.callCount(), 1);
   assert.equal(controller().start('0.2.16').phase, 'preparing');
-  assert.equal(launches.length, 2);
+  assert.equal(launch.mock.callCount(), 2);
 });
 
 test('a transient download failure can retry once, a newer release is independent', async t => {

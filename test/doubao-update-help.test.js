@@ -34,7 +34,7 @@ test('sandbox clipboard fallback removes its hidden field and does not report de
   });
   await copyRepairInstruction({issue:'repair'});
   assert.match(appended.value,/自动恢复未完成/);
-  assert.match(appended.style.cssText,/-9999px/);
+  assert.match(appended.style.cssText, /(?:^|;)\s*opacity\s*:\s*0(?:\s*;|$)/);
   allow=false;
   await assert.rejects(copyRepairInstruction({}),/复制修复指令/);
   assert.equal(removed,2);assert.equal(focused,2);

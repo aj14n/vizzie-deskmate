@@ -36,14 +36,17 @@ test('local plugin isolates the manifest, bootstrap and team config from generic
   assert.equal(development.port, 4332);
   assert.ok(Math.abs(development.port - CONNECTOR_PORT) > 1, 'maintenance ports must stay available');
   assert.ok(ui.output.file.startsWith(development.staging + '/'));
-  const constants = ui.plugins.find(p => p.name === 'vizzie-plugin-config').load(path.resolve('src/doubao-plugin-config.js'));
-  assert.ok(constants.includes('CONNECTOR_PORT = 4332'));
-  assert.ok(constants.includes(hash));
-  assert.ok(development.setup.instructions.includes(await fs.realpath(archive)));
-  assert.match(development.setup.command, /VIZZIE_DOUBAO_PORT=['"]?4332/);
-  assert.ok(development.setup.command.includes('com.vizzie.deskmate.doubao.dev-4332'));
-  assert.ok(development.setup.command.includes('VIZZIE_INSTALL_ROOT='));
-  assert.ok(development.setup.command.includes('VIZZIE_DOUBAO_DATA='));
+  const config = ui.plugins.find(p => p.name === 'vizzie-plugin-config').load(path.resolve('src/doubao-plugin-config.js'));
+  const { PLUGIN_ID, CONNECTOR_PORT: port, DEV_SETUP: setup } =
+    await import('data:text/javascript,' + encodeURIComponent(config));
+  assert.equal(PLUGIN_ID, development.pluginId);
+  assert.equal(port, 4332);
+  assert.ok(setup.instructions.includes(hash));
+  assert.ok(setup.instructions.includes(await fs.realpath(archive)));
+  assert.match(setup.command, /VIZZIE_DOUBAO_PORT=['"]?4332/);
+  assert.ok(setup.command.includes('com.vizzie.deskmate.doubao.dev-4332'));
+  assert.ok(setup.command.includes('VIZZIE_INSTALL_ROOT='));
+  assert.ok(setup.command.includes('VIZZIE_DOUBAO_DATA='));
   await fs.writeFile(path.join(development.staging, 'code.js'), '/* plugin */');
   await fs.writeFile(path.join(development.staging, 'index.html'), '<head></head><body>vizzie-team-config</body>');
   const directory = path.join(root, 'output', 'figma-dev');
@@ -53,7 +56,7 @@ test('local plugin isolates the manifest, bootstrap and team config from generic
   const manifest = JSON.parse(await fs.readFile(path.join(directory, 'manifest.json')));
   assert.equal(manifest.id, 'vizzie-deskmate-dev-test');
   assert.equal(manifest.enablePrivatePluginApi, true);
-  assert.deepEqual(manifest.networkAccess.allowedDomains.filter(d => d.includes('localhost')), [
+  assert.deepEqual(manifest.networkAccess.allowedDomains.filter(d => d.includes('localhost')).sort(), [
     'http://localhost:4332', 'ws://localhost:4332',
   ]);
   const html = await fs.readFile(path.join(directory, 'index.html'), 'utf8');
