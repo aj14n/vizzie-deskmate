@@ -220,6 +220,9 @@
   const anyBusy = $derived(busy || chats.some(chat => activeStates.includes(chat.state)));
   const chatTitle = $derived(chats.find(c => c.id === chatId)?.title || '新对话');
   const draft = $derived(drafts[chatId]);
+  // The user bubble already shows this message during preparation. Keep the
+  // original draft off screen until dispatch succeeds or preparation fails.
+  const inputDraft = $derived(state === 'connecting' && draft?.attempt ? undefined : draft);
   const selectionOverflow = $derived(selectionCount > 12 && !draft?.detached);
   const skill = $derived(draft?.skill || '');
   const permissionMode = $derived(draft?.permissionMode ?? savedPermissionMode);
@@ -582,6 +585,10 @@
     else if (previous !== 'chat') promptInput?.focus();
   }
 
+  function initialPermission() {
+    return ['ask_always', 'ask_risky'].find(mode => capabilities.permissionOptions?.some((o:any) => o.value === mode)) || 'ask_always';
+  }
+
   async function openChat(id: string) {
     const generation = ++viewGeneration, endpoint = socketGeneration, pairing = token;
     const isCurrent = () => !disposed && generation === viewGeneration && endpoint === socketGeneration && pairing === token;
@@ -609,12 +616,11 @@
         model = capabilities.preferred?.model || '';
         effort = capabilities.preferred?.effort || '';
       }
-      const cautious = ['ask_always', 'ask_risky'].find(mode => capabilities.permissionOptions?.some((o:any) => o.value === mode));
-      savedPermissionMode = !chat.events.length && cautious ? cautious : chat.permissionMode || 'ask_always';
+      savedPermissionMode = chat.events.length && chat.permissionMode || initialPermission();
       save();
       return true;
     } catch (e) {
-      if (isCurrent()) throw e;
+      if (isCurrent() && !blockChangedAccount(e)) throw e;
       return false;
     } finally {
       if (generation === viewGeneration) {
@@ -644,7 +650,11 @@
     creatingChat = true;
     error = '';
     try {
-      const reuse = !busy && !events.length && !hasInput(drafts[chatId]) && !chats.find(c => c.id === chatId)?.renamed;
+      const reuse = chatId && !busy && !events.length && !hasInput(drafts[chatId]) && !chats.find(c => c.id === chatId)?.renamed;
+      if (reuse) {
+        drafts[chatId] = { prompt:'', attachments:[] };
+        savedPermissionMode = initialPermission();
+      }
       if (reuse || await createChat()) {
         await showView('chat', false);
         promptInput?.focus();
@@ -1584,10 +1594,15 @@
     if (!requestId) return true;
     const chat = await api('/chats/' + id, undefined, AbortSignal.timeout(syncReadTimeout));
     if (pairing !== token || drafts[id] !== value || value.attempt?.requestId !== requestId) return true;
+    if (!Array.isArray(chat?.events)) throw Error('暂时无法确认发送结果。');
     const stream = rememberEvents(id, chat.events, chat);
     settleDraft(value, stream.events);
     if (chatId === id) showEvents(stream);
-    return !!chat.requests?.[requestId] || stream.events.some(event => event.requestId === requestId);
+    if (chat.requests?.[requestId] || stream.events.some(event => event.requestId === requestId)) return true;
+    // An incomplete or stale read cannot prove a request was not accepted.
+    if (!chat.requests || !Number.isSafeInteger(chat.seq) || stream.pending.size || chat.seq !== stream.events.length ||
+        chat.seq < (chats.find(row => row.id === id)?.seq || 0)) throw Error('暂时无法确认发送结果。');
+    return false;
   }
 
   async function submit(confirmTarget?: string) {
@@ -1646,6 +1661,7 @@
       try { await refreshHistory(); }
       catch { if (socket && connected && !syncRun) synchronizeEvents(socket); }
     } catch (e: any) {
+      if (pairing === token && endpoint === socketGeneration && blockChangedAccount(e)) return;
       if (chatId === targetId && pairing === token) {
         if (typeof e?.confirmTarget === 'string') {
           currentDraft.targetWarning = { message:e.message, token:e.confirmTarget };
@@ -2309,10 +2325,10 @@
         </div>
       {/if}
       <div class="vd-composer">
-        <DoubaoEditor bind:this={promptInput} {hasSkills} {draft} selected={selectedSkill} {submit} {slash} {picker} {dismiss} disabled={!draft || sending} />
-        {#if draft?.attachments.length}
+        <DoubaoEditor bind:this={promptInput} {hasSkills} draft={inputDraft} selected={selectedSkill} {submit} {slash} {picker} {dismiss} disabled={!inputDraft || sending} />
+        {#if inputDraft?.attachments.length}
           <div id="draft-attachments" class="vd-draft-attachments vd-scroll" aria-label="待发送附件" bind:this={draftAttachments}>
-            {#each draft.attachments as file (file.id)}
+            {#each inputDraft.attachments as file (file.id)}
               {@const kind = file.name.split('.').pop()?.slice(0,5).toUpperCase() || 'FILE'}
               <button type="button" class="vd-draft-chip is-new" disabled={sending} title={'移除 '+file.name} aria-label={'移除 '+file.name}
                 onclick={() => draft.attachments = draft.attachments.filter(f => f.id !== file.id)}>
@@ -2324,22 +2340,18 @@
         {/if}
         <div class="vd-composer-tools">
           <input hidden type="file" multiple bind:this={attachmentInput} onchange={addFiles} />
-          <button id="attach-btn" type="button" title="添加附件" aria-label="添加附件" class="vd-tool-icon" disabled={!draft || addingFiles || sending}
+          <button id="attach-btn" type="button" title="添加附件" aria-label="添加附件" class="vd-tool-icon" disabled={!inputDraft || addingFiles || sending}
             onclick={() => { popover=null; attachmentInput?.click(); }}>{@html icon('attach')}</button>
           {#if teamConfig}
             <button id="composer-skill-btn" type="button" title={hasSkills ? '选择技能 (/)' : '全部技能'} class="vd-skill-trigger"
-              class:is-active={popover==='skills'} disabled={!draft || sending} onclick={() => hasSkills ? togglePopover('skills') : expand()}>
+              class:is-active={popover==='skills'} disabled={!inputDraft || sending} onclick={() => hasSkills ? togglePopover('skills') : expand()}>
               {@html icon('skill')}<span>技能</span>{#if hasSkills}<span class="vd-kbd-hint">/</span>{/if}
             </button>
           {/if}
-          <button id="run-settings-btn" type="button" class="vd-model-btn" title={permissionMode==='always_allow' ? '本对话已允许所有操作' : modelTitle} aria-label="运行设置"
+          <button id="run-settings-btn" type="button" class="vd-model-btn" title={modelTitle} aria-label={permissionMode === 'always_allow' ? '运行设置，本对话全部允许' : '运行设置'}
             class:is-active={popover==='run'} aria-expanded={popover==='run'} bind:this={runButton} onclick={() => togglePopover('run')}>
-            {#if permissionMode === 'always_allow'}
-              <span aria-hidden="true">{@html icon('shield', 13)}</span>
-            {:else}
-              <span class="vd-model-orb" aria-hidden="true"></span>
-            {/if}
-            <span id="run-model-label" class="vd-model-label">{modelTitle}</span>{@html icon('model-chev')}
+            <span class="vd-model-orb" aria-hidden="true"></span>
+            <span id="run-model-label" class="vd-model-label">{permissionMode === 'always_allow' ? '全部允许 · ' + (selectedModel?.name || model) : modelTitle}</span>{@html icon('model-chev')}
           </button>
           {#if busy}
             <button id="stop-btn" type="button" class="vd-stop-btn" title="停止任务" disabled={stopping || state==='cancelling' || !connected} onclick={stopTurn}>

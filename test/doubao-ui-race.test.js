@@ -14,7 +14,7 @@ import { doubaoReplies, latestTurnOutcome } from '../bridge/doubao-reply.js';
 const source = fs.readFileSync(new URL('../src/components/DoubaoApp.svelte', import.meta.url), 'utf8').match(/<script lang="ts">([\s\S]*?)<\/script>/)[1];
 const ast = ts.createSourceFile('DoubaoApp.ts', source, ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS);
 const tested = [
-  'cancel', 'stopTurn', 'submit', 'snapshot', 'addFiles', 'remainingInputBytes', 'openChat', 'registerChatView', 'changePermissionMode', 'teamSkills', 'skillReady', 'canCheckReleases', 'checkReleases', 'pair', 'watchSetup', 'saveSetup', 'finishSetup',
+  'cancel', 'stopTurn', 'submit', 'snapshot', 'addFiles', 'remainingInputBytes', 'initialPermission', 'openChat', 'registerChatView', 'changePermissionMode', 'teamSkills', 'skillReady', 'canCheckReleases', 'checkReleases', 'pair', 'watchSetup', 'saveSetup', 'finishSetup',
   'hasInput', 'settleDraft', 'matchesDraft', 'findSubmission', 'disconnect', 'newChat', 'toggleSelection', 'watchMessages', 'trackScroll', 'permissionOptionLabel', 'togglePanel', 'applyPanelState', 'native', 'permission', 'connectEvents', 'receive', 'rememberEvents',
   'boundRecovery', 'recoverUpdate', 'copyUpdateHelp',
   'setLocalIssue', 'reachedVersion', 'clearVerifiedRecovery', 'decodeUpdate', 'noteUpdateDelay', 'readConnectorUpdate', 'scheduleConnectorUpdate', 'updateConnector', 'migrateLegacy', 'useMigrationHelper', 'validateCapabilities', 'recordInstalled',
@@ -1057,7 +1057,7 @@ test('an ask-always draft survives send failures, reopening, and switching chats
         return { pageId: 'page-a' };
       },
       api: async (route, body) => {
-        if (!body) return { state: 'idle', events: [], permissionMode: 'always_allow' };
+        if (!body) return { state: 'idle', events: [user, started, done], seq:3, requests:{}, permissionMode: 'always_allow' };
         requests.push({ route, permissionMode: body.permissionMode });
         if (failNext) { failNext = false; throw Error('transport failed'); }
       },
@@ -1089,7 +1089,7 @@ test('a pending send preserves permission and prompt edits for the next turn', a
   const requests = [];
   const { context } = view({
     api: async (route, body) => {
-      if (!body) return { state: 'idle', events: [], permissionMode: 'always_allow' };
+      if (!body) return { state: 'idle', events: [user, started, done], seq:3, requests:{}, permissionMode: 'always_allow' };
       requests.push(body);
       if (requests.length === 1) await new Promise(resolve => { finish = resolve; submitted(); });
     },
@@ -2345,4 +2345,59 @@ test('only explicit retry after a passive sync may opt in to a compatibility gre
   assert.deepEqual(calls,[['/team-plugin/sync','{}']]);
   await panel.syncTeamAfterInstall();
   assert.deepEqual(calls[1],['/team-plugin/sync','{"allowGreeting":true}']);
+});
+
+test('a new or reused blank conversation does not silently enable broad tool access', async () => {
+  for (const [modes, expected] of [
+    [['always_allow', 'ask_risky', 'ask_always'], 'ask_always'],
+    [['always_allow', 'ask_risky'], 'ask_risky'],
+    [[], 'ask_always'],
+  ]) {
+    let created = 0;
+    const {context:panel} = view({
+      state:'idle', events:[], api:async()=>({state:'idle',events:[],permissionMode:'always_allow'}),
+      createChat:async()=>{created++;return true;},
+      capabilities:{models:[],permissionOptions:modes.map(value=>({value}))},
+    });
+    await panel.openChat('A');
+    assert.equal(panel.savedPermissionMode, expected);
+    panel.drafts.A.prompt = '';
+    panel.changePermissionMode('always_allow');
+    await panel.newChat();
+    assert.equal(created,0);
+    assert.equal(panel.drafts.A.permissionMode,undefined);
+    assert.equal(panel.savedPermissionMode, expected);
+    panel.drafts.A.prompt = 'unsent';
+    await panel.newChat();
+    assert.equal(created,1);
+    assert.equal(panel.drafts.A.prompt, 'unsent');
+  }
+});
+
+test('an incomplete or stale read cannot authorize a second submission', async () => {
+  for (const read of [{events:[],seq:0}, {events:[],requests:{},seq:1}, {events:[],requests:{},seq:0}]) {
+    let writes = 0;
+    const {context:panel} = view({
+      chats:[row('A',1,'connecting')], fail:e=>panel.error=e.message,
+      api:async (route, body)=>{
+        if (!body) return read;
+        writes++;
+        throw Object.assign(Error('no acknowledgement'),{network:true});
+      },
+    });
+    await panel.submit();
+    await panel.submit();
+    assert.equal(panel.drafts.A.prompt,'task');
+    assert.equal(writes,1);
+  }
+});
+
+test('a full history takes the user to existing conversations and preserves the unsent draft', async () => {
+  const {context:panel} = view({
+    fail:e=>panel.error=e.message,
+    api:async()=>{throw Object.assign(Error('full'),{status:409,code:'history_full'});},
+  });
+  await panel.submit();
+  assert.equal(panel.drawer,true);
+  assert.equal(panel.drafts.A.prompt,'task');
 });
