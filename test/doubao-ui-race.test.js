@@ -2457,3 +2457,64 @@ test('late file responses cannot replace results from another chat or account', 
   assert.equal(panel.fileIndex.chatId,'B');
   stop();
 });
+
+test('switching chats during a snapshot cannot substitute the new skill into the old dispatch', async () => {
+  let capture, sent;
+  const {context:panel} = view({
+    state:'idle', skill:'first', selectedSkill:{},
+    snapshot:()=>new Promise(resolve=>{capture=resolve;}),
+    api:async (route,body)=>{sent=body;},
+  });
+  panel.drafts.A.skill = 'first';
+  const pending = panel.submit();
+  panel.chatId = 'B';
+  panel.skill = panel.drafts.B.skill = 'second';
+  capture({pageId:'origin'});
+  await pending;
+  panel.receive(event(1,'started',{},'request'),'A');
+  assert.equal(sent.skill,'first');
+  assert.equal(panel.drafts.A.skill,'');
+  assert.equal(panel.drafts.B.skill,'second');
+});
+
+test('a connector downgrade lets the user undo an earlier selection opt-out without dropping the draft', () => {
+  const {context:panel} = view({state:'idle'});
+  panel.draft = panel.drafts.A;
+  panel.draft.detached = true;
+  panel.toggleSelection();
+  assert.equal(panel.draft.detached,false);
+  panel.toggleSelection();
+  assert.equal(panel.draft.detached,false);
+  assert.equal(panel.draft.prompt,'task');
+});
+
+test('a confirmed non-dispatch stays with its restored draft, never hiding a real turn or older history', async () => {
+  let request = 0;
+  const {context:panel} = view({
+    state:'idle', api:async()=>{}, makeId:()=>String(++request),
+    drafts:{A:{prompt:'',attachments:[{id:'file',name:'brief.txt',bytes:4,data:'data'}]}},
+  });
+  function read(draft) {
+    panel.draft = draft;
+    panel.replies = doubaoReplies(panel.events, panel.state);
+    return {
+      ids:vm.runInContext(updateGuards.get('messages'),panel).map(turn=>turn.requestId),
+      failed:vm.runInContext(updateGuards.get('failedDraft'),panel)?.notices[0]?.text,
+    };
+  }
+  const data = {text:'',attachments:[{name:'brief.txt',id:'file',bytes:4}]};
+  panel.receive(event(1,'user',data,'older'),'A');
+  panel.receive(event(2,'finished',{state:'failed',error:'Unable to prepare'},'older'),'A');
+  await panel.submit();
+  panel.receive(event(3,'user',data,'1'),'A');
+  panel.receive(event(4,'finished',{state:'failed',error:'Unable to prepare'},'1'),'A');
+  const restored = panel.drafts.A;
+  assert.deepEqual(read(restored),{ids:['older'],failed:'Unable to prepare'});
+  assert.equal(restored.attachments[0].data,'data');
+  await panel.submit();
+  panel.receive(event(5,'user',data,'2'),'A');
+  panel.receive(event(6,'started',{},'2'),'A');
+  panel.receive(event(7,'finished',{state:'done'},'2'),'A');
+  assert.deepEqual(read(restored),{ids:['older','2'],failed:undefined});
+  assert.deepEqual(read({prompt:'',attachments:[]}),{ids:['older','1','2'],failed:undefined});
+});
