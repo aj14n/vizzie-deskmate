@@ -313,12 +313,68 @@ test('all published files can be retrieved, missing historical artifacts retain 
   }
   assert.doesNotMatch(turn.view({}, index), /missing_reply|重新查找/);
   await unlink(path.join(chat.cwd, files[8].name));
+  assert.equal((await readReplyFile(root, chat, requestId, files[8].id)).toString(), 'Version 9');
+  await unlink(chat.assets[chat.replyFiles[requestId][8].digest].path);
   assert.equal(await readReplyFile(root, chat, requestId, files[8].id), null);
   const missing = turn.view({}, await listReplyFiles(root, chat));
   assert.match(missing, /poster-9.txt/);
   assert.match(missing, /重新查找/);
   assert.ok(!missing.includes(root));
   assert.match(turn.view({ fileIndexFailed: true }), /重新加载文件/);
+});
+
+test('native files keep only the verified original when retention is unavailable', async t => {
+  for (const failure of ['quota', 'storage']) await t.test(failure, async t => {
+    const root = await mkdtemp(path.join(tmpdir(), 'vd-volatile-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const { events, requestId, text, end } = transcript();
+    const id = randomUUID();
+    const chat = { id, cwd: path.join(root, 'workspaces', id), events, state: 'done', replyFiles: {} };
+    await mkdir(chat.cwd, { recursive: true });
+    const file = path.join(chat.cwd, 'weekly.csv');
+    await writeFile(file, 'week one');
+    if (failure === 'quota') chat.assets = { prior: { bytes: 256 * 1024 * 1024 } };
+    else await writeFile(path.join(chat.cwd, 'assets'), 'storage unavailable');
+    await assert.rejects(verifyReplyFile(root, chat, requestId, file));
+    text('weekly.csv\n\nPath: ' + file);
+    end();
+    const [record] = await recordReplyFiles(root, chat, requestId, chat.state);
+    chat.replyFiles[requestId] = [record];
+    assert.equal(record.retainedPath, undefined);
+    assert.equal((await listReplyFiles(root, chat))[requestId][0].id, record.id);
+    assert.equal((await readReplyFile(root, chat, requestId, record.id)).toString(), 'week one');
+    await writeFile(file, 'week two');
+    assert.equal(await readReplyFile(root, chat, requestId, record.id), null);
+  });
+});
+
+test('a stored reply never follows another path or substitutes modified bytes', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'vd-versions-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { events, requestId, text, end } = transcript();
+  const id = randomUUID();
+  const chat = { id, cwd: path.join(root, 'workspaces', id), events, state: 'done', replyFiles: {} };
+  await mkdir(chat.cwd, { recursive: true });
+  const file = path.join(chat.cwd, 'weekly.csv');
+  await writeFile(file, 'week one');
+  text('weekly.csv\n\nPath: ' + file);
+  end();
+  const [record] = await recordReplyFiles(root, chat, requestId, chat.state);
+  chat.replyFiles[requestId] = [record];
+  const copy = chat.assets[record.digest];
+  const content = events.find(e => e.kind === 'native').data.content;
+  content.text = 'weekly.csv\n\nPath: ' + path.join(chat.cwd, 'other', 'weekly.csv');
+  assert.equal(await readReplyFile(root, chat, requestId, record.id), null);
+  content.text = 'weekly.csv\n\nPath: ' + file;
+  await writeFile(copy.path, 'altered!');
+  assert.equal((await readReplyFile(root, chat, requestId, record.id)).toString(), 'week one');
+  await writeFile(file, 'week two');
+  assert.equal(await readReplyFile(root, chat, requestId, record.id), null);
+  await writeFile(copy.path, 'week one');
+  assert.equal((await readReplyFile(root, chat, requestId, record.id)).toString(), 'week one');
+  // An older fingerprint alone does not authorize a matching asset.
+  delete record.retainedPath;
+  assert.equal(await readReplyFile(root, chat, requestId, record.id), null);
 });
 
 test('repeated file declarations use the original reference without shifting later downloads', async t => {

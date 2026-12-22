@@ -1427,10 +1427,11 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
           deliver:async file=>{
             const reference=await verifyReplyFile(store.root,chat,requestId,file);
             checkActive();
-            if(!chat.events.some(e=>e.kind==='file'&&e.requestId===requestId&&e.data.path===reference.path)){
+            const prior=chat.events.findLast(e=>e.kind==='file'&&e.requestId===requestId&&e.data.path===reference.path);
+            if(prior?.data.version?.digest!==reference.version.digest){
               if(!publish(chat,'file',reference,requestId))throw Error(chat.limitError);
             }
-            return reference;
+            return {name:reference.name,path:reference.path};
           },
         });
         if(active())refreshPromptTimeout(scope.turn);
