@@ -293,7 +293,6 @@ button.vd-layer-ref:hover { background: color-mix(in srgb, var(--vd-accent) 20%,
 .vd-msg-source-item small { font: 500 10px/1 var(--font-mono); color: var(--vd-faint); flex: none; }
 .vd-msg-attachments {
   display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; width: 100%;
-  max-height: 98px; overflow-y: auto; /* Two 46px rows and one gap. */
 }
 .vd-msg-attachments.is-single { grid-template-columns: minmax(0, 172px); width: auto; }
 .vd-msg-att-cell { display: flex; align-items: center; gap: 8px; height: 46px; min-width: 0; padding: 6px 8px 6px 6px; border-radius: 10px; background: var(--vd-hover); overflow: hidden; }
@@ -367,7 +366,8 @@ button.vd-layer-ref:hover { background: color-mix(in srgb, var(--vd-accent) 20%,
 .vd-exec-step-row small { font: 500 10px/1 var(--font-mono); color: var(--vd-success); flex: none; }
 .vd-exec-code { margin: 6px 0 0; padding: 7px 9px; border-radius: 8px; background: var(--vd-hover); box-shadow: inset 0 0 0 1px var(--vd-line); color: var(--vd-muted); font: 500 10.5px/1.55 var(--font-mono); white-space: pre-wrap; word-break: break-all; }
 
-.vd-media-list { --vd-media-height: min(34vh, 220px); max-height: var(--vd-media-height); overflow-y: auto; }
+/* Limit a single preview, never the list. The conversation owns scrolling. */
+.vd-media-list { --vd-media-height: min(34vh, 220px); }
 
 /* Reply outputs share one compact list with an optional layer disclosure. */
 .vd-results { min-width: 0; border-radius: 12px; background: var(--vd-surface); box-shadow: inset 0 0 0 1px var(--vd-line-strong); }
