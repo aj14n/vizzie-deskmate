@@ -309,6 +309,9 @@ export async function executeOperations(host:PluginAPI,binding:Binding,operation
       native,editableText,matches,signature:(hash>>>0).toString(16)};
   }
   if(!operations.every(op=>op?.op==='check_delivery'))for(const n of binding.nodes||[])await get(n.id);
+  const outputs=()=>Array.from(deliverables.values())
+    .filter(node => !node.removed)
+    .map(node => ({ fileKey:binding.fileKey, nodeId:node.id, name:node.name.slice(0,300) }));
   const results:any[]=[];
   try { for(const op of operations){
     check();
@@ -451,10 +454,12 @@ export async function executeOperations(host:PluginAPI,binding:Binding,operation
     const detail=error instanceof Error?error.message:String(error);
     const reason=/\bread[- ]?only\b|只读/i.test(detail)
       ? '当前内容只读，请确认文件编辑权限。' : detail;
-    throw Error(reason+' 已完成 '+results.length+' 项操作。本批已创建节点 '+JSON.stringify(created)+'。请先回读，未执行剩余操作。');
+    const failure=Error(reason+' 已完成 '+results.length+' 项操作。本批已创建节点 '+JSON.stringify(created)+'。请先回读，未执行剩余操作。');
+    // Never include read results, exports or asset bytes in the partial receipt.
+    if(created.length || results.length)Object.assign(failure,{partial:{
+      fileKey:binding.fileKey,pageId:binding.pageId,completedOperations:results.length,created,deliverables:outputs(),
+    }});
+    throw failure;
   }
-  const outputs = Array.from(deliverables.values())
-    .filter(node => !node.removed)
-    .map(node => ({ fileKey:binding.fileKey, nodeId:node.id, name:node.name.slice(0,300) }));
-  return {fileKey:binding.fileKey,pageId:binding.pageId,results,deliverables:outputs};
+  return {fileKey:binding.fileKey,pageId:binding.pageId,results,deliverables:outputs()};
 }

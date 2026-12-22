@@ -173,7 +173,7 @@ async function nativeWire(t, registration) {
 }
 async function until(check){for(let i=0;i<200;i++){if(check())return;await new Promise(r=>setTimeout(r,5));}throw Error('Condition not reached');}
 
-async function canvasPeer(t,{url,root},initialTarget,receiptLookup=1){
+async function canvasPeer(t,{url,root},initialTarget,receiptLookup=1,host){
   const peer=new WebSocket(url.replace('http:','ws:')+'/events');
   const messages=[];
   peer.on('message',bytes=>messages.push(JSON.parse(bytes.toString())));
@@ -189,6 +189,13 @@ async function canvasPeer(t,{url,root},initialTarget,receiptLookup=1){
     send({type:'target',...value,protocol:CANVAS_PROTOCOL,receiptLookup:feature});
     await flush();
   };
+  if(host){
+    host.ui.postMessage=send;
+    peer.on('message',bytes=>{
+      const message=JSON.parse(bytes.toString());
+      if(['canvas_call','canvas_receipt_lookup','revoke_request'].includes(message.type))void host.ui.onmessage(message);
+    });
+  }
   if(initialTarget)await target(initialTarget);
   const close=async()=>{const closed=once(peer,'close');peer.close();await closed;};
   return {messages,send,flush,target,close,
@@ -3152,7 +3159,7 @@ test('timings distinguish upstream silence from MCP dispatch without recording u
   for(const secret of [chat.id,input.requestId,input.prompt,selection.fileKey,selection.pageName,'private-handle'])assert.ok(!raw.includes(secret));
 });
 
-test('a dropped write requires fresh canvas inspection before another batch can mutate',async t=>{
+test('unrelated reads never unlock an unresolved creation but allow independent work',async t=>{
   const bridge=await fixture(t),{b,fake,request}=bridge,chat=b.store.create();
   await request('/chats/'+chat.id+'/turn',body());
   await until(()=>fake.prompts.length===1);
@@ -3165,13 +3172,17 @@ test('a dropped write requires fresh canvas inspection before another batch can 
   assert.equal((await write).isError,true);
   const reopened=await canvasPeer(t,bridge,selection,null);
   await liveState(client);
-  assert.match((await create()).content[0].text,/inspect/);
+  assert.equal((await create()).isError,true);
   assert.equal(reopened.calls().length,0);
   const read=inspectPage(client);
   await until(()=>reopened.calls().length===1);
   finishInspect(reopened,reopened.calls()[0]);
   assert.equal((await read).isError,undefined);
-  const repair=create();
+  assert.equal((await create()).isError,true);
+  assert.equal(reopened.calls().length,1);
+  const repair=client.callTool({name:'figma_operations',arguments:{
+    description:'An independent design',operations:[{op:'create',type:'FRAME',props:{name:'Another card'}}],
+  }});
   await until(()=>reopened.calls().length===2);
   const {operationKey,binding,callId,digest}=reopened.calls()[1];
   reopened.send({type:'canvas_result',operationKey,digest,callId,requestId:binding.requestId,chatId:chat.id,
@@ -3317,4 +3328,93 @@ test('pasted team commands retain every character and cannot bypass enterprise v
   assert.equal((await submit('/other 示例')).state,'running');
   assert.equal(fake.prompts[1].text,'/other 示例');
   assert.equal(discoveries,start+2);
+});
+
+async function hostedCanvas(t) {
+  const {runtime}=await import('./doubao-canvas-fixture.js');
+  const {host}=runtime();
+  const bridge=await fixture(t),{b,fake,request}=bridge,chat=b.store.create();
+  const page={...selection,fileKey:host.fileKey,pageId:host.currentPage.id};
+  const peer=await canvasPeer(t,bridge,page,1,host);
+  const submit=async prompt=>{
+    assert.equal((await request('/chats/'+chat.id+'/turn',{...body(),selection:page,prompt})).status,202);
+    await until(()=>chat.state==='running');
+    return nativeClient(t,fake,chat.id);
+  };
+  const stop=async()=>{
+    assert.equal((await request('/chats/'+chat.id+'/cancel',{requestId:chat.requestId})).status,202);
+    await until(()=>chat.state==='cancelled');
+  };
+  return {host,chat,peer,submit,stop};
+}
+
+test('a stopped canvas batch keeps exactly eight editable outputs across continuation',async t=>{
+  const {host,peer,submit,stop}=await hostedCanvas(t);
+  const client=await submit('Make eight posters');
+  const items=Array.from({length:8},(_,i)=>({key:'p'+i,name:'Poster '+i,type:'FRAME',text:'Title '+i}));
+  const create=(client,list)=>client.callTool({name:'figma_operations',arguments:{description:'Create posters',operations:list.flatMap(item=>[
+    {op:'create',type:'FRAME',as:item.key,props:{name:item.name},deliverable:true},
+    {op:'create',type:'TEXT',parentId:'@'+item.key,props:{characters:item.text}},
+  ])}});
+  const delivery=async(client,args)=>JSON.parse((await client.callTool({name:'figma_delivery',arguments:args})).content[0].text);
+  const links=(result,list)=>JSON.parse(result.content[0].text).deliverables.map((o,i)=>({key:list[i].key,nodeId:o.nodeId}));
+  assert.equal((await delivery(client,{action:'plan',items})).summary.total,8);
+  const first=await create(client,items.slice(0,6));
+  assert.equal((await delivery(client,{action:'verify',links:links(first,items)})).summary.verified,6);
+  const gate=Promise.withResolvers(),save=host.clientStorage.setAsync;
+  host.clientStorage.setAsync=async(key,value)=>{
+    if(value.state==='done')await gate.promise;
+    return save(key,value);
+  };
+  const actual=()=>host.currentPage.children.map(n=>[n.id,n.name,n.children[0]?.characters]);
+  const last=create(client,items.slice(6));
+  await until(()=>actual().at(7)?.[2]===items[7].text);
+  const before=actual();
+  try{
+    await stop();
+    await until(()=>peer.messages.some(m=>m.type==='revoke_request'));
+  }finally{gate.resolve();}
+  await last;
+  const next=await submit('Continue');
+  assert.equal((await delivery(next,{action:'verify'})).summary.verified,6);
+  const recovered=await create(next,items.slice(6));
+  assert.equal((await delivery(next,{action:'verify',links:links(recovered,items.slice(6))})).summary.verified,8);
+  assert.deepEqual(actual(),before);
+  assert.equal(peer.calls().filter(c=>c.operations.some(o=>o.op==='create')).length,2);
+});
+
+test('a partial canvas result links the completed output and prevents a second copy',async t=>{
+  const {host,peer,submit,chat,stop}=await hostedCanvas(t);
+  const client=await submit('Create a card');
+  const run=()=>client.callTool({name:'figma_operations',arguments:{description:'Create and edit',operations:[
+    {op:'create',type:'FRAME',props:{name:'Card'},deliverable:true},
+    {op:'set',nodeId:'4:999',props:{name:'Missing'}},
+  ]}});
+  assert.equal((await run()).isError,true);
+  assert.equal((await run()).isError,true);
+  assert.equal(peer.calls().length,1);
+  assert.equal(host.currentPage.children.length,1);
+  await stop();
+  const {doubaoReplies}=await import('../bridge/doubao-reply.js');
+  const reply=doubaoReplies(chat.events,chat.state).at(-1);
+  assert.equal(reply.outcome.canvas,'uncertain');
+  assert.equal(reply.canvas.primary[0].nodeId,host.currentPage.children[0].id);
+});
+
+test('a later edit is applied again and a distinct same-name design can be created after stop',async t=>{
+  const {host,submit,stop}=await hostedCanvas(t);
+  const run=(client,op)=>client.callTool({name:'figma_operations',arguments:{description:'Design',operations:[op]}});
+  const create=width=>({op:'create',type:'FRAME',props:{name:'Card'},width,height:100});
+  const client=await submit('Make a card');
+  assert.equal((await run(client,create(100))).isError,undefined);
+  const card=host.currentPage.children[0];
+  const edit={op:'set',nodeId:card.id,props:{x:40}};
+  assert.equal((await run(client,edit)).isError,undefined);
+  await stop();
+  card.x=20;
+  const next=await submit('Restore the position and add a wider card');
+  assert.equal((await run(next,edit)).isError,undefined);
+  assert.equal(card.x,40);
+  assert.equal((await run(next,create(120))).isError,undefined);
+  assert.deepEqual(host.currentPage.children.map(n=>n.width),[100,120]);
 });

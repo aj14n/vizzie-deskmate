@@ -89,7 +89,7 @@ function writtenNodes(chat,plan) {
     const {data,kind,requestId}=event;
     if(kind==='canvas_started' && data.writes && (data.batchId===undefined || data.batchId===batchId(plan)) && data.binding && samePage(data.binding,plan))
       writes.add(requestId+'/'+data.callId);
-    if(kind!=='canvas_finished'||!writes.has(requestId+'/'+data.callId)||data.state!=='done'||data.error||
+    if(kind!=='canvas_finished'||!writes.has(requestId+'/'+data.callId)||(data.state!=='partial' && (data.state!=='done'||data.error))||
         !data.result||!samePage(data.result,plan))continue;
     for(const output of data.result.deliverables??[])if(output.fileKey===plan.fileKey)ids.set(output.nodeId,{nodeId:output.nodeId,name:output.name});
   }
