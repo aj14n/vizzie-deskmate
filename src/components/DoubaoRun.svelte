@@ -82,8 +82,8 @@
   {/if}
   {#if permissions?.length}
     <div class="vd-run-section">
-      <div class="vd-run-sec-head"><strong>权限管理</strong></div>
-      <div id="run-perm-grid" class="vd-segments" role="radiogroup" tabindex="-1" aria-label="权限管理" onkeydown={move}>
+      <div class="vd-run-sec-head"><strong>本对话的工具权限</strong></div>
+      <div id="run-perm-grid" class="vd-segments" role="radiogroup" tabindex="-1" aria-label="本对话的工具权限" onkeydown={move}>
         {#each options as option}
           <button type="button" role="radio" data-run-perm={option.value} title={option.title} aria-checked={option.value === permissionMode}
             tabindex={option.value === permissionMode ? 0 : -1} class:is-active={option.value === permissionMode} disabled={!permissions.some(p => p.value === option.value)}
