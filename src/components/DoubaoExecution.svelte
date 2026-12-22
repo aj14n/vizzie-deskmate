@@ -58,7 +58,6 @@
 </div>
 
 <style>
-  .vd-exec { box-shadow: none; border-radius: 0; }
   .vd-exec-toggle { width: fit-content; max-width: 100%; min-height: 22px; padding: 0; gap: 4px; color: var(--vd-muted); }
   .done .vd-exec-toggle { font-size: 11px; }
   .vd-exec-toggle:hover { color: var(--vd-ink); background: none; }
