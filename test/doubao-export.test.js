@@ -71,18 +71,19 @@ test('all native formats retain their actual bytes and MIME types',async t=>{
   });
 });
 
+const pdfChunk=Buffer.alloc(EXPORT_CHUNK_BYTES,65);
+pdfChunk.write('%PDF-1.7');
+
 test('cancel, invalid offsets and swapped identities remove partial files without registering an artifact',async t=>{
-  for(const fault of ['cancel','offset','node','format','size'])await t.test(fault,async t=>{
+  // Two full chunks keep the byte length valid even if the offset or total is wrong.
+  const total=2*pdfChunk.length;
+  for(const [fault,change] of Object.entries({
+    cancel:{},offset:{offset:0},node:{nodeId:'1:4'},format:{format:'SVG'},size:{total:total+1},
+  }))await t.test(fault,async t=>{
     const {chat,transfer,message,cancel}=await fixture(t);
-    const first=Buffer.alloc(EXPORT_CHUNK_BYTES,65);first.write('%PDF-1.7');
-    const total=first.length+1;
-    await transfer.receive(message(first,0,total));
+    await transfer.receive(message(pdfChunk,0,total));
     if(fault==='cancel')cancel();
-    const tail=message(Buffer.from('B'),first.length,total);
-    if(fault==='offset')tail.offset--;
-    if(fault==='node')tail.nodeId='1:4';
-    if(fault==='format')tail.format='SVG';
-    if(fault==='size')tail.total++;
+    const tail={...message(pdfChunk,pdfChunk.length,total),...change};
     await assert.rejects(transfer.receive(tail));
     await transfer.close();
     assert.deepEqual(await fs.readdir(path.join(chat.cwd,'assets')),[]);
@@ -95,17 +96,16 @@ test('concurrent transfers reserve the conversation quota and release it on canc
   chat.assets={prior:{bytes:256*1024*1024-MAX_EXPORT_BYTES}};
   const other=new CanvasExports(chat,[{op:'export',nodeId:'1:3',format:'PDF'}],()=>true);
   t.after(()=>other.close());
-  const first=Buffer.alloc(EXPORT_CHUNK_BYTES,65);first.write('%PDF-1.7');
-  await transfer.receive(message(first,0,MAX_EXPORT_BYTES));
-  await assert.rejects(other.receive(message(first,0,MAX_EXPORT_BYTES)),/256 MB/);
+  await transfer.receive(message(pdfChunk,0,MAX_EXPORT_BYTES));
+  await assert.rejects(other.receive(message(pdfChunk,0,MAX_EXPORT_BYTES)),/256 MB/);
   await assert.rejects(saveReplyAsset(chat,'brief.txt',Buffer.from('sample')),/256 MB/);
   await transfer.close();
-  await other.receive(message(first,0,MAX_EXPORT_BYTES));
+  await other.receive(message(pdfChunk,0,MAX_EXPORT_BYTES));
 });
 
 test('incomplete and oversized exports cannot be published as completed files',async t=>{
   const {chat,transfer,message}=await fixture(t);
-  await assert.rejects(transfer.receive(message(Buffer.from('%PDF-'),0,MAX_EXPORT_BYTES+1)),/无效/);
+  await assert.rejects(transfer.receive(message(pdfChunk,0,MAX_EXPORT_BYTES+1)),/无效/);
   await assert.rejects(transfer.receive(message(Buffer.from('<svg/>'))),/格式不一致/);
   assert.equal(chat.assets,undefined);
 });
