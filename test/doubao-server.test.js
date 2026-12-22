@@ -2775,17 +2775,21 @@ test('a question, refusal or change of page cannot switch or reset a saved batch
   chat.delivery=structuredClone(batch);
   chat.savedDeliveries={old:{...structuredClone(batch),startSeq:0,pageId:'1:4'}};
   const saved=structuredClone(chat.savedDeliveries);
-  for(const [i,prompt] of ['刚才哪张','别继续了','Which three?','继续'].entries()){
-    const pageId=i===2?'1:4':selection.pageId;
-    await request(route,{...body(),prompt,selection:{...selection,pageId}});
+  for(const [i,[prompt,page]] of [
+    ['刚才哪张',selection],['别继续了',{...selection,fileKey:'other'}],
+    ['Which three?',{...selection,pageId:'1:4'}],['继续',selection],
+  ].entries()){
+    await request(route,{...body(),prompt,selection:page});
     await until(()=>fake.prompts.length===i+1);
     assert.equal(fake.prompts[i].text,prompt);
     assert.deepEqual(promptResources(fake.prompts[i]),[]);
     const client=await nativeClient(t,fake,chat.id);
     const context=await client.callTool({name:'figma_context',arguments:{}});
     assert.equal(JSON.parse(context.content[0].text).delivery,undefined);
-    const status=await client.callTool({name:'figma_delivery',arguments:{action:'status'}});
-    assert.equal(JSON.parse(status.content[0].text).items[0].name,'One');
+    const status=await delivery(client,{action:'status'});
+    assert.equal(status.batchId,batch.startSeq);
+    assert.equal(status.items[0].name,'One');
+    assert.equal((await delivery(client,{action:'status',batchId:0})).pageId,'1:4');
     fake.pending.get(chat.sessionId)({stopReason:'end_turn'});
     await until(()=>chat.state==='done');
     assert.deepEqual(chat.delivery,batch);
@@ -2871,114 +2875,188 @@ test('only the approved page can receive writes, with one decision for a turn an
   assert.equal(peer.calls().length,2);
 });
 
-test('delivery plan survives restart, rechecks the page before writes, and records only real receipts', async t=>{
-  const root=await fs.mkdtemp(path.join(os.tmpdir(),'vd-plan-'));
-  const first=await fixture(t,{root}),chat=first.b.store.create(),route='/chats/'+chat.id+'/turn';
-  const original=body();
-  await first.request(route,original);
-  await until(()=>first.fake.prompts.length===1);
-  const peer=await canvasPeer(t,first,selection);
-  const client=await nativeClient(t,first.fake,chat.id);
-  const delivery=(client,args)=>client.callTool({name:'figma_delivery',arguments:args});
-  const value=result=>JSON.parse(result.content[0].text);
-  const items=['one','two','three'].map(key=>({key,name:key,type:'FRAME'}));
-  assert.equal(value(await delivery(client,{action:'plan',items})).summary.total,3);
-  const links=[{key:'one',nodeId:'1:9'}];
-  assert.equal((await delivery(client,{action:'verify',links})).isError,true);
-  const create={name:'figma_operations',arguments:{description:'Add sample',operations:[{op:'create',type:'FRAME',deliverable:true}]}};
-  const write=client.callTool(create);
-  const answer=async(peer,index,results,deliverables=[])=>{
-    await until(()=>peer.calls().length===index+1);
-    const {operationKey,binding,callId,digest}=peer.calls()[index];
-    peer.send({type:'canvas_result',operationKey,chatId:chat.id,requestId:binding.requestId,callId,digest,
-      result:{fileKey:binding.fileKey,pageId:binding.pageId,results,deliverables}});
-  };
-  await answer(peer,0,[{id:'1:9'}],[{fileKey:selection.fileKey,nodeId:'1:9',name:'one'}]);
-  assert.equal((await write).isError,undefined);
-  assert.deepEqual(value(await delivery(client,{action:'status'})).unlinked,[{nodeId:'1:9',name:'one'}]);
-  const verify=delivery(client,{action:'verify',links});
-  const proof={id:'1:9',type:'FRAME',native:true,editableText:true,name:'one',signature:'abc'};
-  await answer(peer,1,[proof]);
-  assert.equal(peer.calls()[1].operations[0].op,'check_delivery');
-  assert.deepEqual(value(await verify).summary,{total:3,verified:1,remaining:2,review:0});
-  // A crash between receiving these two writes and linking the outputs must
-  // never turn them into an instruction to recreate either one.
-  const more={name:'figma_operations',arguments:{description:'More frames',operations:['two','three'].map(name=>({
-    op:'create',type:'FRAME',props:{name},deliverable:true,
-  }))}};
-  const extra=client.callTool(more);
-  const outputs=['two','three'].map((name,i)=>({fileKey:selection.fileKey,nodeId:'1:'+(10+i),name}));
-  await answer(peer,2,outputs.map(o=>({id:o.nodeId})),outputs);
-  assert.equal((await extra).isError,undefined);
-  first.fake.pending.get(first.fake.prompts[0].id)({stopReason:'end_turn'});
-  await until(()=>chat.state==='done');
-  assert.equal(first.b.store.list()[0].latestOutcome.delivery.verified,1);
-  await peer.close();
-  await first.close();
+function toolValue({isError,content}) {
+  if(isError)throw Error(content[0].text);
+  return JSON.parse(content[0].text);
+}
 
-  const next=await fixture(t,{root});
-  t.after(()=>fs.rm(root,{recursive:true,force:true}));
-  const other={...body(),prompt:'哪三张',selection:{...selection,pageId:'2:4'}};
-  assert.equal((await next.request(route,other)).status,202);
-  await until(()=>next.fake.prompts.length===1);
-  assert.equal(next.fake.prompts[0].text,other.prompt);
-  assert.deepEqual(promptResources(next.fake.prompts[0]),[]);
-  const changedPage=await nativeClient(t,next.fake,chat.id);
-  const reloaded=next.b.store.get(chat.id);
-  assert.equal(value(await delivery(changedPage,{action:'status'})).summary.verified,1);
-  assert.equal(reloaded.events.some(e=>e.kind==='permission'),false);
-  const foreignPanel=await canvasPeer(t,next,other.selection);
-  const unauthorized=changedPage.callTool(create);
-  await until(()=>reloaded.state==='waiting_permission');
-  const permission=reloaded.events.findLast(e=>e.kind==='permission').data;
-  assert.equal((await next.request('/chats/'+chat.id+'/permission',{id:permission.id,optionId:'reject_once'})).status,200);
-  assert.equal((await unauthorized).isError,true);
-  assert.deepEqual(foreignPanel.calls(),[]);
-  await foreignPanel.close();
-  assert.equal(reloaded.events.filter(e=>e.kind==='canvas_started' && e.data.writes).length,2);
-  next.fake.pending.get(next.fake.prompts[0].id)({stopReason:'end_turn'});
-  await until(()=>reloaded.state==='done');
-  await next.request(route,{...body(),prompt:'继续'});
-  await until(()=>next.fake.prompts.length===2);
-  const resumed=await nativeClient(t,next.fake,chat.id);
-  const panel=await canvasPeer(t,next,selection);
-  assert.match((await resumed.callTool(more)).content[0].text,/two.*1:10/);
-  assert.match((await resumed.callTool(create)).content[0].text,/写入记录/);
-  assert.equal(panel.calls().length,0);
-  const saved=value(await delivery(resumed,{action:'status'}));
-  assert.deepEqual(saved.unlinked,outputs.map(({nodeId,name})=>({nodeId,name})));
-  assert.equal(saved.items[0].nodeId,'1:9');
-  assert.equal(saved.summary.review,0);
-  assert.equal(saved.summary.verified,1);
-  const edit={name:'figma_operations',arguments:{description:'Change a previous frame',
-    operations:[{op:'set',nodeId:proof.id,props:{name:'new'}}]}};
-  const guarded=resumed.callTool(edit);
-  await answer(panel,0,[{...proof,signature:'changed'}]);
-  await until(()=>reloaded.state==='waiting_permission');
-  const question=reloaded.events.at(-1).data;
-  assert.match(question.tool.title,/one.*已有改动/);
-  await next.request('/chats/'+chat.id+'/permission',{id:question.id,optionId:'reject_once'});
-  assert.match((await guarded).content[0].text,/保留现稿/);
-  assert.equal(panel.calls()[0].operations[0].op,'check_delivery');
-  assert.equal(value(await delivery(resumed,{action:'status'})).items[0].state,'changed');
-  assert.equal((await delivery(resumed,{action:'verify',links:[{key:'one',nodeId:'2:1',existing:true}]})).isError,true);
-  const missing=delivery(resumed,{action:'verify'});
-  await answer(panel,1,[{id:'1:9',missing:true}]);
-  assert.equal(value(await missing).items[0].state,'missing');
-  // A different project on the same page can reuse the display name.
-  const independent=value(await delivery(resumed,{action:'plan',items:[{key:'new',name:'one',type:'FRAME'}]}));
-  assert.notEqual(independent.batchId,saved.batchId);
-  const newFrame={name:'figma_operations',arguments:{description:'Another project',
-    operations:[{op:'create',type:'FRAME',props:{name:'one'},deliverable:true}]}};
-  const fresh=resumed.callTool(newFrame);
-  await answer(panel,2,[{id:'2:1'}],[{fileKey:selection.fileKey,nodeId:'2:1',name:'one'}]);
-  assert.equal(panel.calls()[2].operations[0].op,'create');
-  assert.equal((await fresh).isError,undefined);
-  const archived=resumed.callTool(edit);
-  await answer(panel,3,[{id:'1:9',missing:true}]);
-  assert.match((await archived).content[0].text,/one.*找不到/);
-  assert.equal(panel.calls().length,4);
-  assert.equal(value(await delivery(resumed,{action:'status'})).batchId,independent.batchId);
+async function delivery(client,args) {
+  return toolValue(await client.callTool({name:'figma_delivery',arguments:args}));
+}
+
+function createPosters(client,items) {
+  return client.callTool({name:'figma_operations',arguments:{description:'Create posters',operations:items.flatMap(item=>[
+    {op:'create',type:'FRAME',as:item.key,props:{name:item.name},deliverable:true},
+    {op:'create',type:'TEXT',parentId:'@'+item.key,props:{characters:item.text}},
+  ])}});
+}
+
+function outputLinks(result,items) {
+  return toolValue(result).deliverables.map(({nodeId},i)=>({key:items[i].key,nodeId}));
+}
+
+test('reopening a delivery keeps real write receipts and protects the original page and edits',async t=>{
+  const first=await hostedCanvas(t);
+  const client=await first.submit('Make three posters');
+  const items=['one','two','three'].map(key=>({key,name:key,type:'FRAME',text:'Title '+key}));
+  const plan={action:'plan',items};
+  const {batchId}=await delivery(client,plan);
+  await assert.rejects(delivery(client,{action:'verify',links:[{key:'one',nodeId:'1:9'}]}),/写入回执/);
+  const links=outputLinks(await createPosters(client,items.slice(0,1)),items);
+  const [original]=first.host.currentPage.children;
+  assert.deepEqual((await delivery(client,{action:'status'})).unlinked,[{nodeId:original.id,name:'one'}]);
+  assert.deepEqual((await delivery(client,{action:'verify',links})).summary,{total:3,verified:1,remaining:2,review:0});
+
+  // The last two writes landed, but the agent never linked their receipts.
+  const more=items.slice(1);
+  const rest=outputLinks(await createPosters(client,more),more);
+  // Older connectors saved the write without a batch ID.
+  delete first.chat.events.findLast(e=>e.kind==='canvas_started'&&e.data.writes).data.batchId;
+  await first.finish();
+  assert.equal(first.bridge.b.store.list()[0].latestOutcome.delivery.verified,1);
+
+  // A different project reuses a key and a display name from two different posters.
+  const next=await first.submit('Start a separate design');
+  const independent=await delivery(next,{action:'plan',items:[{...items[0],key:items[1].key}]});
+  assert.notEqual(independent.batchId,batchId);
+  await first.finish();
+  await first.bridge.close();
+
+  await t.test('the new bridge rejects duplicate and unapproved changes',async t=>{
+    const {bridge,host,chat,peer,submit,finish,focus}=await hostedCanvas(t,first);
+    const home=host.currentPage, other={...home,id:'2:4',children:[]};
+    const reject=async()=>{
+      await until(()=>chat.state==='waiting_permission');
+      const {id,tool}=chat.events.findLast(e=>e.kind==='permission').data;
+      assert.equal((await bridge.request('/chats/'+chat.id+'/permission',{id,optionId:'reject_once'})).status,200);
+      return tool.title;
+    };
+    await focus(other);
+    const question=await submit('哪三张');
+    assert.equal(bridge.fake.prompts[0].text,'哪三张');
+    assert.deepEqual(promptResources(bridge.fake.prompts[0]),[]);
+    assert.equal((await delivery(question,{action:'status',batchId})).summary.verified,1);
+    assert.equal((await delivery(question,{action:'status'})).batchId,independent.batchId);
+    await assert.rejects(delivery(question,{action:'verify',batchId}),/原页面/);
+    assert.equal((await delivery(question,{action:'status'})).batchId,independent.batchId);
+    assert.equal(chat.events.some(e=>e.kind==='permission'),false);
+    const unauthorized=createPosters(question,items.slice(0,1));
+    await reject();
+    assert.equal((await unauthorized).isError,true);
+    assert.deepEqual(peer.calls(),[]);
+    assert.equal(other.children.length,0);
+    await finish();
+
+    await focus(home);
+    const resumed=await submit('继续');
+    const saved=await delivery(resumed,{action:'status',batchId});
+    assert.deepEqual(saved.unlinked,home.children.slice(1).map(({id,name})=>({nodeId:id,name})));
+    assert.equal(saved.items[0].nodeId,original.id);
+    assert.deepEqual(saved.summary,{total:3,verified:1,remaining:2,review:0});
+    const retry=await createPosters(resumed,more);
+    assert.deepEqual(home.children.map(n=>n.name),['one','two','three']);
+    assert.match(retry.content[0].text,/two.*写入记录/);
+    assert.ok(retry.content[0].text.includes(rest[0].nodeId));
+    const unnamed={name:'figma_operations',arguments:{description:'Add sample',operations:[{op:'create',type:'FRAME',deliverable:true}]}};
+    assert.match((await resumed.callTool(unnamed)).content[0].text,/写入记录/);
+    assert.equal(peer.calls().length,0);
+    await delivery(resumed,{action:'verify',batchId});
+    assert.equal((await delivery(resumed,{action:'verify',links:rest})).summary.verified,3);
+
+    const title=original.children[0];
+    title.characters='Manual edit';
+    const edit={name:'figma_operations',arguments:{description:'Change a previous poster',
+      operations:[{op:'set',nodeId:title.id,props:{characters:'Replacement'}}]}};
+    const guarded=resumed.callTool(edit);
+    assert.match(await reject(),/one.*已有改动/);
+    const refused=await guarded;
+    assert.equal(title.characters,'Manual edit');
+    assert.match(refused.content[0].text,/保留现稿/);
+    assert.equal((await delivery(resumed,{action:'status'})).items[0].state,'changed');
+    await assert.rejects(delivery(resumed,{action:'verify',links:[{key:'one',nodeId:'2:1',existing:true}]}),/已有节点/);
+    original.remove();
+    assert.equal((await delivery(resumed,{action:'verify'})).items[0].state,'missing');
+
+    await delivery(resumed,{action:'verify',batchId:independent.batchId});
+    toolValue(await createPosters(resumed,independent.items));
+    assert.deepEqual(home.children.map(n=>n.name),['two','three','one']);
+    const archived=await resumed.callTool({name:'figma_operations',arguments:{description:'Edit a removed poster',
+      operations:[{op:'set',nodeId:original.id,props:{name:'replacement'}}]}});
+    assert.match(archived.content[0].text,/one.*找不到/);
+    const previous=await delivery(resumed,{action:'status',batchId});
+    assert.equal(previous.items[0].nodeId,original.id);
+    assert.deepEqual(previous.summary,{total:3,verified:2,remaining:1,review:0});
+    assert.equal(previous.batches.length,2);
+    assert.equal((await delivery(resumed,plan)).batchId,batchId);
+    assert.equal((await delivery(resumed,{action:'status'})).batchId,independent.batchId);
+    await delivery(resumed,{action:'verify',batchId});
+    assert.equal((await delivery(resumed,{action:'status'})).batchId,batchId);
+    assert.deepEqual((await delivery(resumed,{action:'status',batchId:independent.batchId})).items,independent.items);
+    await finish();
+  });
+});
+
+test('two parallel pages keep three editable posters and 174 keyed instances through continuation',async t=>{
+  const {host,canvas:{create},bridge,submit,stop,focus}=await hostedCanvas(t);
+  const frames=host.currentPage;
+  frames.loadAsync=async()=>{};
+  const posters={...frames,id:'9:0',children:[]},visible={...frames,id:'9:9',children:[]};
+  const masters=['light','full'].map(name=>{
+    const master=Object.assign(create('COMPONENT'),{name});
+    master.appendChild(Object.assign(create('TEXT'),{characters:'sample'}));
+    return master;
+  });
+  const start=await submit('Make component variants');
+  const items=Array.from({length:87},(_,i)=>masters.map(m=>({key:i+'-'+m.name,name:String(i),type:'INSTANCE'}))).flat();
+  const add=async(client,batch)=>{
+    const operations=batch.map((item,i)=>({op:'instance',nodeId:masters[i%2].id,props:{name:item.name},deliverable:true}));
+    const result=await client.callTool({name:'figma_operations',arguments:{description:'Create instances',operations}});
+    const links=outputLinks(result,batch).map((link,i)=>({...link,mainComponentId:masters[i%2].id}));
+    return delivery(client,{action:'verify',links});
+  };
+  await delivery(start,{action:'plan',items});
+  const checkpoint=await add(start,items.slice(0,4));
+  assert.equal(checkpoint.summary.verified,4);
+  await stop();
+  const continued=await submit('Continue');
+  await focus(posters);
+  const daily=await submit('Make daily posters',bridge.b.store.create());
+  await focus(visible);
+  async function makePosters(){
+    const list=['day1','day2','day3'].map(key=>({key,name:key,type:'FRAME',text:key}));
+    await delivery(daily,{action:'plan',items:list});
+    const links=outputLinks(await createPosters(daily,list),list);
+    assert.equal((await delivery(daily,{action:'verify',links})).summary.verified,3);
+    const operations=[{op:'set',nodeId:posters.children[0].children[0].id,props:{characters:'revised'}}];
+    toolValue(await daily.callTool({name:'figma_operations',arguments:{description:'Revise title',operations}}));
+    assert.equal((await delivery(daily,{action:'status'})).summary.review,3);
+    posters.children[1].children[0].visible=false;
+    posters.children[2].remove();
+    const changed=await delivery(daily,{action:'verify'});
+    assert.deepEqual(changed.items.map(i=>i.state),['changed','changed','missing']);
+  }
+  async function makeVariants(){
+    const resumed=await delivery(continued,{action:'verify'});
+    assert.equal(resumed.summary.remaining,170);
+    const {key,nodeId,mainComponentId}=checkpoint.items[0];
+    const verify=link=>delivery(continued,{action:'verify',links:[link]});
+    await assert.rejects(verify({key:items[4].key,nodeId,mainComponentId}),/重复计入/);
+    await assert.rejects(verify({key,nodeId,mainComponentId:masters[1].id}),/关联/);
+    for(let i=4;i<items.length;i+=34){
+      const checked=await add(continued,items.slice(i,i+34));
+      assert.equal(checked.summary.verified,i+34);
+    }
+    const final=await delivery(continued,{action:'verify'});
+    assert.deepEqual(final.summary,{total:174,verified:174,remaining:0,review:0});
+    assert.equal(new Set(final.items.map(i=>i.nodeId)).size,174);
+    const instances=frames.children.filter(n=>n.type==='INSTANCE');
+    assert.equal(instances.length,174);
+    assert.deepEqual(final.items.map(i=>[i.key,i.nodeId,i.mainComponentId]),
+      instances.map((node,i)=>[items[i].key,node.id,masters[i%2].id]));
+  }
+  await Promise.all([makePosters(),makeVariants()]);
+  assert.equal(host.currentPage,visible);
+  assert.equal(visible.children.length,0);
 });
 
 test('only a touched output is read before editing and a cancelled check cannot dispatch the write',async t=>{
@@ -3514,22 +3592,35 @@ test('an unreadable or non-owned attachment stops the entire turn before prompt'
   });
 });
 
-async function hostedCanvas(t) {
+async function hostedCanvas(t, previous) {
   const {runtime}=await import('./doubao-canvas-fixture.js');
-  const {host,setFontWait}=runtime();
-  const bridge=await fixture(t),{b,fake,request}=bridge,chat=b.store.create();
+  const canvas=previous?.canvas??runtime(),{host}=canvas;
+  const bridge=await fixture(t,{root:previous?.bridge.root}),{b,fake,request}=bridge;
+  const chat=previous?b.store.get(previous.chat.id):b.store.create();
   const page={...selection,fileKey:host.fileKey,pageId:host.currentPage.id};
-  const peer=await canvasPeer(t,bridge,page,1,host);
-  const submit=async prompt=>{
-    assert.equal((await request('/chats/'+chat.id+'/turn',{...body(),selection:page,prompt})).status,202);
-    await until(()=>chat.state==='running');
-    return nativeClient(t,fake,chat.id);
+  const panelId='b'.repeat(32);
+  const peer=await canvasPeer(t,bridge,{...page,panelId},1,host);
+  const focus=async target=>{
+    canvas.setPage(target);
+    page.pageId=target.id;
+    await peer.target({...page,panelId});
+  };
+  const submit=async(prompt,current=chat)=>{
+    const input={...body(),selection:page,prompt,panelId};
+    await host.ui.onmessage({type:'snapshot',chatId:current.id,requestId:input.requestId});
+    assert.equal((await request('/chats/'+current.id+'/turn',input)).status,202);
+    await until(()=>current.state==='running');
+    return nativeClient(t,fake,current.id);
   };
   const stop=async()=>{
     assert.equal((await request('/chats/'+chat.id+'/cancel',{requestId:chat.requestId})).status,202);
     await until(()=>chat.state==='cancelled');
   };
-  return {host,chat,peer,submit,stop,setFontWait,bridge,page};
+  const finish=async()=>{
+    fake.pending.get(chat.sessionId)({stopReason:'end_turn'});
+    await until(()=>chat.state==='done');
+  };
+  return {host,chat,peer,submit,stop,setFontWait:canvas.setFontWait,bridge,page,canvas,finish,focus};
 }
 
 test('invalid batch parameters never reserve the output and a new call can correct them',async t=>{
@@ -3574,7 +3665,6 @@ test('a failed precondition permits a new invocation but never replays the rejec
   assert.equal((await run(randomUUID())).isError,undefined);
   assert.equal(host.currentPage.children.length,1);
   await stop();
-  const {doubaoReplies}=await import('../bridge/doubao-reply.js');
   const reply=doubaoReplies(chat.events,chat.state).at(-1);
   assert.equal(reply.outcome.canvas,'verified');
   assert.equal(reply.canvas.needsReadback,false);
@@ -3612,7 +3702,6 @@ test('a lost pre-mutation refusal requires the original journal before allowing 
   const recovered=await canvasPeer(t,bridge,page,1,host);
   await until(()=>receipt.state==='failed');
   assert.equal(recovered.calls().length,0);
-  const {doubaoReplies}=await import('../bridge/doubao-reply.js');
   assert.equal(doubaoReplies(chat.events,chat.state)[0].outcome.canvas,null);
   setFontWait(async()=>{});
   assert.equal((await draw(next)).isError,undefined);
@@ -3645,33 +3734,28 @@ test('a stopped canvas batch keeps exactly eight editable outputs across continu
   const {host,peer,submit,stop}=await hostedCanvas(t);
   const client=await submit('Make eight posters');
   const items=Array.from({length:8},(_,i)=>({key:'p'+i,name:'Poster '+i,type:'FRAME',text:'Title '+i}));
-  const create=(client,list)=>client.callTool({name:'figma_operations',arguments:{description:'Create posters',operations:list.flatMap(item=>[
-    {op:'create',type:'FRAME',as:item.key,props:{name:item.name},deliverable:true},
-    {op:'create',type:'TEXT',parentId:'@'+item.key,props:{characters:item.text}},
-  ])}});
-  const delivery=async(client,args)=>JSON.parse((await client.callTool({name:'figma_delivery',arguments:args})).content[0].text);
-  const links=(result,list)=>JSON.parse(result.content[0].text).deliverables.map((o,i)=>({key:list[i].key,nodeId:o.nodeId}));
   assert.equal((await delivery(client,{action:'plan',items})).summary.total,8);
-  const first=await create(client,items.slice(0,6));
-  assert.equal((await delivery(client,{action:'verify',links:links(first,items)})).summary.verified,6);
+  const first=await createPosters(client,items.slice(0,6));
+  assert.equal((await delivery(client,{action:'verify',links:outputLinks(first,items)})).summary.verified,6);
   const gate=Promise.withResolvers(),save=host.clientStorage.setAsync;
   host.clientStorage.setAsync=async(key,value)=>{
     if(value.state==='done')await gate.promise;
     return save(key,value);
   };
   const actual=()=>host.currentPage.children.map(n=>[n.id,n.name,n.children[0]?.characters]);
-  const last=create(client,items.slice(6));
+  const last=createPosters(client,items.slice(6));
   await until(()=>actual().at(7)?.[2]===items[7].text);
   const before=actual();
   try{
+    assert.deepEqual(before.map(([,name,title])=>[name,title]),items.map(i=>[i.name,i.text]));
     await stop();
     await until(()=>peer.messages.some(m=>m.type==='revoke_request'));
   }finally{gate.resolve();}
   await last;
   const next=await submit('Continue');
   assert.equal((await delivery(next,{action:'verify'})).summary.verified,6);
-  const recovered=await create(next,items.slice(6));
-  assert.equal((await delivery(next,{action:'verify',links:links(recovered,items.slice(6))})).summary.verified,8);
+  const recovered=await createPosters(next,items.slice(6));
+  assert.equal((await delivery(next,{action:'verify',links:outputLinks(recovered,items.slice(6))})).summary.verified,8);
   assert.deepEqual(actual(),before);
   assert.equal(peer.calls().filter(c=>c.operations.some(o=>o.op==='create')).length,2);
 });
@@ -3688,7 +3772,6 @@ test('a partial canvas result links the completed output and prevents a second c
   assert.equal(peer.calls().length,1);
   assert.equal(host.currentPage.children.length,1);
   await stop();
-  const {doubaoReplies}=await import('../bridge/doubao-reply.js');
   const reply=doubaoReplies(chat.events,chat.state).at(-1);
   assert.equal(reply.outcome.canvas,'uncertain');
   assert.equal(reply.canvas.primary[0].nodeId,host.currentPage.children[0].id);
