@@ -716,7 +716,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
   }
   // Ask only at a real change of write target. A read-only follow-up in
   // another file must neither change the last write target nor start a new batch.
-  async function confirmWriteTarget(turn,res,changed) {
+  async function confirmWriteTarget(turn,res,peer,changed) {
     const {chat,requestId,selection,outputDecisions}=turn;
     if(turn.targetDecision===false || changed.some(item=>outputDecisions.get(item.nodeId)===false))return false;
     const move=turn.priorTarget && !turn.targetDecision && canvasTargetKey(turn.priorTarget)!==canvasTargetKey(selection);
@@ -730,7 +730,12 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     const names=edits.slice(0,3).map(item=>'「'+item.name+'」').join('、')+(edits.length>3?'等作品':'');
     const title=edits.length?names+'已有改动。'+(move?'在「'+target+'」':'')+'基于现稿继续修改？':'改到「'+target+'」制作？';
     const decision=await new Promise(resolve=>{
+      const detach=()=>{
+        res.off('close',expire);
+        peer.off('close',expire);
+      };
       const expire=()=>{
+        detach();
         if(!permissions.delete(id))return;
         resolve(false);
         if(turnActive(chat,requestId)){
@@ -739,8 +744,9 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         }
       };
       res.once('close',expire);
+      peer.once('close',expire);
       permissions.set(id,{chatId:chat.id,requestId,options,respond:outcome=>{
-        res.off('close',expire);
+        detach();
         resolve(outcome.optionId==='allow_once');
       }});
       chat.state='waiting_permission';
@@ -766,7 +772,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     });
     const turn=turns.get(chat.id);
     if(writes && turn.selection.detached)throw Error('这条消息没有附带画布，不能修改图层。');
-    const expiresAt=Date.now()+45000;
+    let expiresAt=Date.now()+45000;
     const operations=[];
     for (const operation of args.operations) {
       if (operation.op === 'image' || operation.op === 'replace_image_fill') {
@@ -814,7 +820,11 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
           active,read:operations=>executeCanvas(chat,binding,{operations,description:'查看原稿'},randomUUID(),res),
         });
         active();
-        if(!await confirmWriteTarget(turn,res,write.changed))throw Error('未获准修改，已保留现稿。');
+        // Waiting for the user is not canvas execution time. A cancelled or
+        // disconnected request still cannot dispatch after the decision.
+        const waitingSince=Date.now();
+        if(!await confirmWriteTarget(turn,res,peer,write.changed))throw Error('未获准修改，已保留现稿。');
+        expiresAt+=Date.now()-waitingSince;
         active();
         if(turn.inspectBeforeWrite)throw Error('上次写入结果未知，未再次修改。');
       } finally {
