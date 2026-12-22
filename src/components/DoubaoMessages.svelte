@@ -68,7 +68,7 @@
   {@const questions = reply.questions.filter(({ resolution }: any) => !stopped || resolution && (resolution.action !== 'cancel' || resolution.closedByUser))}
   {@const previewGeneratedImages = reply.done && !reply.images.some((asset: any) => asset.source === 'published')}
   {@const layers = reply.canvas ? unlinkedLayers([...reply.canvas.primary, ...reply.canvas.more], reply.body, previewGeneratedImages) : []}
-  {@const unavailable = fileIndexReady || fileIndexFailed ? reply.unavailable : []}
+  {@const unavailable = reply.unavailable}
   {@const failedIndex = fileIndexFailed && reply.requestId === lastFiles}
   {@const hasOutput = layers.length || reply.images.length || reply.files.length || reply.exports.length || unavailable.length}
   {@const missing = reply.outcome.reply === 'missing_reply'}
@@ -194,7 +194,7 @@
             {#each unavailable as file (file.reference)}
               <div class="vd-msg-att-cell unavailable">
                 <span class="vd-msg-att-name" title={file.name}>{file.name}</span>
-                {#if retryFiles && !fileIndexFailed}
+                {#if retryFiles && fileIndexReady && !fileIndexFailed}
                   <button class="vd-mini-btn" type="button" onclick={retryFiles}>重新查找</button>
                 {/if}
               </div>

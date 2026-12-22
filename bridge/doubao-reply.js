@@ -154,7 +154,7 @@ function standaloneFigmaLink(text) {
 const filePathLine = /^\s*Path:\s*((?:\/(?!\/)|[A-Za-z]:[\\/])[^\r\n]{0,4095})\s*$/i;
 const fileNameLine = /^(?:\x60([^\x60]+)\x60|\*\*([^*]+)\*\*|([^<>]+))$/;
 
-function replyText(text, { verified = [], collect = false, deliverables, imagePaths, imageNames } = {}) {
+function replyText(text, { verified = [], collect = false, published, deliverables, imagePaths, imageNames } = {}) {
   const lines = text.split(/\r?\n/);
   const references = [];
   const targets = [];
@@ -171,7 +171,8 @@ function replyText(text, { verified = [], collect = false, deliverables, imagePa
     const value = lines[i].trim();
     const imagePreview = value.match(/^!\[[^\]]*\]\((.*)\)$/)?.[1];
     const path = value.match(filePathLine)?.[1].trim();
-    if (imageNames?.has(value) || imagePaths?.has(value) || imagePaths?.has(imagePreview) || imagePaths?.has(path)) {
+    if (imagePaths?.has(value) || imagePaths?.has(imagePreview) || imagePaths?.has(path)) {
+      if (path && !lines[i - 1]?.trim() && imageNames?.has(lines[i - 2]?.trim())) removed.add(i - 2);
       removed.add(i);
       continue;
     }
@@ -190,7 +191,7 @@ function replyText(text, { verified = [], collect = false, deliverables, imagePa
     if (i > 2 && lines[i - 3].trim() || i + 1 < lines.length && lines[i + 1].trim()) continue;
     removed.add(i);
     if (collect) references.push({ name, path });
-    if (collect && verified.some(file => file.name === name && file.reference === references.length)) {
+    if (collect && (published?.has(path) || verified.some(file => file.name === name && file.reference === references.length))) {
       removed.add(i - 1);
       removed.add(i - 2);
     }
@@ -484,6 +485,7 @@ function presentTurn(turn, files) {
     }
   }
   const answerRows = [...turn.answers.values()];
+  const published = new Set(turn.publishedFiles.map(file => file.path));
   const workInProgress = !done && (steps.some(step => step.role === 'tool' && runningToolStates.has(step.status))
     || [...turn.permissions.values()].some(step => !step.resolution)
     || [...turn.questions.values()].some(question => !question.resolution) || !lastWork && turn.planning);
@@ -496,13 +498,16 @@ function presentTurn(turn, files) {
     }
     const shiftedFiles = files.filter(file => file.reference > filesToCheck.length)
       .map(file => ({ ...file, reference: file.reference - filesToCheck.length }));
-    const parsed = replyText(row.text, { verified: shiftedFiles, collect: done, deliverables, imagePaths, imageNames });
+    const parsed = replyText(row.text, { verified: shiftedFiles, collect: done, published, deliverables, imagePaths, imageNames });
     filesToCheck.push(...parsed.references);
     inlineTargets.push(...parsed.targets);
     if (parsed.text) body.push({ ...row, text: parsed.text });
   }
   if (done) {
-    const refs = new Map(filesToCheck.map(file => [file.path, file]));
+    // Existing records are numbered by occurrence. Keep those numbers and attach publication
+    // to the first reference, the one indexed by referencesFor in doubao-reply-files.
+    const refs = new Map();
+    for (const ref of filesToCheck) if (!refs.has(ref.path)) refs.set(ref.path, ref);
     for (const file of turn.publishedFiles) {
       const ref = refs.get(file.path);
       if (ref) ref.published = true;
