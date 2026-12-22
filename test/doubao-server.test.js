@@ -2947,6 +2947,12 @@ test('reopening a delivery keeps real write receipts and protects the original p
   const rest=outputLinks(await createPosters(client,more),more);
   await first.finish();
   assert.equal(first.bridge.b.store.list()[0].latestOutcome.delivery.verified,1);
+
+  // A different project reuses a key and a display name from two different posters.
+  const next=await first.submit('Start a separate design');
+  const independent=await delivery(next,{action:'plan',items:[{...items[0],key:items[1].key}]});
+  assert.notEqual(independent.batchId,batchId);
+  await first.finish();
   await first.bridge.close();
 
   await t.test('the new bridge rejects duplicate and unapproved changes',async t=>{
@@ -2963,7 +2969,9 @@ test('reopening a delivery keeps real write receipts and protects the original p
     assert.equal(bridge.fake.prompts[0].text,'哪三张');
     assert.deepEqual(promptResources(bridge.fake.prompts[0]),[]);
     assert.equal((await delivery(question,{action:'status',batchId})).summary.verified,1);
+    assert.equal((await delivery(question,{action:'status'})).batchId,independent.batchId);
     await assert.rejects(delivery(question,{action:'verify',batchId}),/原页面/);
+    assert.equal((await delivery(question,{action:'status'})).batchId,independent.batchId);
     assert.equal(chat.events.some(e=>e.kind==='permission'),false);
     const unauthorized=createPosters(question,items.slice(0,1));
     await reject();
@@ -2974,7 +2982,7 @@ test('reopening a delivery keeps real write receipts and protects the original p
 
     await focus(home);
     const resumed=await submit('继续');
-    const saved=await delivery(resumed,{action:'status'});
+    const saved=await delivery(resumed,{action:'status',batchId});
     assert.deepEqual(saved.unlinked,home.children.slice(1).map(({id,name})=>({nodeId:id,name})));
     assert.equal(saved.items[0].nodeId,original.id);
     assert.deepEqual(saved.summary,{total:3,verified:1,remaining:2,review:0});
@@ -2985,6 +2993,7 @@ test('reopening a delivery keeps real write receipts and protects the original p
     const unnamed={name:'figma_operations',arguments:{description:'Add sample',operations:[{op:'create',type:'FRAME',deliverable:true}]}};
     assert.match((await resumed.callTool(unnamed)).content[0].text,/写入记录/);
     assert.equal(peer.calls().length,0);
+    await delivery(resumed,{action:'verify',batchId});
     assert.equal((await delivery(resumed,{action:'verify',links:rest})).summary.verified,3);
 
     const title=original.children[0];
@@ -3001,9 +3010,7 @@ test('reopening a delivery keeps real write receipts and protects the original p
     original.remove();
     assert.equal((await delivery(resumed,{action:'verify'})).items[0].state,'missing');
 
-    // Reusing a display name in a new batch must not transfer ownership of the old node.
-    const independent=await delivery(resumed,{action:'plan',items:[{...items[0],key:'new'}]});
-    assert.notEqual(independent.batchId,batchId);
+    await delivery(resumed,{action:'verify',batchId:independent.batchId});
     toolValue(await createPosters(resumed,independent.items));
     assert.deepEqual(home.children.map(n=>n.name),['two','three','one']);
     const archived=await resumed.callTool({name:'figma_operations',arguments:{description:'Edit a removed poster',
