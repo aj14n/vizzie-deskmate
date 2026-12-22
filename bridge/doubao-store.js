@@ -55,6 +55,7 @@ export class DoubaoStore {
   hasCapacity(chat,count=1){return !chat.eventLimitReached&&chat.events.length+count<=this.normalEventLimit;}
   event(chat, kind, data, requestId = chat.requestId ?? null, essential=false) {
     if (chat.events.length >= (essential?this.eventLimit:this.normalEventLimit)) return null;
+    if(requestId===chat.requestId && chat.requests?.[requestId])chat.requests[requestId].state=chat.state;
     const event = { seq: ++chat.seq, at: Date.now(), requestId, kind, data };
     chat.events.push(event); chat.updatedAt = event.at; this.save(chat); return event;
   }

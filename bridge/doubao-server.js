@@ -1478,7 +1478,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
           ...(body.skill && body.minimumSkillVersion ? { minimumSkillVersion: body.minimumSkillVersion } : {}),
           ...(body.skill&&skillPackage?{skillPackage}:{}),
         })).digest('hex');
-        if(chat.requests[body.requestId])return chat.requests[body.requestId].fingerprint===fingerprint?send(200,{chatId:chat.id,requestId:body.requestId,state:chat.requests[body.requestId].state}):send(409,{error:'这条消息与之前发送的内容冲突，请先查看对话记录。'});
+        if(chat.requests[body.requestId])return chat.requests[body.requestId].fingerprint===fingerprint?send(200,{chatId:chat.id,requestId:body.requestId,state:chat.requestId===body.requestId?chat.state:chat.requests[body.requestId].state}):send(409,{error:'这条消息与之前发送的内容冲突，请先查看对话记录。'});
         if(body.skill&&!skillPackage)return send(400,{error:'当前面板未配置团队技能。'});
         if(activeStates.has(chat.state))return send(409,{error:'上一条任务还在进行，结束后即可发送。'});
         if(!store.hasCapacity(chat,8))return send(409,{error:'这段对话已达保存上限，请在新对话中继续。'});
@@ -1507,7 +1507,8 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         return;
       }
       if(req.method==='POST'&&match[2]==='cancel'){
-        if(!activeStates.has(chat.state))return send(409,{error:'当前没有可终止的任务。'});
+        if(!validId(body?.requestId))return send(409,{error:'无法确认要停止的消息。请重新打开最新版插件再试。'});
+        if(body.requestId!==chat.requestId || !activeStates.has(chat.state))return send(409,{error:'这条消息的处理已结束。'});
         if(chat.state==='cancelling'||chat.state==='finishing')return send(202,{state:chat.state});
         if(standby?.chat===chat)void retireStandby();
         chat.cancelRequested=true;void revoke(chat,chat.requestId);cancelNative(chat);chat.state='cancelling';publish(chat,'state',{state:'cancelling'});return send(202,{state:'cancelling'});

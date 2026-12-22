@@ -204,8 +204,39 @@ test('two chats submit independently; duplicate requests do not replay; cancel i
   assert.equal((await request(`/chats/${a.id}/turn`,{...input,prompt:'changed'})).status,409);
   assert.equal((await request(`/chats/${c.id}/turn`,body())).status,202);await until(()=>fake.prompts.length===2);
   const sa=b.store.get(a.id).sessionId,sc=b.store.get(c.id).sessionId;assert.notEqual(sa,sc);assert.notEqual(b.store.get(a.id).cwd,b.store.get(c.id).cwd);
-  await request(`/chats/${a.id}/cancel`,{});await until(()=>b.store.get(a.id).state==='cancelled');assert.equal(b.store.get(c.id).state,'running');fake.pending.get(sc)({stopReason:'end_turn'});await until(()=>b.store.get(c.id).state==='done');
+  await request(`/chats/${a.id}/cancel`,{requestId:input.requestId});await until(()=>b.store.get(a.id).state==='cancelled');assert.equal(b.store.get(c.id).state,'running');fake.pending.get(sc)({stopReason:'end_turn'});await until(()=>b.store.get(c.id).state==='done');
   assert.equal(fake.prompts.length,2);assert.equal(fake.prompts[0].text,input.prompt);assert.deepEqual(promptResources(fake.prompts[0]), []);
+});
+
+test('a delayed stop cannot cancel a newer turn and an old panel cannot guess its target',async t=>{
+  const f=await fixture(t);
+  const chat=f.b.store.create(),route='/chats/'+chat.id;
+  const first=body(),second=body();
+  await f.request(route+'/turn',first);
+  await until(()=>chat.state==='running');
+  const token=await fs.readFile(path.join(f.root,'pairing-token'),'utf8');
+  const payload=JSON.stringify({requestId:first.requestId});
+  const delayed=http.request(f.url+route+'/cancel',{method:'POST',headers:{
+    Authorization:'Bearer '+token,'Content-Type':'application/json','Content-Length':Buffer.byteLength(payload),
+  }});
+  const response=once(delayed,'response'),incoming=once(f.b.server,'request');
+  delayed.write(payload.slice(0,-1));
+  await incoming;
+  f.fake.pending.get(chat.sessionId)({stopReason:'end_turn'});
+  await until(()=>chat.state==='done');
+  await f.request(route+'/turn',second);
+  await until(()=>chat.state==='running');
+  delayed.end('}');
+  const [rejected]=await response;
+  rejected.resume();
+  assert.equal(rejected.statusCode,409);
+  for(const input of [{},{requestId:randomUUID()}])assert.equal((await f.request(route+'/cancel',input)).status,409);
+  assert.equal((await(await f.request(route+'/turn',first)).json()).state,'done');
+  assert.equal((await(await f.request(route+'/turn',second)).json()).state,'running');
+  assert.equal(chat.requests[second.requestId].state,'running');
+  assert.equal(f.fake.prompts.length,2);
+  assert.equal((await f.request(route+'/cancel',{requestId:second.requestId})).status,202);
+  await until(()=>chat.state==='cancelled');
 });
 
 test('only active turn progress refreshes the idle deadline, which pauses while the user must respond', async t => {
@@ -263,7 +294,7 @@ test('repeated unacknowledged cancellations stop the task once without blocking 
   let cancels = 0;
   const first = fake.prompts[0].process;
   first.cancel = () => { cancels++; };
-  for (let i = 0; i < 2; i++) assert.equal((await request(route + '/cancel', {})).status, 202);
+  for (let i = 0; i < 2; i++) assert.equal((await request(route + '/cancel', {requestId:chat.requestId})).status, 202);
   await until(() => chat.state === 'interrupted');
   assert.equal(cancels, 1);
   assert.match(chat.events.at(-1).data.error, /未确认停止/);
@@ -354,7 +385,7 @@ test('concurrent authenticated reconnects share discovery recovery without repla
   await request(route + '/turn', body());
   await until(() => !!release);
   const reconnect = request('/capabilities');
-  await request(route + '/cancel', {});
+  await request(route + '/cancel', {requestId:chat.requestId});
   await until(() => chat.state === 'cancelled');
   release();
   assert.equal((await (await reconnect).json()).connected, true);
@@ -460,7 +491,7 @@ test('resuming a chat removes managed instructions and preserves user edits and 
 });
 
 test('cancel during native session setup never submits a prompt afterwards',async t=>{
-  const {b,fake,request}=await fixture(t);let release;fake.onRegister=()=>new Promise(r=>release=r);const a=await(await request('/chats',{})).json();await request(`/chats/${a.id}/turn`,body());await until(()=>Boolean(release));await request(`/chats/${a.id}/cancel`,{});release();await until(()=>b.store.get(a.id).state==='cancelled');assert.equal(fake.prompts.length,0);
+  const {b,fake,request}=await fixture(t);let release;fake.onRegister=()=>new Promise(r=>release=r);const a=await(await request('/chats',{})).json();await request(`/chats/${a.id}/turn`,body());await until(()=>Boolean(release));await request(`/chats/${a.id}/cancel`,{requestId:b.store.get(a.id).requestId});release();await until(()=>b.store.get(a.id).state==='cancelled');assert.equal(fake.prompts.length,0);
 });
 
 test('a preparation cancellation stops fallback even after an explicit startup failure', async t => {
@@ -471,7 +502,7 @@ test('a preparation cancellation stops fallback even after an explicit startup f
   const input = body();
   await request(`/chats/${chat.id}/turn`, input);
   await until(() => Boolean(failRegistration));
-  await request(`/chats/${chat.id}/cancel`, {});
+  await request(`/chats/${chat.id}/cancel`, {requestId:input.requestId});
   failRegistration(startupError());
   await until(() => b.store.get(chat.id).state === 'cancelled');
   assert.deepEqual(fake.registrations.map(r => r.mcpServers.length), [0, 1]);
@@ -566,7 +597,7 @@ test('cancel invalidates only the matching request permission before an old allo
   const {b,fake,request}=await fixture(t);const chat=await(await request('/chats',{})).json();await request(`/chats/${chat.id}/turn`,body());await until(()=>fake.prompts.length===1);
   const sessionId=b.store.get(chat.id).sessionId;fake.emit('request',{id:99,method:'session/request_permission',params:{sessionId,toolCall:{title:'Bash'},options:[{optionId:'allow_once'}]}});
   const permission=b.store.get(chat.id).events.find(e=>e.kind==='permission').data;
-  await request(`/chats/${chat.id}/cancel`,{});assert.equal((await request(`/chats/${chat.id}/permission`,{id:permission.id,optionId:'allow_once'})).status,409);
+  await request(`/chats/${chat.id}/cancel`,{requestId:b.store.get(chat.id).requestId});assert.equal((await request(`/chats/${chat.id}/permission`,{id:permission.id,optionId:'allow_once'})).status,409);
   assert.deepEqual(fake.responses.find(r=>r.id===99).result,{outcome:{outcome:'cancelled'}});await until(()=>b.store.get(chat.id).state==='cancelled');assert.equal(b.store.get(chat.id).events.find(e=>e.kind==='permission_resolved').data.outcome,'cancelled');
 });
 
@@ -600,7 +631,7 @@ test('question answers resume the original prompt and terminated cards reject la
   assert.equal((await answer(second, firstCard, 'option_2')).status, 409);
   assert.equal((await answer(second, secondCard, 'unknown')).status, 400);
   assert.equal(fake.responses.length, 0);
-  await request('/chats/' + first.id + '/cancel', {});
+  await request('/chats/' + first.id + '/cancel', {requestId:first.requestId});
   assert.equal((await answer(first, firstCard, 'option_2')).status, 409);
   assert.deepEqual(fake.responses.find(entry => entry.process === fake.clients.get(first.sessionId)).result, { action: 'cancel' });
   assert.equal(second.state, 'waiting_input');
@@ -634,7 +665,7 @@ test('native scope, permissions and replay stay bound to their original process 
   const config=JSON.parse(await fs.readFile(configFile,'utf8'));
   assert.equal(fake.prompts[0].text,first.prompt);
   assert.deepEqual(promptResources(fake.prompts[0]), []);
-  await request(route+'/cancel',{});
+  await request(route+'/cancel',{requestId:first.requestId});
   await until(()=>b.store.get(chat.id).state==='cancelled');
 
   const next={...body(),prompt:'把这个标题改成春日上新',selection:{...selection,pageId:'2:3',nodes:[{id:'next-title',name:'新标题',text:'next text'}]}};
@@ -679,7 +710,7 @@ test('a clean cancellation warms only after closure and binds the next selection
     await new Promise(resolve=>{release=resolve;});
     return close();
   };
-  await request(route+'/cancel',{});
+  await request(route+'/cancel',{requestId:first.requestId});
   try{
     await until(()=>Boolean(release));
     assert.equal(warmRegistration(fake),undefined);
@@ -736,7 +767,7 @@ test('a clean cancellation warms only after closure and binds the next selection
   assert.ok(!chat.events.some(e=>e.data?.content?.text==='late old prompt'));
   assert.ok(!chat.events.some(e=>e.kind==='canvas_started'));
 
-  await request(route+'/cancel',{});
+  await request(route+'/cancel',{requestId:next.requestId});
   await until(()=>chat.state==='cancelled');
   await assert.rejects(fs.access(warmConfig),{code:'ENOENT'});
   assert.equal((await context(adapter)).isError,true);
@@ -798,7 +829,7 @@ test('cancellation and registration failure while waiting on in-flight prewarm c
       assert.equal(chat.state,'connecting');
       assert.equal(fake.registrations.length,3);
       if(ending==='cancel'){
-        await request(route+'/cancel',{});
+        await request(route+'/cancel',{requestId:input.requestId});
         await until(()=>chat.state==='cancelled');
         assert.equal(fake.prompts.length,1);
         assert.equal(fake.registrations.length,3);
@@ -868,7 +899,7 @@ test('cancelling while configuring a claimed standby sends no prompt and does no
   const input=body();
   await request(route+'/turn',input);
   await until(()=>configuring);
-  await request(route+'/cancel',{});
+  await request(route+'/cancel',{requestId:input.requestId});
   await until(()=>chat.state==='cancelled');
   assert.equal(fake.prompts.length,1);
   assert.equal(fake.registrations.length,3);
@@ -988,7 +1019,7 @@ test('native turns send only the user text and opted-in attachments, with frozen
   read(23,briefPath);
   await until(()=>fake.responses.some(r=>r.id===23));
   assert.ok(fake.responses.find(r=>r.id===23).error);
-  await request(route+'/cancel',{});
+  await request(route+'/cancel',{requestId:input.requestId});
   await until(()=>b.store.get(chat.id).state==='cancelled');
   read(24,briefPath);
   assert.ok(fake.responses.find(r=>r.id===24).error);
@@ -1040,7 +1071,7 @@ test('restored chats sharing the legacy workspace isolate identical request IDs 
   assert.match((await context(clientA)).content[0].text, /不匹配/);
   await fs.writeFile(fileA, configA);
 
-  await request(`/chats/${first.id}/cancel`, {});
+  await request(`/chats/${first.id}/cancel`, {requestId:first.requestId});
   await until(() => first.state === 'cancelled');
   await assert.rejects(fs.access(fileA), { code: 'ENOENT' });
   assert.equal(JSON.parse((await context(clientB)).content[0].text).pageId, 'second-page');
@@ -1546,7 +1577,7 @@ test('canvas batch identities distinguish STDIO delivery, separate tool calls, a
   assert.equal(batches.length,7);
   assert.ok(b.store.get(chat.id).events.some(event=>event.kind==='canvas_finished'&&event.data.callId===unknownId));
 
-  await request(`/chats/${chat.id}/cancel`,{});
+  await request(`/chats/${chat.id}/cancel`,{requestId:input.requestId});
   await until(()=>b.store.get(chat.id).state==='cancelled');
   assert.equal((await wire.call(10,args)).isError,true);
   assert.equal(batches.length,7);
@@ -1563,7 +1594,7 @@ test('a full chat cancels only its native task, records a terminal error, and le
   emit(b.store.get(other.id).sessionId);assert.equal(b.store.get(other.id).events.at(-1).data.content.text,'increment');
   const count=fake.prompts.length;assert.equal((await request(`/chats/${a.id}/turn`,body())).status,409);assert.equal(full.state,'cancelled');assert.equal(fake.prompts.length,count);
   const next=await(await request('/chats',{})).json();assert.equal((await request(`/chats/${next.id}/turn`,body())).status,202);await until(()=>fake.prompts.length===3);
-  await request(`/chats/${other.id}/cancel`,{});await request(`/chats/${next.id}/cancel`,{});await until(()=>b.store.get(other.id).state==='cancelled'&&b.store.get(next.id).state==='cancelled');
+  await request(`/chats/${other.id}/cancel`,{requestId:b.store.get(other.id).requestId});await request(`/chats/${next.id}/cancel`,{requestId:b.store.get(next.id).requestId});await until(()=>b.store.get(other.id).state==='cancelled'&&b.store.get(next.id).state==='cancelled');
 });
 
 test('incomplete selection is rejected and long text is explicitly marked as an excerpt',()=>{
@@ -1588,7 +1619,7 @@ test('malformed and oversized unpaired websocket frames cannot stop the bridge o
   const oversized=Buffer.alloc(14);oversized[0]=0x81;oversized[1]=0xff;oversized.writeBigUInt64BE(BigInt(13*1024*1024),2);await sendBadFrame(oversized);
   assert.equal((await(await fetch(url+'/health')).json()).connected,true);assert.equal(b.store.get(chat.id).state,'running');
   fake.emit('notification',{method:'session/update',params:{sessionId:b.store.get(chat.id).sessionId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'survived'}}}});await until(()=>messages.some(m=>m.event?.data?.content?.text==='survived'));
-  await request(`/chats/${chat.id}/cancel`,{});await until(()=>b.store.get(chat.id).state==='cancelled');
+  await request(`/chats/${chat.id}/cancel`,{requestId:b.store.get(chat.id).requestId});await until(()=>b.store.get(chat.id).state==='cancelled');
 });
 
 test('pairing scopes the installed skill catalog to each panel and the current user', async t => {
@@ -2712,7 +2743,7 @@ test('reconnect recovers an unsent read and cancelling a waiting write never dis
   await peer.target({...selection,pageId:'1:5'});
   const write=client.callTool({name:'figma_operations',arguments:{description:'Create',operations:[{op:'create',type:'FRAME'}]}});
   await until(()=>arrived()===2);
-  await request(route+'/cancel',{});
+  await request(route+'/cancel',{requestId:chat.requestId});
   assert.equal((await write).isError,true);
   await peer.target(selection);
   assert.equal(peer.calls().length,1);
@@ -2859,7 +2890,7 @@ test('only the approved page can receive writes, with one decision for a turn an
   await until(()=>chat.state==='waiting_permission');
   const pending=chat.events.at(-1).data;
   assert.equal((await allow(permission.id)).status,409);
-  assert.equal((await request(route+'/cancel',{})).status,202);
+  assert.equal((await request(route+'/cancel',{requestId:chat.requestId})).status,202);
   await cancelled;
   await until(()=>chat.state==='cancelled');
   assert.equal((await allow(pending.id)).status,409);
@@ -3021,7 +3052,7 @@ test('only a touched output is read before editing and a cancelled check cannot 
   const stopped=edit('1:9').catch(()=>null);
   await until(()=>peer.calls().length===5);
   assert.deepEqual(peer.calls()[4].operations,[{op:'check_delivery',nodeId:'1:9'}]);
-  await request(route+'/cancel',{});
+  await request(route+'/cancel',{requestId:chat.requestId});
   await respond(4,[{id:'1:9',type:'FRAME',name:'two',native:true,signature:'initial'}]);
   await until(()=>peer.messages.some(m=>m.type==='revoke_request'));
   const {revokeId}=peer.messages.find(m=>m.type==='revoke_request');
