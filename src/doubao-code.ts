@@ -168,7 +168,18 @@ async function lookupCanvasReceipt(message: any) {
         new Promise<undefined>(resolve=>{timer=setTimeout(resolve,3000);}),
       ]);
       const stored=prior?.result;
-      // The execution deadline is not a receipt deadline. Read only a persisted, complete batch.
+      // Partial evidence may identify individual outputs, never the entire batch.
+      if(matchesTarget()&&prior?.state==='partial'&&prior.digest===digest&&stored?.fileKey===fileKey&&stored.pageId===pageId&&
+        Number.isSafeInteger(stored.completedOperations)&&stored.completedOperations>=0&&stored.completedOperations<100&&
+        Array.isArray(stored.created)&&stored.created.length<=100&&Array.isArray(stored.deliverables)){
+        const created=stored.created.filter((id:unknown)=>typeof id==='string' && /^\d+:\d+$/.test(id));
+        const deliverables=stored.deliverables.slice(0,100).flatMap((item:any)=>
+          item?.fileKey===fileKey&&typeof item.nodeId==='string'&&typeof item.name==='string'
+            ? [{fileKey,nodeId:item.nodeId,name:item.name.slice(0,300)}] : []);
+        figma.ui.postMessage({...response,state:'partial',result:{fileKey,pageId,
+          completedOperations:stored.completedOperations,created,deliverables}});
+        return;
+      }
       if(matchesTarget()&&prior?.state==='done'&&prior.digest===digest&&stored?.fileKey===fileKey&&stored.pageId===pageId&&
         Array.isArray(stored.results)&&stored.results.length>=1&&stored.results.length<=100&&
         stored.results.every((item:unknown)=>item&&typeof item==='object'&&!Array.isArray(item))&&Array.isArray(stored.deliverables)) {
@@ -200,7 +211,18 @@ async function runCanvas(message: any) {
   const expiresAt=message.expiresAt;
   if(!Number.isSafeInteger(expiresAt)||expiresAt>Date.now()+60000)throw Error('画布截止时间无效，请更新连接程序和插件。');
   const active=()=>{if(revoked.has(scope))throw Error('本轮画布调用已撤销。');if(Date.now()>=expiresAt)throw Error('画布调用已过期，未执行剩余操作。请先回读目标。');};
-  async function storage<T>(promise:Promise<T>):Promise<T>{active();let timer:ReturnType<typeof setTimeout>;try{const value=await Promise.race([promise,new Promise<T>((_,reject)=>{timer=setTimeout(()=>reject(Error('画布回执存储超时，请先回读目标。')),Math.max(1,Math.min(10000,expiresAt-Date.now())));})]);active();return value;}finally{clearTimeout(timer!);}}
+  async function storage<T>(promise:Promise<T>,finalizing=false):Promise<T>{
+    if(!finalizing)active();
+    let timer:ReturnType<typeof setTimeout>;
+    try{
+      const wait=finalizing ? 3000 : Math.max(1,Math.min(10000,expiresAt-Date.now()));
+      const value=await Promise.race([promise,new Promise<never>((_,reject)=>{
+        timer=setTimeout(()=>reject(Error('画布回执存储超时，请先回读目标。')),wait);
+      })]);
+      if(!finalizing)active();
+      return value;
+    }finally{clearTimeout(timer!);}
+  }
   active();
   const key=canvasReceiptPrefix+message.operationKey;
   const prior=await storage(figma.clientStorage.getAsync(key));
@@ -214,6 +236,12 @@ async function runCanvas(message: any) {
   journal.push(key);
   while(journal.length>128){const old=journal.shift();if(old!==key)await storage(figma.clientStorage.deleteAsync(old));}
   await storage(figma.clientStorage.setAsync('vizzie-doubao-tool-journal',journal));
+  // Cancellation stops execution. It cannot undo a completed write or suppress
+  // its evidence. A storage failure still permits the live result to be sent.
+  async function record(state:'done'|'partial',result:unknown){
+    try { await storage(figma.clientStorage.setAsync(key,{state,digest:message.digest,result}),true); }
+    catch { /* The started entry still prevents a second execution. */ }
+  }
   const result=await executeOperations(figma,binding,message.operations,()=>revoked.has(scope),{expiresAt,boundPage},async(file,index)=>{
     let asset: Record<string, unknown> | undefined;
     for(let offset=0;offset<file.bytes.length;offset+=EXPORT_CHUNK_BYTES){
@@ -233,10 +261,14 @@ async function runCanvas(message: any) {
     }
     if(!asset)throw Error('未收到导出文件回执。');
     return asset;
+  }).catch(async error=>{
+    if(error?.partial)await record('partial',error.partial);
+    throw error;
   });
-  const json=JSON.stringify(result);if(json.length>6*1024*1024)throw Error('结果超过大小限制，请回读精简结果。');
+  const json=JSON.stringify(result);
   const receipt=json.length<8192?result:{fileKey:result.fileKey,pageId:result.pageId,deliverables:result.deliverables,requiresReadback:true,results:result.results.map(item=>({id:item.id,nodeId:item.nodeId,type:item.type,name:item.name}))};
-  await storage(figma.clientStorage.setAsync(key,{state:'done',digest:message.digest,result:receipt}));
+  await record('done',receipt);
+  if(json.length>6*1024*1024)throw Error('结果超过大小限制，请回读精简结果。');
   return result;
 }
 figma.ui.onmessage = async (message: any) => {
@@ -309,7 +341,9 @@ figma.ui.onmessage = async (message: any) => {
     } else if (message.type === 'canvas_call') {
       canvasQueue = canvasQueue.then(async () => {
         try { const result = await runCanvas(message); figma.ui.postMessage({ type: 'canvas_result', operationKey:message.operationKey,digest:message.digest,chatId:message.binding.chatId,callId: message.callId, requestId: message.binding.requestId, result }); }
-        catch (error) { figma.ui.postMessage({ type: 'canvas_result',operationKey:message.operationKey,digest:message.digest,chatId:message.binding?.chatId, callId: message.callId, requestId: message.binding?.requestId, error: error instanceof Error ? error.message : String(error) }); }
+        catch (error) { figma.ui.postMessage({ type: 'canvas_result',operationKey:message.operationKey,digest:message.digest,chatId:message.binding?.chatId, callId: message.callId, requestId: message.binding?.requestId,
+          ...(error && typeof error==='object' && 'partial' in error ? {partial:error.partial} : {}),
+          error: error instanceof Error ? error.message : String(error) }); }
       });
       await canvasQueue;
     }

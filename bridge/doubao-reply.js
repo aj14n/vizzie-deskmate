@@ -219,7 +219,9 @@ function finishCanvasCall(turn, data, seq) {
   const call = turn.calls.get(data.callId);
   if (!call || call.result) return;
   const result = boundResult(call, data) ? data.result : undefined;
-  if (call.finished && !result) return;
+  const partial=data.state==='partial' && call.writes && data.result?.fileKey===call.fileKey && data.result?.pageId===call.pageId;
+  if (call.finished && !result && !partial) return;
+  if(partial)call.partial=data.result;
   // A recovered receipt updates the original call, not the reply's text boundary.
   if (!data.reconciled && !turn.done && !call.finished) turn.lastWork = seq;
   call.finished ??= seq;
@@ -455,7 +457,8 @@ function presentTurn(turn, files) {
   for (const call of calls.values()) {
     if (call.writes) {
       if (!call.result) uncertain.add(call.description);
-      for (const item of Array.isArray(call.result?.deliverables) ? call.result.deliverables : []) {
+      const outputs=(call.result || call.partial)?.deliverables;
+      for (const item of Array.isArray(outputs) ? outputs : []) {
         if (item?.fileKey === call.fileKey && typeof item.nodeId === 'string' && item.nodeId && typeof item.name === 'string') {
           deliverables.set(nodeKey(item), item);
         }
