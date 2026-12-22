@@ -8,6 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
+import * as client from 'svelte/internal/client';
 import { readElicitation, validateElicitationAnswer } from '../bridge/doubao-elicitation.js';
 import { doubaoReplies, permissionSummary } from '../bridge/doubao-reply.js';
 import { listReplyFiles, readReplyFile, recordReplyFiles, verifyReplyFile } from '../bridge/doubao-reply-files.js';
@@ -18,6 +19,12 @@ const components = registerHooks({
     return next(id === './utils' && context.parentURL?.endsWith('/src/doubao-placement.js') ? './utils.ts' : id, context);
   },
   load(url, context, next) {
+    if (url.endsWith('/DoubaoImage.svelte?effects')) {
+      const source = readFileSync(new URL(url), 'utf8');
+      // Exercise the real reactive resource lifecycle without a browser or network.
+      const scripts = source.slice(0, source.lastIndexOf('</script>') + '</script>'.length);
+      return { format: 'module', shortCircuit: true, source: compile(scripts, { generate: 'client' }).js.code };
+    }
     if (!url.endsWith('.svelte')) return next(url, context);
     const source = readFileSync(new URL(url), 'utf8');
     const { js } = compile(source, { generate: 'server', filename: new URL(url).pathname });
@@ -25,6 +32,7 @@ const components = registerHooks({
   },
 });
 const { default: Messages } = await import('../src/components/DoubaoMessages.svelte');
+const { default: ImageEffects } = await import('../src/components/DoubaoImage.svelte?effects');
 components.deregister();
 
 const page = { fileKey: 'designA', pageId: '1:1', fileName: 'Campaign', pageName: 'Launch' };
@@ -98,6 +106,9 @@ test('a standalone link remains copyable and its actual export preview is visibl
   t.finish('read', { results: [{ asset, nodeId: layer.nodeId }] });
   const href = 'https://www.figma.com/design/designA/demo?node-id=2-3';
   t.text('[Poster A](' + href + ')');
+  assert.match(t.view(), /在画布定位「Poster A」/);
+  assert.match(t.view(), /<figure/);
+  assert.doesNotMatch(t.view(), /暂时无法确认/);
   t.end();
   const html = t.view();
   assert.match(html, /Poster A/);
@@ -105,6 +116,52 @@ test('a standalone link remains copyable and its actual export preview is visibl
   assert.match(html, /<figure/);
   assert.doesNotMatch(html, /<details|missing_reply|放入并定位/);
   assert.deepEqual(doubaoReplies(t.events, 'done')[0].links, [href]);
+});
+
+test('reference images and previews from before an edit stay in the process, not the delivery', () => {
+  for (const edit of [false, true]) {
+    const t = transcript();
+    const asset = { id: 'original', source: 'canvas', canvasCallId: 'read', exported: true, name: 'ref.png' };
+    t.start('read', false);
+    t.add('image', asset);
+    t.finish('read', { results: [{ asset, nodeId: layer.nodeId }] });
+    if (edit) {
+      t.start('edit');
+      t.finish('edit', { deliverables: [layer] });
+    }
+    t.text('标题位于左上方。');
+    t.end();
+    const [reply] = doubaoReplies(t.events, 'done');
+    assert.equal(reply.images.length, 0);
+    assert.equal(reply.steps.flatMap(step => step.images || []).length, 1);
+    assert.doesNotMatch(t.view(), /<figure|ref.png/);
+  }
+});
+
+test('new descriptors for the same asset keep the loaded image across later text updates', async t => {
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (url, { signal }) => {
+    requests.push({ url, signal });
+    return new Response('fixture');
+  });
+  const value = client.state({ id: 'cover', mimeType: 'image/png' });
+  const unmount = client.effect_root(() => ImageEffects(null, {
+    chatId: 'fixture', token: 'fixture', get asset() { return client.get(value); },
+  }));
+  t.after(unmount);
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  await settle();
+  for (let i = 0; i < 10; i++) {
+    client.set(value, { ...client.get(value), name: 'Cover ' + i });
+    await settle();
+  }
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].signal.aborted, false);
+  client.set(value, { ...client.get(value), id: 'new-version' });
+  await settle();
+  assert.equal(requests.length, 2);
+  assert.ok(requests[0].signal.aborted);
+  assert.match(requests[1].url, /assets\/new-version$/);
 });
 
 test('uncertain writes name only the affected operation until the original result arrives', () => {

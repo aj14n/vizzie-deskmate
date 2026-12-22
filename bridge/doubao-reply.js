@@ -435,7 +435,7 @@ function turnOutcome(turn) {
     const answers = [...turn.answers.values()];
     const boundary = replyBoundary(turn, answers);
     const output = turn.publishedFiles.length || turn.exports.size
-      || turn.images.some(({ asset }) => asset.source === 'published' || asset.exported);
+      || turn.images.some(({ asset }) => asset.source === 'published');
     reply = output || answers.some(row => row.updated > boundary && row.text.trim()) ? 'done' : 'missing_reply';
   } else if (terminalState === 'done' && !stopReason) reply = 'done'; // Older history lacked the native stop reason.
   else if (started || promptActivity) reply = 'missing_reply';
@@ -468,7 +468,7 @@ function presentTurn(turn, files) {
   const outcome = turnOutcome(turn);
   const body = [], filesToCheck = [], inlineTargets = [], images = new Map(), deliverables = new Map();
   const uncertain = new Set();
-  const byAsset = new Map();
+  const byAsset = new Map(), writtenAt = new Map();
   const imagePaths = new Set(), imageNames = new Set();
   for (const call of calls.values()) {
     if (call.writes) {
@@ -477,6 +477,7 @@ function presentTurn(turn, files) {
       for (const item of Array.isArray(outputs) ? outputs : []) {
         if (item?.fileKey === call.fileKey && typeof item.nodeId === 'string' && item.nodeId && typeof item.name === 'string') {
           deliverables.set(nodeKey(item), item);
+          writtenAt.set(nodeKey(item), call.seq);
         }
       }
     }
@@ -497,19 +498,21 @@ function presentTurn(turn, files) {
       : asset.source === 'published' ? undefined
       : byAsset.get(asset.id)?.find(item => item.seq < seq && item.finished > seq);
     const exported = call?.result?.results?.find?.(result => result?.asset?.id === asset.id && result.fillIndex === undefined);
-    const owner = exported && deliverables.get(nodeKey({ fileKey: call.fileKey, nodeId: exported.nodeId }));
+    const target = exported && nodeKey({ fileKey: call.fileKey, nodeId: exported.nodeId });
+    const owner = target && call.seq >= writtenAt.get(target) && deliverables.get(target);
     if (asset.source === 'published') {
       images.set(asset.id, asset);
-    } else if (owner || asset.exported && !deliverables.size) {
-      // Only promote previews attributable to a deliverable, or standalone exports.
+    } else if (owner) {
+      // Inspecting a source layer also exports screenshots. Only promote a preview
+      // captured for this turn's confirmed output, after the corresponding edit.
       const ext = asset.name?.match(/\.(?:png|jpe?g|webp)$/i)?.[0] || '';
-      if (!images.has(asset.id)) images.set(asset.id, owner ? {
+      if (!images.has(asset.id)) images.set(asset.id, {
         ...asset, name: owner.name.toLowerCase().endsWith(ext.toLowerCase()) ? owner.name : owner.name + ext,
-      } : asset);
+      });
     } else if (call) {
       call.step.images ||= [];
       if (!call.step.images.some(image => image.id === asset.id)) call.step.images.push(asset);
-    } else {
+    } else if (!asset.source && done) {
       images.set(asset.id, asset);
     }
   }
@@ -587,13 +590,13 @@ function presentTurn(turn, files) {
     delivery:turn.delivery,
     sentAt: turn.sentAt, finishedAt: turn.finishedAt,
     questions: [...turn.questions.values()],
-    canvas: outcome.canvas ? {
-      primary: [...primary.values()], more: [...deliverables.values()], needsReadback: outcome.canvas !== 'verified',
+    canvas: outcome.canvas || primary.size ? {
+      primary: [...primary.values()], more: [...deliverables.values()], needsReadback: !!outcome.canvas && outcome.canvas !== 'verified',
     } : null,
     links, unavailable,
-    images: [...images.values()].filter(asset => done || asset.source === 'published').map(withCopy),
+    images: [...images.values()].map(withCopy),
     files: done ? downloads : [],
-    exports: done ? [...turn.exports.values()].filter(asset => !images.has(asset.id)).map(withCopy) : [],
+    exports: [...turn.exports.values()].filter(asset => !images.has(asset.id)).map(withCopy),
     fileReferences: filesToCheck,
   };
 }
