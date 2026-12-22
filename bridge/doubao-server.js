@@ -1189,13 +1189,16 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       checkCancelled();
       const ownedWorkspace=path.join(store.root,'workspaces',chat.id);
       const chatWorkspace=chat.cwd||(chat.sessionId?cwd:ownedWorkspace);
+      // Older sessions share a workspace. Keep optional layer metadata without
+      // depositing any new previews or uploaded files in that shared directory.
+      if(chatWorkspace===cwd)files=files.filter(file=>file.nodeId===undefined);
+      const filesPresent=files.length>0;
       const checkInputWorkspace=()=>{
         if(filesPresent && (chatWorkspace!==ownedWorkspace ||
             fs.realpathSync(chatWorkspace)!==path.join(fs.realpathSync(store.root),'workspaces',chat.id))){
           throw Error('请在新对话中添加附件。');
         }
       };
-      const filesPresent=files.length>0;
       fs.mkdirSync(chatWorkspace,{recursive:true,mode:0o700});
       checkInputWorkspace();
       if(chatWorkspace===ownedWorkspace||chatWorkspace===cwd)removeManagedInstructions(store.root,chatWorkspace);
