@@ -7,14 +7,15 @@
     | { type: 'text' | 'block' | 'code'; text: string }
     | { type: 'bold'; children: Part[] }
     | { type: 'images'; hrefs: string[] }
+    | { type: 'file'; path: string; label: string; raw: string }
     | { type: 'link'; text: string; href: string; target: Layer | null };
 
   function tokenize(value: string, imageLinks?: Set<number>): Part[] {
     const parts: Part[] = [];
-    const expression = /\x60{3}[^\n]*\n[\s\S]*?\x60{3}|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|<(https?:\/\/[^\s>]+)>|\*\*([^*\n]+)\*\*|\x60([^\x60\n]+)\x60|(https?:\/\/(?:www\.)?figma\.com\/[A-Za-z0-9%_~.?&=+:/;,#@-]+)/gi;
+    const expression = /\x60{3}[^\n]*\n[\s\S]*?\x60{3}|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|<(https?:\/\/[^\s>]+)>|\*\*([^*\n]+)\*\*|\x60([^\x60\n]+)\x60|(https?:\/\/(?:www\.)?figma\.com\/[A-Za-z0-9%_~.?&=+:/;,#@-]+)|\[([^\]\n]+)\]\(((?:\/(?!\/)|[A-Za-z]:[\\/])[^)\r\n]+)\)/gi;
     let start = 0;
     for (const match of value.matchAll(expression)) {
-      const [token, label, markdownHref, autolink, bold, code, bareHref] = match;
+      const [token, label, markdownHref, autolink, bold, code, bareHref, fileLabel, path] = match;
       const gap = value.slice(start, match.index);
       start = match.index + token.length;
       // Only consecutive previews share a scroller. Keep captions and prose in reading order.
@@ -31,6 +32,8 @@
         parts.push({ type: 'bold', children: tokenize(bold) });
       } else if (code) {
         parts.push({ type: 'code', text: code });
+      } else if (path) {
+        parts.push({ type: 'file', path, label: fileLabel, raw: token });
       } else if (image) {
         parts.push({ type: 'images', hrefs: [markdownHref] });
       } else {
@@ -86,18 +89,18 @@
     return result;
   }
 
-  export function unlinkedLayers(layers: Layer[], body: { text: string }[], previewGeneratedImages: boolean) {
-    if (!layers.length) return layers;
+  export function linkedTargets(body: { text: string }[], previewGeneratedImages: boolean) {
     const linked = new Set<string>();
     const key = (layer: Layer) => layer.fileKey + '/' + layer.nodeId;
     function collect(parts: Part[]) {
       for (const part of parts) {
         if (part.type === 'link' && part.target) linked.add(key(part.target));
+        if (part.type === 'file') linked.add(part.path);
         if (part.type === 'bold') collect(part.children);
       }
     }
     for (const { text } of body) {
-      if (!/figma\.com\//i.test(text)) continue;
+      if (!/figma\.com\//i.test(text) && !text.includes('](')) continue;
       for (const block of parseBlocks(text, true, previewGeneratedImages)) {
         if (block.type === 'paragraph') collect(block.parts);
         else if (block.type === 'list') block.rows.forEach(collect);
@@ -107,15 +110,17 @@
         }
       }
     }
-    return layers.filter(layer => !linked.has(key(layer)));
+    return linked;
   }
 </script>
 
 <script lang="ts">
+  import type { Snippet } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import DoubaoNodeLink from './DoubaoNodeLink.svelte';
 
-  let { text, openNode, previewGeneratedImages = false, rich = false, currentFile }: {
+  let { text, openNode, previewGeneratedImages = false, rich = false, currentFile, localFile }: {
+    localFile?: Snippet<[string, string, string]>;
     text: string; openNode: (fileKey: string, nodeId: string) => void; previewGeneratedImages?: boolean; rich?: boolean; currentFile?: string;
   } = $props();
   const failedPreviews = new SvelteSet<string>();
@@ -139,6 +144,8 @@
           </span>
         {/each}
       </span>
+    {:else if part.type === 'file'}
+      {#if localFile}{@render localFile(part.path, part.label, part.raw)}{:else}{part.raw}{/if}
     {:else if part.type === 'link'}
       {#if part.target && (!currentFile || part.target.fileKey === currentFile)}
         <DoubaoNodeLink name={part.text} fileKey={part.target.fileKey} nodeId={part.target.nodeId} {openNode} inline />
