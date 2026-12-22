@@ -16,9 +16,20 @@ export class DoubaoStore {
       if (!name.endsWith('.json') || !validId(name.slice(0, -5))) continue;
       const chat = JSON.parse(fs.readFileSync(path.join(this.root, name), 'utf8'));
       if (!validId(chat.id)) throw Error('会话存储损坏，请从本机备份恢复。');
+      // ACP is called only after started has been persisted. Recover only the
+      // exact pre-dispatch state, leaving older or ambiguous records interrupted.
+      const request=validId(chat.requestId) && chat.requests?.[chat.requestId];
+      if(chat.state==='connecting' && request?.state==='connecting' && chat.events.length<this.eventLimit){
+        const events=chat.events.filter(event=>event.requestId===chat.requestId);
+        if(events.length===1 && events[0].kind==='user'){
+          chat.state=request.state='failed';
+          this.event(chat,'finished',{state:'failed',error:'连接中断，消息未发送。'},chat.requestId,true);
+          continue;
+        }
+      }
       // Never resubmit a task after an ambiguous disconnect/restart.
       if (['running', 'cancelling', 'connecting', 'waiting_permission', 'waiting_input', 'finishing'].includes(chat.state)) {
-        chat.state = 'interrupted'; chat.error = '本地连接已重启。请核对豆包原会话后继续，不会自动重发任务。';
+        chat.state = 'interrupted'; chat.error = '连接中断，未重复发送。';
         if (validId(chat.requestId) && chat.requests?.[chat.requestId]) chat.requests[chat.requestId].state = chat.state;
       }
       this.chats.set(chat.id, chat);

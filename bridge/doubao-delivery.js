@@ -6,9 +6,9 @@ export const deliveryTool = {
   name:'figma_delivery',
   description: [
     'Track editable Figma batches. Use status for questions about prior work, even from another page. Give user-facing names and links, not internal counters. Unlinked or unchecked work is not proof of absence.',
-    'A different plan starts an independent task and keeps the old one. status lists saved batches. Pass batchId to status for details. To explicitly resume one, verify it without links on its original page. Do not resume work on a question or a request to stop.',
+    'A different plan starts an independent task and keeps the old one. status lists saved batches. Pass batchId to status for details. On explicit resumption, inspect prior outputs and unlinked receipts before creating anything. Do not resume work on a question or a request to stop.',
     'plan: send the full items list before production. Give each final output a distinct key, exact layer name, type and optional required native text fragment. Use separate keys for different variants with the same name. Exclude support layers and masters unless requested as outputs. Set requireText:false only for text-free vector designs.',
-    'status: list saved items and unlinked write receipts. Inspect unlinked nodes before creating more. verify: send links [{key,nodeId,mainComponentId?}] after each batch of deliverable writes. For instances supply the intended main component ID. Use existing:true only for an inspected pre-existing node. Omit links to recheck all saved nodes before resuming or reporting completion. Never overwrite changed nodes or duplicate verified keys.',
+    'status: list saved items and unlinked write receipts. Inspect unlinked nodes before creating more. verify: send links [{key,nodeId,mainComponentId?}] after each batch of deliverable writes. For instances supply the intended main component ID. Use existing:true only for an inspected pre-existing node. Omit links to select a saved batch on its original page and refresh its nodes. Never overwrite changed nodes or duplicate verified keys.',
   ].join('\n'),
   inputSchema:{type:'object',additionalProperties:false,required:['action'],properties:{
     action:{type:'string',enum:['plan','status','verify']},
@@ -33,9 +33,9 @@ export function deliverySummary(plan) {
 
 // A later mutation can change an already checked output, even indirectly
 // through a component. A complete batch always needs a fresh final check.
-export function invalidateDelivery(plan,operations) {
+export function invalidateDelivery(plan,operations,owners) {
   const complete=plan.items.every(item=>item.state==='verified');
-  const targets=new Set(operations.flatMap(op=>[op.nodeId,op.parentId,op.deliverable]));
+  const targets=owners??new Set(operations.flatMap(op=>[op.nodeId,op.parentId,op.deliverable]));
   let changed=false;
   for(const item of plan.items)if(item.state==='verified' && (complete||targets.has(item.nodeId))){
     item.state='unverified';
@@ -52,8 +52,9 @@ const batchId=plan=>plan.startSeq??0;
 function batches(chat) {
   return [chat.delivery,...Object.values(chat.savedDeliveries??{})].filter(Boolean);
 }
-export function pageDelivery(chat,binding) {
-  return samePage(chat.delivery??{},binding) ? chat.delivery : batches(chat).filter(plan=>samePage(plan,binding)).sort((a,b)=>batchId(b)-batchId(a))[0];
+function pageDelivery(chat,binding) {
+  if(chat.delivery && samePage(chat.delivery,binding))return chat.delivery;
+  return batches(chat).filter(plan=>samePage(plan,binding)).sort((a,b)=>batchId(b)-batchId(a))[0];
 }
 
 export function selectDelivery(chat,plan) {
@@ -123,6 +124,107 @@ function linkItems(chat,plan,links) {
   return linked;
 }
 
+// Scope a write to nodes it can modify and the saved outputs it can recreate.
+// A new batch can have the same display names, but cannot take ownership of a
+// prior node or replay a write whose result is still waiting to be linked.
+const producesNode=new Set(['create','clone','component_from_node','instance','image']);
+async function includeOwners(binding,targets,pages,{read,active}){
+  const known=new Set(pages.flatMap(plan=>plan.items.map(item=>item.nodeId).filter(Boolean)));
+  if(!known.size)return;
+  const seen=new Set([...known,binding.pageId,'page']);
+  let next=[...targets].filter(id=>typeof id==='string' && !id.startsWith('@') && !seen.has(id));
+  // Older panels expose only parentId. Batch every level and deduplicate paths.
+  while(next.length){
+    const ids=next.splice(0,100);
+    ids.forEach(id=>seen.add(id));
+    const result=await read(ids.map(nodeId=>({op:'inspect',nodeId,fields:['id'],ancestors:true})));
+    active();
+    if(!samePage(binding,result??{}) || result.results?.length!==ids.length)throw Error('无法确认图层所在的作品。');
+    for(const [i,node] of result.results.entries()){
+      if(node.id!==ids[i])throw Error('图层已变化，未修改。');
+      if(Array.isArray(node.ancestorIds)){
+        for(const id of node.ancestorIds)if(known.has(id))targets.add(id);
+      } else if(typeof node.parentId==='string'){
+        if(known.has(node.parentId))targets.add(node.parentId);
+        else if(!seen.has(node.parentId) && !next.includes(node.parentId))next.push(node.parentId);
+      } else throw Error('无法确认图层所在的作品。');
+    }
+  }
+}
+
+export async function deliveryWrite(chat,binding,operations,selectedId,checked,reader) {
+  const pages=batches(chat).filter(plan=>samePage(plan,binding));
+  const selected=pages.find(plan=>batchId(plan)===selectedId);
+  const targets=new Set(),names=new Set(),plans=new Set(),checks=[];
+  let unnamed=false;
+  for(const op of operations){
+    if(['inspect','find','text_ranges','fonts','main_component','export','export_image_fill'].includes(op.op))continue;
+    if(op.nodeId && op.op!=='clone')targets.add(op.nodeId);
+    if(op.parentId)targets.add(op.parentId);
+    if(typeof op.deliverable==='string')targets.add(op.deliverable);
+    if(!producesNode.has(op.op))continue;
+    const name=op.props?.name || (op.as && operations.find(edit=>edit.op==='set' && edit.nodeId==='@'+op.as)?.props?.name);
+    if(name)names.add(name);
+    else if(op.deliverable===true)unnamed=true;
+  }
+  await includeOwners(binding,targets,pages,reader);
+  for(const plan of pages){
+    const sameTask=item=>!selected || selected===plan || selected.items.some(other=>other.key===item.key && other.name===item.name);
+    const linked=new Set();
+    let related=selected===plan;
+    for(const item of plan.items){
+      const creating=names.has(item.name) && sameTask(item);
+      if(creating)related=true;
+      if(!item.nodeId)continue;
+      linked.add(item.nodeId);
+      if(targets.has(item.nodeId))plans.add(plan);
+      if(targets.has(item.nodeId)||creating)checks.push({item,creating});
+    }
+    if(related)plans.add(plan);
+    if(!names.size && !unnamed || selected && !related)continue;
+    const existing=[...writtenNodes(chat,plan).values()].find(output=>!linked.has(output.nodeId) &&
+      (related || names.has(output.name) || unnamed));
+    if(existing)throw Error('画布上已有「'+existing.name+'」的写入记录。先查看该图层（'+existing.nodeId+'），不要重复创建。');
+  }
+  const changed=await checkDeliveryWrite(binding,checks,checked,reader);
+  return {plan:selected??plans.values().next().value,plans,targets,changed};
+}
+
+async function readProofs({fileKey,pageId},batch,read,active) {
+  const result=await read(batch.map(item=>({op:'check_delivery',nodeId:item.nodeId,text:item.text})));
+  active();
+  if(result?.fileKey!==fileKey || result.pageId!==pageId ||
+     result.results?.length!==batch.length)throw Error('无法核对原页面的回读结果。');
+  return batch.map((item,index)=>{
+    const proof=result.results[index];
+    if(proof?.id!==item.nodeId)throw Error('回读结果与节点不匹配。');
+    if(proof.missing===true)return {state:'missing'};
+    if(!field(proof.signature))throw Error('未收到有效的图层核验信息，请检查插件版本。');
+    if(proof.type!==item.type||proof.name!==item.name||!proof.native||
+      (item.requireText && proof.editableText!==true)||(item.text && proof.matches!==true)||
+      (item.type==='INSTANCE' && proof.mainComponentId!==item.mainComponentId)||
+      (item.signature && item.signature!==proof.signature))return {state:'changed'};
+    return {state:'verified',signature:proof.signature};
+  });
+}
+
+// A failed read can never turn into permission to create or overwrite an item.
+async function checkDeliveryWrite(binding,checks,checked,{read,active}) {
+  const pending=checks.map(({item})=>item).filter(item=>!checked.has(item));
+  for(let index=0;index<pending.length;index+=50){
+    const batch=pending.slice(index,index+50);
+    const proofs=await readProofs(binding,batch,read,active);
+    batch.forEach((item,i)=>{Object.assign(item,proofs[i]);checked.add(item);});
+  }
+  const changed=[];
+  for(const {item,creating} of checks){
+    if(item.state==='changed')changed.push(item);
+    if(item.state==='missing')throw Error('原图层「'+item.name+'」已找不到，未替换或重建。');
+    if(creating)throw Error('画布上已有「'+item.name+'」（'+item.nodeId+'），未重复创建。');
+  }
+  return changed;
+}
+
 // Only the host can establish proof. A plan or a textual agent claim is never a receipt.
 export async function trackDelivery(chat,binding,args,{read,save,active}) {
   const {fileKey,pageId}=binding;
@@ -161,21 +263,8 @@ export async function trackDelivery(chat,binding,args,{read,save,active}) {
   save(plan);
   for(let i=0;i<selected.length;i+=50){
     const batch=selected.slice(i,i+50);
-    const result=await read(batch.map(item=>({op:'check_delivery',nodeId:item.nodeId,text:item.text})));
-    active();
-    if(chat.delivery!==plan || result?.fileKey!==fileKey || result.pageId!==pageId ||
-       result.results?.length!==batch.length)throw Error('无法核对原页面的回读结果。');
-    const proofs=batch.map((item,index)=>{
-      const proof=result.results[index];
-      if(proof?.id!==item.nodeId)throw Error('回读结果与节点不匹配。');
-      if(proof.missing===true)return {state:'missing'};
-      if(!field(proof.signature))throw Error('未收到有效的图层核验信息，请检查插件版本。');
-      if(proof.type!==item.type||proof.name!==item.name||!proof.native||
-        (item.requireText && proof.editableText!==true)||(item.text && proof.matches!==true)||
-        (item.type==='INSTANCE' && proof.mainComponentId!==item.mainComponentId)||
-        (item.signature && item.signature!==proof.signature))return {state:'changed'};
-      return {state:'verified',signature:proof.signature};
-    });
+    const proofs=await readProofs(binding,batch,read,active);
+    if(chat.delivery!==plan)throw Error('原任务已变化，未更新作品记录。');
     batch.forEach((item,index)=>Object.assign(item,proofs[index]));
     save(plan);
   }
