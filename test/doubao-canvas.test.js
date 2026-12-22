@@ -874,3 +874,20 @@ test('independent batches on one page retain results and can be revisited withou
   assert.equal(chat.delivery.startSeq,first.batchId);
   assert.deepEqual((await tracked({action:'status',batchId:second.batchId})).items,second.items);
 });
+
+test('internal ownership lookup inspects only the requested layer ancestry on its bound page',async()=>{
+  const r=runtime();
+  const design=r.create('FRAME'),group=r.create('FRAME'),title=r.create('TEXT');
+  design.appendChild(group);
+  group.appendChild(title);
+  const result=await executeOperations(r.host,binding,[
+    {op:'inspect',nodeId:title.id,fields:['id'],ancestors:true},
+    {op:'inspect',nodeId:title.id,fields:['id']},
+  ],()=>false);
+  assert.deepEqual(result.results[0].ancestorIds,[group.id,design.id]);
+  assert.equal(result.results[1].ancestorIds,undefined);
+  assert.equal(result.results[0].characters,undefined);
+  await assert.rejects(executeOperations(r.host,binding,[
+    {op:'inspect',nodeId:'other',fields:['id'],ancestors:true},
+  ],()=>false),/不属于/);
+});

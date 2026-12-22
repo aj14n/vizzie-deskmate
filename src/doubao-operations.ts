@@ -317,6 +317,14 @@ export async function executeOperations(host:PluginAPI,binding:Binding,operation
     else if (op.op === 'inspect') {
       const n = await get(op.nodeId || 'page');
       const result: any = snapshot(n, op.fields);
+      // Internal preflight for edits to descendants of a saved output. Return
+      // just the chain on this page, never scan siblings or the rest of the file.
+      if (op.ancestors === true) {
+        result.ancestorIds = [];
+        for (let parent=n.parent; parent && parent.type!=='PAGE' && parent.type!=='DOCUMENT'; parent=parent.parent) {
+          result.ancestorIds.push(parent.id);
+        }
+      }
       if (op.children && 'children' in n) {
         const children = n.children;
         result.children = children.slice(offset, offset + 200).map((c:SceneNode) => snapshot(c, op.fields));

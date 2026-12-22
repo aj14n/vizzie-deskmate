@@ -7,7 +7,7 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { DoubaoACP, discoverModels, defaultModel } from './doubao-acp.js';
 import { DoubaoStore, validId } from './doubao-store.js';
-import { deliverySummary, invalidateDelivery, pageDelivery, selectDelivery, trackDelivery } from './doubao-delivery.js';
+import { deliverySummary, invalidateDelivery, deliveryWrite, selectDelivery, trackDelivery } from './doubao-delivery.js';
 import { previewDirectory, syncNativeConfig } from './doubao-native-release.js';
 import { account, discoverTeamPackage, doubaoDataRoot, nativeSessionForWorkspace } from './doubao-discovery.js';
 import { canvasInstructions, figmaContext, handleMcp } from './doubao-mcp.js';
@@ -716,14 +716,20 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
   }
   // Ask only at a real change of write target. A read-only follow-up in
   // another file must neither change the last write target nor start a new batch.
-  function confirmWriteTarget(turn,res) {
-    const {chat,requestId,selection}=turn;
-    if(turn.targetDecision!==undefined)return turn.targetDecision;
+  async function confirmWriteTarget(turn,res,changed) {
+    const {chat,requestId,selection,outputDecisions}=turn;
+    if(turn.targetDecision===false || changed.some(item=>outputDecisions.get(item.nodeId)===false))return false;
+    const move=turn.priorTarget && !turn.targetDecision && canvasTargetKey(turn.priorTarget)!==canvasTargetKey(selection);
+    const edits=changed.filter(item=>!outputDecisions.has(item.nodeId));
+    if(!move && !edits.length)return true;
     if(!store.hasCapacity(chat,3))throw Error(quotaError);
     const id=randomUUID();
-    const options=[{optionId:'reject_once',kind:'reject_once',name:'取消'},{optionId:'allow_once',kind:'allow_once',name:'在这里修改'}];
+    const options=[{optionId:'reject_once',kind:'reject_once',name:edits.length?'保留现稿':'取消'},
+      {optionId:'allow_once',kind:'allow_once',name:edits.length?'继续修改':'在这里修改'}];
     const target=[selection.fileName,selection.pageName].filter(Boolean).join(' / ')||'当前页';
-    const decision=new Promise(resolve=>{
+    const names=edits.slice(0,3).map(item=>'「'+item.name+'」').join('、')+(edits.length>3?'等作品':'');
+    const title=edits.length?names+'已有改动。'+(move?'在「'+target+'」':'')+'基于现稿继续修改？':'改到「'+target+'」制作？';
+    const decision=await new Promise(resolve=>{
       const expire=()=>{
         if(!permissions.delete(id))return;
         resolve(false);
@@ -739,9 +745,10 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       }});
       chat.state='waiting_permission';
       refreshPromptTimeout(turn);
-      publish(chat,'permission',{id,tool:{title:'改到「'+target+'」制作？'},options},requestId);
+      publish(chat,'permission',{id,tool:{title},options},requestId);
     });
-    turn.targetDecision=decision;
+    if(move)turn.targetDecision=decision;
+    for(const item of edits)outputDecisions.set(item.nodeId,decision);
     return decision;
   }
   async function executeCanvas(chat,binding,args,callId,res){
@@ -759,10 +766,6 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     });
     const turn=turns.get(chat.id);
     if(writes && turn.selection.detached)throw Error('这条消息没有附带画布，不能修改图层。');
-    if(writes && turn.priorTarget && canvasTargetKey(turn.priorTarget)!==canvasTargetKey(binding)){
-      if(await confirmWriteTarget(turn,res)!==true)throw Error('未获准在此页面修改。');
-      if(!turnActive(chat,binding.requestId)||res.destroyed)throw Error('操作已停止。');
-    }
     const expiresAt=Date.now()+45000;
     const operations=[];
     for (const operation of args.operations) {
@@ -791,22 +794,40 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         Array.isArray(op.fields) && op.fields.some(field=>AXIS_SIZING_FIELDS.includes(field)))) {
       throw Error('当前面板不支持分页或布局轴读取，整批未发送。请更新面板，或缩小检索范围并仅使用基础字段。');
     }
-    if(writes && (turn.checkingDelivery || turn.needsReadback)) {
-      throw Error('继续写入前请用 figma_delivery 的 verify（不带 links）核对已有成品。');
-    }
+    if(writes && turn.checkingDelivery)throw Error('正在读取原稿，未重复写入。');
     if(writes && turn.inspectBeforeWrite)throw Error('上次写入尚未核实，请先用 inspect 或 find 回读原页面，避免重复创建。');
     // The two transports assign different call IDs. A transport timeout must
     // not let the same mutation run concurrently on the recovery path.
     if(writes && [...canvasCalls.values()].some(call=>call.chat===chat && call.digest===digest)){
       throw Error('同一批写入还在等待画布回执。请先回读，不要重复提交。');
     }
-    const plan=pageDelivery(chat,binding);
-    if(writes && plan && invalidateDelivery(plan,operations)){
+    let write;
+    if(writes && (chat.delivery || chat.savedDeliveries ||
+      turn.priorTarget && canvasTargetKey(turn.priorTarget)!==canvasTargetKey(binding))){
+      turn.checkingDelivery=true;
+      const active=()=>{
+        if(res.destroyed || !turnActive(chat,binding.requestId) || Date.now()>=expiresAt || canvasRouteFor(binding).peer!==peer)
+          throw Error('页面已断开或操作已停止，未修改原稿。');
+      };
+      try {
+        write=await deliveryWrite(chat,binding,operations,turn.batchId,turn.checkedOutputs,{
+          active,read:operations=>executeCanvas(chat,binding,{operations,description:'查看原稿'},randomUUID(),res),
+        });
+        active();
+        if(!await confirmWriteTarget(turn,res,write.changed))throw Error('未获准修改，已保留现稿。');
+        active();
+        if(turn.inspectBeforeWrite)throw Error('上次写入结果未知，未再次修改。');
+      } finally {
+        turn.checkingDelivery=false;
+        store.save(chat);
+      }
+    }
+    for(const plan of write?.plans??[])if(invalidateDelivery(plan,operations,write.targets)){
       if(!publish(chat,'delivery',deliverySummary(plan),binding.requestId))throw Error(chat.limitError);
     }
     chat.toolReceipts[key]={requestId:binding.requestId,digest,state:'pending',peerConnectionId:peer.connectionId,expiresAt,operationCount:operations.length};store.save(chat);
     const owners=requestPeers.get(requestKey(chat.id,binding.requestId))||new Set();owners.add(peer);requestPeers.set(requestKey(chat.id,binding.requestId),owners);
-    if(!publish(chat,'canvas_started',{callId,description:args.description,binding,expiresAt,writes,batchId:plan?.startSeq??null},binding.requestId)){chat.toolReceipts[key].state='failed';store.save(chat);throw Error(chat.limitError);}
+    if(!publish(chat,'canvas_started',{callId,description:args.description,binding,expiresAt,writes,batchId:write?.plan?.startSeq??null},binding.requestId)){chat.toolReceipts[key].state='failed';store.save(chat);throw Error(chat.limitError);}
     return new Promise((resolve,reject)=>{
       // Include reconnect time and leave room to return the result within the MCP client's 60 s deadline.
       const timer=setTimeout(()=>loseCanvasCall(key,'画布回执超时，结果不确定。请先回读。'),expiresAt-Date.now()+12000);
@@ -1217,8 +1238,6 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
             if(turn.selection.detached && args.action!=='status')throw Error('未附带画布时只能查看已有作品。');
             if(turn.checkingDelivery || [...canvasCalls.values()].some(call=>call.chat===chat && call.writes))
               throw Error('请等待本批画布操作返回后再核验。');
-            if(turn.needsReadback && args.action==='verify' && args.links!==undefined)
-              throw Error('登记前请用 verify（不带 links）检查已有作品。');
             turn.checkingDelivery=true;
             try {
               const result=await trackDelivery(chat,binding,args,{
@@ -1226,13 +1245,11 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
                 read:operations=>executeCanvas(chat,binding,{operations,description:'核验画布成品'},randomUUID(),res),
                 save:plan=>{
                   checkActive();
-                  if(plan.items.some(item=>item.nodeId && item.state==='unverified'))turn.needsReadback=true;
-                  else if(chat.delivery?.startSeq!==plan.startSeq)turn.needsReadback=false;
                   selectDelivery(chat,plan);
                   if(!publish(chat,'delivery',deliverySummary(plan),requestId))throw Error(chat.limitError);
                 },
               });
-              if(args.action==='verify')turn.needsReadback=false;
+              if(args.action!=='status')turn.batchId=result.batchId;
               return result;
             } finally {turn.checkingDelivery=false;}
           },
@@ -1456,10 +1473,9 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         chat.requestId=body.requestId;chat.cancelRequested=false;chat.state='connecting';chat.requests[body.requestId]={state:'connecting',fingerprint};
         focusChat(chat.id);
         const priorTarget=chat.events.findLast(e=>e.kind==='canvas_started' && e.data.writes)?.data.binding ?? chat.delivery;
-        const needsReadback=!!pageDelivery(chat,selection)?.items.some(item=>item.nodeId);
         const unresolved=unresolvedCanvasWrites.get(canvasTargetKey(selection));
         const inspectBeforeWrite=unresolved && [...unresolved.values()].some(item=>item.chat===chat && stillUnresolved(item));
-        const turn={chat,requestId:body.requestId,prewarmEpoch,skillPackage,selection,panelId:panelId(body.panelId),runningTools:new Map(),priorTarget,needsReadback,inspectBeforeWrite};
+        const turn={chat,requestId:body.requestId,prewarmEpoch,skillPackage,selection,panelId:panelId(body.panelId),runningTools:new Map(),priorTarget,checkedOutputs:new WeakSet(),outputDecisions:new Map(),inspectBeforeWrite};
         trace('turn',body.requestId,{page:alias(canvasTargetKey(selection))});
         turns.set(chat.id,turn);
         const {nodes,...target}=selection;
