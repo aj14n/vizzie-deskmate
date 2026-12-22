@@ -30,8 +30,12 @@ export class DoubaoStore {
     fs.renameSync(file + '.tmp', file);
     this.chats.set(chat.id, chat);
   }
+  checkHistoryCapacity() {
+    if(this.chats.size>=500 && [...this.chats.values()].filter(chat=>chat.seq||chat.renamed||chat.title!=='新对话').length>=500)
+      throw Object.assign(Error('本机已保存 500 个对话，可以继续使用已有对话。'),{code:'history_full'});
+  }
   create(permissionMode) {
-    if (this.chats.size >= 500) throw Error('本机已存有 500 个对话，暂时无法新建。可以继续使用已有对话。');
+    this.checkHistoryCapacity();
     const chat = { id: randomUUID(), title: '新对话', state: 'idle', createdAt: Date.now(), updatedAt: Date.now(), events: [], seq: 0, requests: {} };
     if (permissionMode) chat.permissionMode = permissionMode;
     this.save(chat); return chat;

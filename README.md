@@ -53,7 +53,7 @@ npm run figma:dev
 2. 在豆包工作里点 **新工作任务**，粘贴并发送一次。按提示授权或扫码登录。豆包工作会安装本机连接器，插件会自动连接。
 3. 回到 Figma，选中一个图层，在**插件里**问「这个图层叫什么？宽高是多少？请勿修改画布。」对照右侧属性面板核对结果。
 
-**第一次编辑建议用测试文件。** 新对话可能默认「全部允许」，豆包工作可以直接修改画布。如果 **运行设置 → 权限管理** 中有「始终询问」，建议先选它。
+**第一次编辑建议用测试文件。** 新对话优先使用「始终询问」。已有对话保留原权限，可在 **运行设置 → 权限管理** 中更改。
 
 连接器在本机运行。豆包工作可能在线处理选区文字、图层属性、预览和附件，请只使用允许分享的内容。
 
@@ -116,7 +116,7 @@ In Figma Desktop, choose **Plugins → Development → Import plugin from manife
 2. In Doubao Work, click **新工作任务** (New task). Paste the instructions and send them once. Follow any permission or QR sign-in prompts. This installs the local connector that links Figma to Doubao Work.
 3. Once connected, select a layer in Figma. In the **plugin chat**, send “What’s the name, width, and height of this layer? Leave the canvas unchanged.” Compare the reply with Figma’s properties panel.
 
-**Try your first edit in a test file.** New chats may default to **全部允许** (Allow all), which lets Doubao Work edit the canvas directly. To review actions first, choose **运行设置 → 权限管理 → 始终询问** (Run settings → Permissions → Always ask) if available.
+**Try your first edit in a test file.** New chats use **始终询问** (Always ask) when available. Existing chats keep their permission settings. You can change them in **运行设置 → 权限管理** (Run settings → Permissions).
 
 The connector runs on your computer. Doubao Work may process selected text, layer properties, previews, and attachments online. Only share content you have permission to send.
 

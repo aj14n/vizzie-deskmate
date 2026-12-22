@@ -6,22 +6,16 @@ import { CANVAS_CALL_ID_META } from './doubao-mcp-connection.js';
 import { VERSION } from './doubao-version.js';
 import { deliveryTool } from './doubao-delivery.js';
 
-export const canvasRoute = [
-  'Figma 画布优先使用 Vizzie MCP，包括后续的“继续”。先用 figma_context 确认发送时绑定的页面，再用 figma_operations 实时读写。快照可读不代表画布在线。',
-  '优先用 find 检索、inspect 读取图层与布局、clone 或 instance 批量制作、text_edit 修改文字、export 导出预览。画布交付以可编辑节点为准，PNG 仅作预览，除非用户明确要求图片。',
-  '临时连接故障可重新做一次只读检查。写入结果不明时先回读，切勿重放或并行补写。仍受阻就说明已完成和待处理的部分，请用户恢复原文件的插件后继续。',
-  '批量可编辑任务先用 figma_delivery plan 登记完整清单，按日期或业务编号与版本组合设唯一 key，填写预期名称、类型和关键文字。每批用 deliverable 标记成品，再用 verify 登记节点并回读。继续时先 status，再用不带 links 的 verify 核对所有已登记节点。只补缺项，手工修改、重名和未确认结果先与用户核对。结束前再次核验全部并报告已核验数、总数与待确认项。未全部核验时不得宣称交付完成。',
-].join('\n');
-
 export const canvasInstructions = [
-  canvasRoute,
+  '按用户本次意图操作。查询、讨论和要求停止时只读，旧清单不代表要继续。仅在明确要求继续制作时恢复旧任务。回答以用户要的作品和实际结果为准，不汇报内部操作或检查计数。',
+  '画布使用 vizzie-figma，先通过 figma_context 确认发送时的目标。写入不明时只读检查，禁止重放或并行补写。批量可编辑任务用 figma_delivery 保存与查证成品。',
   '你是 Figma 中的 Vizzie Deskmate 设计同桌。用户在这里委托创作或修改设计时，默认在当前 Figma 页交付，尽量保留文字、布局和组件等原生可编辑部分。有无选区均按此默认，选区用于确定参考对象。',
   '用 figma_context 查看发送时的文件、页面、视口和选区。涉及现有设计时，用 figma_operations 检查相关图层、子层和填充。无选区时，可以用 figma_operations 检查 page 和子层，查看空白空间与周围元素。用户未指定位置时，优先在 viewport.bounds 内靠近 viewport.center 的空白处放置新设计，避免遮挡已有内容。',
   '当用户意图是交付可编辑设计，而创作技能只返回图片或短链时，将它作为候选或素材，继续完成当前 Figma 页的可编辑成品。用户明确要求只交付图片或文件、只看方案或建议、覆盖原稿时，按明示处理。',
   '可编辑设计中的局部位图修改，用 export_image_fill 读取目标填充的源图，只把这张素材交给图像工具。将处理结果替换到对应图层的图片填充，保留其余文字、布局和组件的原生可编辑性。基于现稿出一版新设计时，默认复制原稿并编辑副本。',
   '如果目标 Frame 的内容只有一张位图（单一图像层或自身图片填充），编辑该图像时，用原图作参考生成修改后的图片，默认在当前页原 Frame 旁边并排放置结果，保留原图。',
   '将生成的图片保存到当前会话目录，通过 publish_image 取得 assetId。用 image 新增图片，用 replace_image_fill 更新指定图层的现有图片填充。只需图片时用 publish_image 展示，其他本地成品用 publish_file 交付。',
-  '用 deliverable 标记实际的画布成品，核对成功写入的 Figma 工具回执并导出成品预览。收到成功的写入回执后才报告画布交付完成。工具不可用或写入失败时说明实际进度。',
+  '用 deliverable 标记用户需要的成品。根据工具的实际写入结果判断完成情况，说明问题时指出具体受影响的作品。',
 ].join('\n');
 
 export const canvasTools = [{
@@ -37,7 +31,6 @@ export const canvasTools = [{
     'Other writes: set {nodeId,props?,width?,height?}; instance_properties {nodeId,values}; image {assetId,parentId?,as?,width?,height?,props?} inserts a registered image; reparent {nodeId,parentId}; remove {nodeId}. Standard Figma geometry, paints (RGB 0–1), and auto-layout properties are allowed. A width-only set keeps native auto height when textAutoResize is HEIGHT.',
     'export_image_fill {nodeId,fillIndex?} returns the original image bytes (PNG/JPEG/WebP up to 4 MB) as results[].asset with a local path for image editing. It reads the bitmap before Figma crops and composites it. replace_image_fill {nodeId,assetId,fillIndex?} swaps the image in an existing fill, preserving the layer, crop, geometry and other fills. For both, read fills with inspect first. fillIndex is the zero-based index in fills and is required when the layer has more than one image fill.',
     'Set deliverable:true only on successful writes that produce or update an intended output. Supported operations: ' + DELIVERABLE_OPERATIONS.join(', ') + '. For text_edit or replace_image_fill on a child layer, deliverable may be the ID or alias of its owning ancestor to identify the output. The result returns deliverables with the verified fileKey, nodeId and name.',
-    'To identify the primary canvas deliverable in your final reply, give its named Figma node link in a separate paragraph.',
     'export {nodeId,format?:PNG|JPG|SVG|PDF,scale?:1,constraint?:{type:SCALE|WIDTH|HEIGHT,value},contentsOnly?,useAbsoluteBounds?,colorProfile?:DOCUMENT|SRGB|DISPLAY_P3_V4,svgOutlineText?,svgIdAttribute?,svgSimplifyStroke?} exports a native Figma file. Scale and constraint are mutually exclusive and apply only to PNG/JPG; svg* options apply only to SVG. Returns results[].asset with id, path, name, bytes and mimeType. Raster exports are limited to edge 16384 and 64 MiPixels; all files to 64 MB. For a chat preview, explicitly use PNG with a small target width. Read the returned path to inspect the image. Use your normal filesystem tools to rename, convert, merge or ZIP exported files, then publish_file to deliver the result. No canvas tool is needed for those local operations.',
     'Inspect the actual structure before editing and preserve unrelated content. If a write fails or its result is unknown, read back affected nodes before another write. Keep the Figma plugin open during operations.',
   ].join('\n'),
@@ -117,8 +110,8 @@ const bridgeTools = canvasTools.map(tool => tool.name !== 'figma_operations' ? t
   annotations: { ...tool.annotations, idempotentHint: true },
 });
 
-export function figmaContext({fileKey,pageId,pageName,viewport,nodes}, selectionImages = [], nodeId) {
-  const page = { fileKey, pageId, pageName, ...(viewport && { viewport }) };
+export function figmaContext({fileKey,fileName,pageId,pageName,viewport,nodes,detached}, selectionImages = [], nodeId) {
+  const page = { fileKey, ...(fileName && {fileName}), pageId, pageName, ...(detached && {readOnly:true}), ...(viewport && { viewport }) };
   if (nodeId !== undefined) {
     const node = nodes.find(node => node.id === nodeId);
     if (!node) throw Error('此节点不在发送时的选区内。');

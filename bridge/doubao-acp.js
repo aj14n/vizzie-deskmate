@@ -29,9 +29,9 @@ export async function discoverModels(binary = 'doubao') {
 
 /** A native ACP connection. Session history is restored by the CLI. */
 export class DoubaoACP extends EventEmitter {
-  constructor({ binary = 'doubao', cwd, model, effort, readTextFile = false, formElicitation = false, sessionSetupTimeoutMs = SESSION_SETUP_TIMEOUT_MS, spawnProcess = spawn } = {}) {
+  constructor({ binary = 'doubao', cwd, model, effort, recoveryLauncher, readTextFile = false, formElicitation = false, sessionSetupTimeoutMs = SESSION_SETUP_TIMEOUT_MS, spawnProcess = spawn } = {}) {
     super();
-    this.options = { binary, cwd, model, effort, readTextFile, formElicitation };
+    this.options = { binary, cwd, model, effort, recoveryLauncher, readTextFile, formElicitation };
     this.spawnProcess = spawnProcess;
     this.sessionSetupTimeoutMs = sessionSetupTimeoutMs;
     this.pending = new Map();
@@ -46,11 +46,12 @@ export class DoubaoACP extends EventEmitter {
     return this.ready;
   }
   async connect() {
-    const { binary, cwd, model, effort, readTextFile, formElicitation } = this.options;
+    const { binary, cwd, model, effort, recoveryLauncher, readTextFile, formElicitation } = this.options;
     const command=doubaoCommand(binary,['acp', 'serve', ...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : [])]);
     this.child = this.spawnProcess(command.file, command.args,
       { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32',
-        env: { ...process.env, DOUBAO_CLI_NO_UPDATE_CHECK: '1' } });
+        env: { ...process.env, DOUBAO_CLI_NO_UPDATE_CHECK: '1',
+        ...(recoveryLauncher ? { VIZZIE_FIGMA: recoveryLauncher, VIZZIE_NODE: process.execPath } : {}) } });
     this.child.stdin.on('error', error => this.fail(error));
     this.child.on('error', error => this.fail(error));
     this.child.on('exit', (code, signal) => this.fail(Error(`豆包 ACP 连接已结束 (${code ?? signal})。`)));
@@ -106,7 +107,7 @@ export class DoubaoACP extends EventEmitter {
   load(sessionId, cwd, mcpServers = []) { return this.request('session/load', { sessionId, cwd, mcpServers }, this.sessionSetupTimeoutMs); }
   configure(sessionId, configId, value) { return this.request('session/set_config_option', { sessionId, configId, value }); }
   prompt(sessionId, text, attachments = []) {
-    return this.request('session/prompt', { sessionId, prompt: text.trim() ? [{ type: 'text', text }, ...attachments] : attachments }, 0);
+    return this.request('session/prompt', { sessionId, prompt: text ? [{ type: 'text', text }, ...attachments] : attachments }, 0);
   }
   cancel(sessionId) { this.send({ method: 'session/cancel', params: { sessionId } }); }
   fail(error) {

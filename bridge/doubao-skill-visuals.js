@@ -98,6 +98,7 @@ export async function skillVisuals(directory, name, text, command) {
     else delete metadata[field];
   }
   return {
+    ...(Object.entries(header.metadata || {}).some(([k,v])=>k.endsWith('_role') && v==='support') ? {isSupport:true} : {}),
     scope: 'plugin', displayName: metadata.display_name || name,
     description: textField(header.description) || textField(command?.description), metadata, assets,
   };

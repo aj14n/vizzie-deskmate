@@ -44,3 +44,17 @@ test('history lists the latest reply outcome and sequence, including recovery af
   assert.deepEqual(row.latestOutcome, reply.outcome);
   assert.equal(reply.body[0].text, 'Partial reply');
 });
+
+test('empty draft IDs survive a restart without using conversation capacity', t => {
+  const root = mkdtempSync(join(tmpdir(), 'vd-drafts-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = new DoubaoStore(root, 'employee');
+  const drafts=Array.from({length:501},()=>store.create());
+  const restored=new DoubaoStore(root,'employee');
+  assert.deepEqual(restored.get(drafts.at(-1).id),drafts.at(-1));
+  assert.doesNotThrow(()=>restored.create());
+  for(const draft of drafts.slice(0,499))restored.get(draft.id).seq=1;
+  assert.doesNotThrow(()=>restored.checkHistoryCapacity());
+  restored.get(drafts[499].id).renamed=true;
+  assert.throws(()=>restored.create(),{code:'history_full'});
+});

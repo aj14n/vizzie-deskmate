@@ -844,3 +844,33 @@ test('paged reads keep the original page and include matching results beyond the
   assert.equal(r.host.currentPage,visible);
   assert.equal(visible.children.length,0);
 });
+
+test('independent batches on one page retain results and can be revisited without activation', async()=>{
+  const {trackDelivery,selectDelivery}=await import('../bridge/doubao-delivery.js');
+  const page={fileKey:'test',pageId:'1:1'};
+  let chat={events:[],seq:10};
+  const tracked=(args,target=page)=>trackDelivery(chat,target,args,{
+    active(){},
+    save(plan){selectDelivery(chat,plan);chat.seq++;},
+    read:async operations=>({...page,results:operations.map(op=>({
+      id:op.nodeId,type:'FRAME',name:'First',signature:'sig',native:true,editableText:true,
+    }))}),
+  });
+  const firstRequest={action:'plan',items:[{key:'a',type:'FRAME',name:'First'},{key:'b',type:'FRAME',name:'Next'}]};
+  const first=await tracked(firstRequest);
+  await tracked({action:'verify',links:[{key:'a',nodeId:'1:2',existing:true}]});
+  const second=await tracked({action:'plan',items:[{key:'a',type:'FRAME',name:'Second'}]});
+  assert.notEqual(first.batchId,second.batchId);
+  chat=JSON.parse(JSON.stringify(chat));
+  const before=structuredClone(chat);
+  const saved=await tracked({action:'status',batchId:first.batchId},{fileKey:'other',pageId:'1:1'});
+  assert.equal(saved.items[0].nodeId,'1:2');
+  assert.deepEqual(saved.summary,{total:2,verified:1,review:0,remaining:1});
+  assert.equal(saved.batches.length,2);
+  assert.equal((await tracked(firstRequest)).batchId,first.batchId);
+  await assert.rejects(tracked({action:'verify',batchId:first.batchId},{...page,pageId:'2:2'}),/原页面/);
+  assert.deepEqual(chat,before);
+  await tracked({action:'verify',batchId:first.batchId});
+  assert.equal(chat.delivery.startSeq,first.batchId);
+  assert.deepEqual((await tracked({action:'status',batchId:second.batchId})).items,second.items);
+});
