@@ -14,7 +14,7 @@ import { doubaoReplies, latestTurnOutcome } from '../bridge/doubao-reply.js';
 const source = fs.readFileSync(new URL('../src/components/DoubaoApp.svelte', import.meta.url), 'utf8').match(/<script lang="ts">([\s\S]*?)<\/script>/)[1];
 const ast = ts.createSourceFile('DoubaoApp.ts', source, ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS);
 const tested = [
-  'cancel', 'stopTurn', 'submit', 'snapshot', 'addFiles', 'remainingInputBytes', 'initialPermission', 'openChat', 'registerChatView', 'changePermissionMode', 'teamSkills', 'skillReady', 'canCheckReleases', 'checkReleases', 'pair', 'watchSetup', 'saveSetup', 'finishSetup',
+  'cancel', 'stopTurn', 'loadFiles', 'retryFiles', 'submit', 'snapshot', 'addFiles', 'remainingInputBytes', 'initialPermission', 'openChat', 'registerChatView', 'changePermissionMode', 'teamSkills', 'skillReady', 'canCheckReleases', 'checkReleases', 'pair', 'watchSetup', 'saveSetup', 'finishSetup',
   'hasInput', 'settleDraft', 'matchesDraft', 'findSubmission', 'disconnect', 'newChat', 'toggleSelection', 'watchMessages', 'trackScroll', 'permissionOptionLabel', 'togglePanel', 'applyPanelState', 'native', 'permission', 'connectEvents', 'receive', 'rememberEvents',
   'boundRecovery', 'recoverUpdate', 'copyUpdateHelp',
   'setLocalIssue', 'reachedVersion', 'clearVerifiedRecovery', 'decodeUpdate', 'noteUpdateDelay', 'readConnectorUpdate', 'scheduleConnectorUpdate', 'updateConnector', 'migrateLegacy', 'useMigrationHelper', 'validateCapabilities', 'recordInstalled',
@@ -1772,7 +1772,7 @@ test('a slow install keeps polling without prompting another installation', asyn
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let grant, paired;
   const { context } = view({
-    setup: { verifier:'a'.repeat(64), expiresAt:Date.now()+1800000 }, token:'', base:'http://localhost:4322',
+    connection:'unpaired', setup: { verifier:'a'.repeat(64), expiresAt:Date.now()+1800000 }, token:'', base:'http://localhost:4322',
     validSetup:()=>true, claimSetup:async()=>grant,
   });
   context.pair = async value => { paired = value; };
@@ -1780,8 +1780,10 @@ test('a slow install keeps polling without prompting another installation', asyn
   await settled();
   t.mock.timers.tick(60000);
   await settled();
-  assert.match(context.setupHint,/查看安装进度/);
-  assert.doesNotMatch(context.setupHint,/重试/);
+  assert.equal(context.setup.verifier,'a'.repeat(64));
+  assert.equal(context.token,'');
+  assert.equal(context.error,'');
+  assert.equal(vm.runInContext(updateGuards.get('miniState'), context),'idle');
   grant='b'.repeat(64);
   t.mock.timers.tick(2000);
   await settled();
@@ -2400,4 +2402,58 @@ test('a full history takes the user to existing conversations and preserves the 
   await panel.submit();
   assert.equal(panel.drawer,true);
   assert.equal(panel.drafts.A.prompt,'task');
+});
+
+test('a failed file lookup retries once, then a direct retry restores the original files', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const calls = [], files = {request:[{name:'example.txt'}]};
+  const {context:panel} = view({
+    filesThrough:'request', fileRetry:0,
+    api:async (route, body)=>{
+      assert.equal(body, undefined);
+      calls.push(route);
+      if (calls.length===1) throw Object.assign(Error('network'), {network:true});
+      if (calls.length===2) throw Object.assign(Error('temporary'), {status:503});
+      return files;
+    },
+  });
+  const stop = panel.loadFiles();
+  await settled();
+  assert.equal(panel.fileIndexFailed,false);
+  t.mock.timers.tick(800);
+  await settled();
+  t.mock.timers.tick(5000);
+  await settled();
+  assert.equal(panel.fileIndexFailed,true);
+  assert.deepEqual(calls,['/chats/A/files','/chats/A/files']);
+  stop();
+  panel.retryFiles();
+  assert.equal(panel.fileRetry,1);
+  t.after(panel.loadFiles());
+  await settled();
+  assert.equal(panel.fileIndexFailed,false);
+  assert.equal(panel.fileIndex.files,files);
+  assert.equal(vm.runInContext(updateGuards.get('fileIndexReady'),panel),true);
+});
+
+test('late file responses cannot replace results from another chat or account', async () => {
+  const files = {second:[{name:'current.txt'}]};
+  let resolve;
+  const {context:panel} = view({
+    filesThrough:'first', fileRetry:0,
+    api:route=>route==='/chats/A/files' ? new Promise(done=>{resolve=done;}) : files,
+  });
+  const leave = panel.loadFiles();
+  leave();
+  panel.chatId = 'B';
+  panel.filesThrough = 'second';
+  panel.token = 'next';
+  const stop = panel.loadFiles();
+  await settled();
+  resolve({first:[]});
+  await settled();
+  assert.equal(panel.fileIndex.files,files);
+  assert.equal(panel.fileIndex.token,'next');
+  assert.equal(panel.fileIndex.chatId,'B');
+  stop();
 });
