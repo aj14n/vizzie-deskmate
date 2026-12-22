@@ -27,12 +27,43 @@ export function doubaoToolLabel(tool, fallback = '工具操作') {
 }
 
 const canvasActions = new Map(Object.entries({
-  inspect: '查看图层', find: '查找图层', text_ranges: '读取文字', fonts: '查看字体',
-  main_component: '查看主组件', export: '导出设计', export_image_fill: '读取图片',
-  create: '创建图层', set: '修改图层', image: '放入图片', clone: '复制图层',
-  text_edit: '修改文字', reparent: '移动图层', remove: '删除图层', replace_image_fill: '替换图片',
-  instance: '创建实例', instance_properties: '修改实例', component_from_node: '创建组件',
+  inspect: ['查看图层', '查看@'], find: ['查找图层', '在@中查找图层'],
+  text_ranges: ['读取文字', '读取@的文字'], fonts: ['查看字体'],
+  main_component: ['查看主组件', '查看@的主组件'], export: ['导出设计', '导出@'],
+  export_image_fill: ['读取图片', '读取@的图片'], create: ['创建图层'],
+  set: ['修改图层', '修改@'], image: ['放入图片'], clone: ['复制图层', '复制@'],
+  text_edit: ['修改文字', '修改@的文字'], reparent: ['移动图层', '移动@'], remove: ['删除图层', '删除@'],
+  replace_image_fill: ['替换图片', '替换@的图片'], instance: ['创建实例', '用@创建实例'],
+  instance_properties: ['修改实例', '修改@的实例属性'], component_from_node: ['创建组件', '把@转为组件'],
 }));
+
+// Descriptions come from tools. Keep commands, internal references and recovery instructions out of summaries.
+function canvasDescription(value) {
+  const description = typeof value === 'string' ? value.trim().replace(/[。.]$/, '') : '';
+  if (!description || description.length > 64 || /[\r\n_{}\x60=|<>/\\$]|\d[:：]\d|--/.test(description)
+    || /\b(?:mcp|acp|nodeId|callId|bash|shell|python|inspect|verify|retry)\b/i.test(description)
+    || /回读|核对|核验|重试|重放|请|操作 Figma 画布|^操作画布$/.test(description)) return '';
+  return description;
+}
+
+function canvasPermission(operations, selection, description) {
+  const nodes = new Map(selection?.nodes?.map(node => [node.id, node.name]));
+  const actions = new Set();
+  for (const operation of operations) {
+    const [action, named] = canvasActions.get(operation?.op) || ['操作画布'];
+    const id = operation?.nodeId;
+    const name = id && nodes.get(id);
+    if (named && typeof name === 'string' && name.trim() && name.trim() !== id) {
+      actions.add(named.replace('@', () => '「' + name.trim() + '」'));
+    } else if (operations.length === 1 && (description.startsWith(action.slice(0, 2))
+      || operation?.op === 'text_edit' && /^(更改|更新|改写|调整)/.test(description))) {
+      actions.add(description);
+    } else {
+      actions.add(action);
+    }
+  }
+  return [...actions].join('、');
+}
 
 // Describe known requests from the actual arguments. A command's title cannot attest to its effects.
 export function permissionSummary(tool, selection) {
@@ -42,9 +73,9 @@ export function permissionSummary(tool, selection) {
     return { text: '在本机运行命令', detail: tool?.description || input?.description || detail, command: input?.command };
   }
   if (text === '操作 Figma 画布' && Array.isArray(input?.operations) && input.operations.length) {
-    const actions = new Set(input.operations.map(op => canvasActions.get(op?.op) || '操作画布'));
+    const description = canvasDescription(tool.description) || canvasDescription(input.description) || canvasDescription(detail);
     const scope = [selection?.fileName, selection?.pageName].filter(Boolean).join(' / ');
-    return { text: [...actions].join('、'), detail: [scope, input.description || detail].filter(Boolean).join(' · ') };
+    return { text: canvasPermission(input.operations, selection, description), detail: scope };
   }
   const path = input?.path || input?.file_path;
   return { text, detail: typeof path === 'string' ? path.split(/[\\/]/).at(-1) : detail || tool?.description };
@@ -175,7 +206,7 @@ function insertCanvasCall(turn, data, seq) {
     : activeTools[0];
   if (ownStep) turn.steps.push(step);
   const { fileKey, pageId } = binding;
-  turn.calls.set(data.callId, { fileKey, pageId, writes: data.writes === true, seq, step, ownStep });
+  turn.calls.set(data.callId, { fileKey, pageId, writes: data.writes === true, description: canvasDescription(data.description), seq, step, ownStep });
   turn.promptActivity = true;
   turn.lastStart = turn.lastWork = seq;
 }
@@ -384,10 +415,12 @@ function presentTurn(turn, files) {
   const { requestId, done, headers, notices, steps, calls, lastWork } = turn;
   const outcome = turnOutcome(turn);
   const body = [], filesToCheck = [], inlineTargets = [], images = new Map(), deliverables = new Map();
+  const uncertain = new Set();
   const byAsset = new Map();
   const imagePaths = new Set(), imageNames = new Set();
   for (const call of calls.values()) {
     if (call.writes) {
+      if (!call.result) uncertain.add(call.description);
       for (const item of Array.isArray(call.result?.deliverables) ? call.result.deliverables : []) {
         if (item?.fileKey === call.fileKey && typeof item.nodeId === 'string' && item.nodeId && typeof item.name === 'string') {
           deliverables.set(nodeKey(item), item);
@@ -493,6 +526,7 @@ function presentTurn(turn, files) {
   }
   return {
     requestId, done, outcome, headers, notices, body, steps: history, current, permissions,
+    uncertainWork: uncertain.has('') ? '' : canvasDescription([...uncertain].join('、')),
     delivery:turn.delivery,
     sentAt: turn.sentAt, finishedAt: turn.finishedAt,
     questions: [...turn.questions.values()],

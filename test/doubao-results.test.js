@@ -31,7 +31,7 @@ const layer = { fileKey: page.fileKey, nodeId: '2:3', name: 'Poster' };
 function transcript(user = { text: 'Design', selection: page }) {
   const events = [], requestId = randomUUID();
   const add = (kind, data) => events.push({ kind, data, seq: events.length + 1, requestId });
-  const start = (callId, writes = true) => add('canvas_started', { callId, writes, binding: { requestId, ...page } });
+  const start = (callId, writes = true, description) => add('canvas_started', { callId, writes, description, binding: { requestId, ...page } });
   const finish = (callId, output) => add('canvas_finished', { callId, state: output ? 'done' : 'unknown',
     result: output && { ...page, ...output } });
   const end = (state = 'done') => add('finished', { state, stopReason: state === 'done' ? 'end_turn' : state });
@@ -104,6 +104,31 @@ test('a standalone link remains copyable and its actual export preview is visibl
   assert.match(html, /<figure/);
   assert.doesNotMatch(html, /<details|missing_reply|放入并定位/);
   assert.deepEqual(doubaoReplies(t.events, 'done')[0].links, [href]);
+});
+
+test('uncertain writes name only the affected operation until the original result arrives', () => {
+  const t = transcript();
+  t.start('saved', true, '创建封面');
+  t.finish('saved', { deliverables: [layer] });
+  t.start('read', false, '读取边框');
+  t.finish('read');
+  t.start('pending', true, '调整主标题');
+  t.finish('pending');
+  t.end();
+  const html = t.view();
+  assert.match(html, /调整主标题的结果暂时无法确认/);
+  assert.doesNotMatch(html, /其余画布改动|创建封面|读取边框/);
+  t.add('canvas_finished', { callId: 'pending', state: 'done', reconciled: true, result: page });
+  assert.doesNotMatch(t.view(), /暂时无法确认/);
+
+  for (const description of ['figma_operations text_edit nodeId=1:2', '请回读画布再核对', 'python run.py']) {
+    const unknown = transcript();
+    unknown.start('write', true, description);
+    unknown.finish('write');
+    unknown.end('cancelled');
+    assert.match(unknown.view(), /暂时无法确认画布/);
+    assert.ok(!unknown.view().includes(description));
+  }
 });
 
 test('published images appear on arrival exactly once, without requiring a closing message', () => {
@@ -241,6 +266,26 @@ test('permissions distinguish reads from removals and preserve commands without 
   assert.deepEqual(summary([{ op: 'inspect' }, { op: 'remove' }]), { text: '查看图层、删除图层', detail: 'Campaign / Launch' });
   const command = 'example-tool --input demo.txt';
   assert.equal(permissionSummary({ title: 'Bash', rawInput: { command } }).command, command);
+});
+
+test('canvas permissions identify the exact layer, keeping descriptions only when consistent with the operation', () => {
+  const selection = { ...page, nodes: [{ id: '1:2', name: '主标题' }, { id: '2:3', name: '副标题' }] };
+  const tool = { title: 'figma_operations', description: '更改标题', rawInput: { operations: [{ op: 'text_edit', nodeId: '1:2' }] } };
+  assert.deepEqual(permissionSummary(tool, selection), { text: '修改「主标题」的文字', detail: 'Campaign / Launch' });
+  const t = transcript({ text: '改字', selection });
+  t.add('permission', { id: 'title', tool, options: [] });
+  const html = t.view();
+  assert.match(html, /修改「主标题」的文字/);
+  assert.doesNotMatch(html, /更改标题/);
+  assert.match(html, /<details>[\s\S]*1:2[\s\S]*<\/details>/);
+  assert.deepEqual(permissionSummary(tool, page), { text: '更改标题', detail: 'Campaign / Launch' });
+  const remove = { op: 'remove', nodeId: '2:3' };
+  const deletion = { ...tool, rawInput: { operations: [remove] } };
+  assert.equal(permissionSummary(deletion, selection).text, '删除「副标题」');
+  assert.equal(permissionSummary(deletion, page).text, '删除图层');
+  const batch = { ...tool, rawInput: { operations: [...tool.rawInput.operations, remove] } };
+  assert.equal(permissionSummary(batch, selection).text, '修改「主标题」的文字、删除「副标题」');
+  assert.equal(permissionSummary({ ...tool, description: '修改文字 1:2' }, page).text, '修改文字');
 });
 
 test('stopping withdraws pending prompts without hiding earlier answers or decisions', () => {
