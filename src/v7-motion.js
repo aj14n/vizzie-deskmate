@@ -552,7 +552,6 @@ const miniStates = {
   running: ['正在处理', '#d4ff3f', ['a987ff', '74c3fc', 'a0f8db', 'd4ff5a', 'ffffdc']],
   waiting_permission: ['等待授权', '#ffcb7a', ['d37863', 'ffa655', 'ffdb77', 'fff1b8']],
   waiting_input: ['等待回答', '#ffcf87', ['d78aea', 'ffa58e', 'ffcd7d', 'ffefc0']],
-  done: ['任务完成', '#72edb5', ['38bece', '63e8bc', 'b2f88b', 'ecffaf']],
   failed: ['处理失败', '#ff8783', ['d44d86', 'ff6d7a', 'ff9081', 'ffd1ad']],
   interrupted: ['连接中断', '#c3b3ff', ['7370cb', '9e94ff', 'bec3ff', 'b1e2ff']],
 };
@@ -1206,8 +1205,6 @@ export function createMotion(panel, sky, miniCanvas) {
           mask.arc(x, -1, 2.15, 0, tau);
           mask.fill();
         }
-      } else if (mode === 'done') {
-        path('M-16 -1 L-6 10 L16 -11', 6.6);
       } else if (mode === 'failed') {
         path('M-11 -11 L11 11 M-11 11 L11 -11', 6.6);
       } else {
@@ -1302,8 +1299,6 @@ export function createMotion(panel, sky, miniCanvas) {
           y -= 2 * pulse;
           light = 0.15 + 0.36 * pulse;
         }
-      } else if (mode === 'done') {
-        light = 0.5 * exp(-((x + 35 - 42 * cycle) ** 2) / 28);
       } else if (mode === 'failed') {
         x += shake;
         light = 0.32 * exp(-((hypot(x, y) + 7 - 17 * cycle) ** 2) / 16);

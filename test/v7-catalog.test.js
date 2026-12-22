@@ -14,6 +14,9 @@ test('quick start shows examples until there are visible, usable plugin skills',
   const unavailable = [{ ...item, ready: false }, { ...item, visibility: 'hidden' }, { ...item, scope: 'other' }];
   assert.deepEqual(featuredSkills([]), []);
   assert.deepEqual(featuredSkills(unavailable), []);
+  const [helper] = panelSkills([{...item, name: 'test-helper', visibility:'featured', isSupport:true}]);
+  assert.equal(helper.isSupport, true);
+  assert.deepEqual(featuredSkills([{...helper, ready:true}]), []);
   const featured = { ...item, visibility: 'featured', order: 9 };
   const sorted = [1, 2, 3, 4].map(order => ({...item, order}));
   assert.deepEqual(featuredSkills([...unavailable, ...sorted.slice().reverse(), featured]), [featured, ...sorted.slice(0, 3)]);

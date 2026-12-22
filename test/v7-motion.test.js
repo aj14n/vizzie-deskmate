@@ -18,18 +18,18 @@ test('the pixel icon stays stable across renames and contains only generated gly
   assert.doesNotMatch(pixel({ name: '<script>alert(1)</script>' }), /script/i);
 });
 
-test('the compact window maps seven distinct visuals and reuses idle for stopped tasks', () => {
+test('the compact window returns to idle without declaring completed work', () => {
   for (const [mode, label, color] of [
     ['idle', 'Vizzie', '#d4ff3f'],
     ['running', '正在处理', '#d4ff3f'],
     ['waiting_permission', '等待授权', '#ffcb7a'],
     ['waiting_input', '等待回答', '#ffcf87'],
-    ['done', '任务完成', '#72edb5'],
     ['failed', '处理失败', '#ff8783'],
     ['interrupted', '连接中断', '#c3b3ff'],
   ]) {
     assert.deepEqual(miniStatus(mode), { mode, label, color });
   }
+  assert.deepEqual(miniStatus('done'), miniStatus('idle'));
   assert.deepEqual(miniStatus('cancelled'), { ...miniStatus('idle'), label: '已停止' });
   assert.deepEqual(miniStatus(undefined), miniStatus('idle'));
 });

@@ -12,7 +12,7 @@ function packagedImage(assets, path, artwork = false) {
 }
 
 export function featuredSkills(skills) {
-  return skills.filter(s => s.ready && s.scope === 'plugin' && s.visibility !== 'hidden')
+  return skills.filter(s => s.ready && !s.isSupport && s.scope === 'plugin' && s.visibility !== 'hidden')
     .sort((a, b) => Number(b.visibility === 'featured') - Number(a.visibility === 'featured') || a.order - b.order)
     .slice(0, 4);
 }
@@ -28,7 +28,7 @@ export function panelSkills(records = []) {
     const order = meta.vd_order ?? row.order;
     const visibility = meta.vd_visibility || row.visibility;
     result.set(name, {
-      name, seed: skillSeed(name),
+      name, seed: skillSeed(name), isSupport: row.isSupport === true,
       icon: packagedImage(row.assets, meta.vd_icon),
       artwork: packagedImage(row.assets, meta.vd_artwork, true),
       displayName: textField(meta.display_name) || textField(row.displayName) || name,

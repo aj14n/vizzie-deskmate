@@ -1,6 +1,7 @@
 import { executeOperations } from './doubao-operations';
 import { CANVAS_PROTOCOL, MAX_TEXT_LENGTH, MAX_INPUT_BYTES, EXPORT_CHUNK_BYTES } from '../bridge/doubao-operation-contract.js';
 const DOUBAO_STORAGE = 'vizzie_doubao_connection_v1';
+const RECENT = figma.fileKey && DOUBAO_STORAGE + '/recent/' + figma.fileKey;
 const FAVORITES = 'vizzie_doubao_favorites_v1';
 const PANEL_SIZE = { width: 400, height: 680 };
 const STATUS_SIZE = { width: 200, height: 38 };
@@ -31,10 +32,10 @@ function setPanelMinimized(next: boolean) {
   }
 }
 
-async function selection(includePreview = false, previewBudget = MAX_INPUT_BYTES) {
+async function selection(includePreview = false, previewBudget = MAX_INPUT_BYTES, detached = false) {
   const page = figma.currentPage;
   // A page deep link can expose a PageNode in selection at runtime.
-  const selected = (page.selection as readonly BaseNode[]).filter((node): node is SceneNode =>
+  const selected = detached ? [] : (page.selection as readonly BaseNode[]).filter((node): node is SceneNode =>
     node.type !== 'PAGE' && node.type !== 'DOCUMENT');
   if (includePreview && selected.length > 12) {
     throw Error('消息未发送：最多可附带 12 个图层。请缩小选区后重试。');
@@ -44,6 +45,7 @@ async function selection(includePreview = false, previewBudget = MAX_INPUT_BYTES
     ...(includePreview && figma.viewport?.center && { viewport: {
       center: figma.viewport.center, bounds: figma.viewport.bounds, zoom: figma.viewport.zoom,
     } }),
+    ...(detached && { detached: true }),
     total: selected.length,
     nodes: (await Promise.all(nodes.map(async (node, index) => {
       let preview: Uint8Array | undefined;
@@ -252,6 +254,10 @@ figma.ui.onmessage = async (message: any) => {
       await lookupCanvasReceipt(message);
     } else if (message.type === 'init') {
       const config = await figma.clientStorage.getAsync(DOUBAO_STORAGE);
+      if (config?.token && RECENT) {
+        // The connector validates that the id belongs to the current account.
+        config.chatId = await figma.clientStorage.getAsync(RECENT).catch(() => '') || '';
+      }
       figma.ui.postMessage({ type: 'init', requestId: message.requestId, protocol:CANVAS_PROTOCOL,pagedReads:1,receiptLookup:1,config: config || {}, favorites: await figma.clientStorage.getAsync(FAVORITES).catch(() => []) || [], selection: await selection() });
     } else if (message.type === 'save-favorites') {
       if (!Array.isArray(message.names) || !message.names.every((name: unknown) => typeof name === 'string')) return;
@@ -263,14 +269,16 @@ figma.ui.onmessage = async (message: any) => {
       if (setup && (token || !/^[a-f0-9]{64}$/.test(setup.verifier) || !Number.isSafeInteger(setup.expiresAt))) {
         throw Error('准备请求无效。');
       }
-      await figma.clientStorage.setAsync(DOUBAO_STORAGE, { token, chatId: String(message.chatId || ''), ...(setup ? { setup } : {}) });
+      const chatId = String(message.chatId || '');
+      await figma.clientStorage.setAsync(DOUBAO_STORAGE, { token, ...(RECENT ? {} : { chatId }), ...(setup ? { setup } : {}) });
+      if (RECENT && token && chatId) await figma.clientStorage.setAsync(RECENT, chatId).catch(() => {});
       figma.ui.postMessage({ type: 'config-saved' });
     } else if (message.type === 'close-plugin') {
       figma.closePlugin();
       return;
     } else if (message.type === 'snapshot') {
       const page = figma.currentPage;
-      const captured = await selection(true, message.previewBudget);
+      const captured = await selection(true, message.previewBudget, message.detached === true);
       if (isCallId(message.chatId) && isCallId(message.requestId)) {
         sentPages.set(message.chatId, { requestId: message.requestId, page });
       }
@@ -283,7 +291,12 @@ figma.ui.onmessage = async (message: any) => {
         figma.ui.postMessage({ type: 'panel-state', minimized, error: '无法调整插件窗口，请重试。' });
       }
     } else if (message.type === 'open-node') {
-      if (message.fileKey !== figma.fileKey) throw Error('结果在另一个 Figma 文件中。请在该文件中打开设计同桌插件后重试。');
+      if (message.fileKey !== figma.fileKey) {
+        if (typeof message.fileKey !== 'string' || !/^[\w-]{1,160}$/.test(message.fileKey)
+          || typeof message.nodeId !== 'string' || !/^I?\d+:\d+(?:;I?\d+:\d+)*$/.test(message.nodeId)) throw Error('找不到原文件中的图层。');
+        figma.openExternal('https://www.figma.com/design/' + message.fileKey + '?node-id=' + encodeURIComponent(message.nodeId));
+        return;
+      }
       const node = await figma.getNodeByIdAsync(String(message.nodeId || '')).catch(() => null);
       if (!node || node.removed || node.type === 'DOCUMENT') throw Error('找不到这个图层或页面，可能已删除或无法访问。');
       await locateNode(node);
