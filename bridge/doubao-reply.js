@@ -527,6 +527,17 @@ function presentTurn(turn, files) {
   steps.sort((a, b) => a.seq - b.seq);
   const permissions = done ? [] : [...turn.permissions.values()].filter(step => !step.resolution);
   const history = steps.filter(step => !permissions.includes(step));
+  // Preserve the last contiguous group of received messages on failure. Earlier
+  // progress stays in the history and none of this constitutes a completed reply.
+  let interruptedText;
+  if (['failed', 'interrupted'].includes(turn.terminalState) && outcome.reply === 'missing_reply' && !body.length) {
+    const end = history.findLastIndex(step => step.role === 'progress');
+    if (end >= 0) {
+      let first = end;
+      while (first && history[first - 1].role === 'progress') first--;
+      interruptedText = history.slice(first, end + 1).map(step => step.text).join('\n\n');
+    }
+  }
   const current = done ? undefined : history.filter(step =>
     step.role === 'tool' && runningToolStates.has(step.status) || step.role === 'progress' && step.updated > lastWork
   ).sort((a, b) => b.updated - a.updated)[0];
@@ -559,7 +570,7 @@ function presentTurn(turn, files) {
     return file ? { ...asset, name: file.name, fallback: requestId + '/' + file.id } : asset;
   }
   return {
-    requestId, done, outcome, headers, notices, body, steps: history, current, permissions,
+    requestId, done, outcome, headers, notices, body, steps: history, current, permissions, interruptedText,
     uncertainWork: uncertain.has('') ? '' : canvasDescription([...uncertain].join('、')),
     delivery:turn.delivery,
     sentAt: turn.sentAt, finishedAt: turn.finishedAt,

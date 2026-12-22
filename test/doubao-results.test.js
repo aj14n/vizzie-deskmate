@@ -261,6 +261,34 @@ test('prior assistant text remains readable if a trailing read fails', () => {
   assert.deepEqual(doubaoReplies(t.events, 'done')[0].body, []);
 });
 
+test('a failed or disconnected turn keeps the last group of messages without declaring a final answer', () => {
+  for (const state of ['failed', 'interrupted', 'done']) {
+    const t = transcript();
+    t.text('早先的进度。');
+    t.start('read', false);
+    t.finish('read', {});
+    for (const text of ['第一个建议。', '第二个建议。', '另一个说明。']) {
+      t.add('native', { sessionUpdate: 'agent_message_chunk', messageId: randomUUID(), content: { type: 'text', text } });
+    }
+    t.start('lost', false);
+    t.finish('lost');
+    t.end(state);
+    const [reply] = doubaoReplies(t.events, state);
+    const html = t.view();
+    assert.equal(reply.outcome.reply, 'missing_reply');
+    assert.deepEqual(reply.body, []);
+    assert.doesNotMatch(html, /早先的进度/);
+    if (state === 'done') {
+      assert.equal(reply.interruptedText, undefined);
+      assert.doesNotMatch(html, /复制回复内容/);
+    } else {
+      assert.equal(reply.interruptedText, '第一个建议。\n\n第二个建议。\n\n另一个说明。');
+      assert.match(html, /第一个建议。.*第二个建议。.*另一个说明。/s);
+      assert.match(html, /复制回复内容/);
+    }
+  }
+});
+
 test('all published files can be retrieved, missing historical artifacts retain names only', async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'vd-reply-'));
   t.after(() => rm(root, { recursive: true, force: true }));
