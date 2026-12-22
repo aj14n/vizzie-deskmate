@@ -9,9 +9,9 @@ function unsettled(team) {
       team.status === 'unavailable' && (!team.issue || team.issue === 'syncing'));
 }
 
-// Only the explicit sync action may start a prompt. The CLI can persist enterprise
+// Only an explicitly approved compatibility retry may start a prompt. The CLI can persist enterprise
 // records several seconds after session/new, independently of its text response.
-export async function syncTeamSkills({ client, cwd, readTeam, checkAccount, signal, wait = delay }) {
+export async function syncTeamSkills({ client, cwd, readTeam, checkAccount, signal, allowGreeting = false, wait = delay }) {
   let activeSession, disconnected = false, closing;
   function close() {
     if (closing) return closing;
@@ -47,6 +47,7 @@ export async function syncTeamSkills({ client, cwd, readTeam, checkAccount, sign
     if (disconnected) throw Error('同步会话已断开。');
     // A download may briefly disappear while the CLI replaces its files.
     if (!sawInstall && team.status === 'missing') {
+      if (!allowGreeting) return {canRetryTeamSync:true};
       activeSession = session.sessionId;
       client.prompt(activeSession, '你好').then(
         () => { activeSession = undefined; },

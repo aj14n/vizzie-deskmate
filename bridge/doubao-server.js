@@ -7,10 +7,10 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { DoubaoACP, discoverModels, defaultModel } from './doubao-acp.js';
 import { DoubaoStore, validId } from './doubao-store.js';
-import { deliverySummary, invalidateDelivery, resumeDelivery, targetConflict, trackDelivery } from './doubao-delivery.js';
+import { deliverySummary, invalidateDelivery, pageDelivery, selectDelivery, trackDelivery } from './doubao-delivery.js';
 import { previewDirectory, syncNativeConfig } from './doubao-native-release.js';
 import { account, discoverTeamPackage, doubaoDataRoot, nativeSessionForWorkspace } from './doubao-discovery.js';
-import { canvasInstructions, canvasRoute, figmaContext, handleMcp } from './doubao-mcp.js';
+import { canvasInstructions, figmaContext, handleMcp } from './doubao-mcp.js';
 import { mcpConfigFile } from './doubao-mcp-connection.js';
 import { VERSION } from './doubao-version.js';
 import { openUpdateDesktop } from './doubao-update-desktop.js';
@@ -44,13 +44,15 @@ const receiptLookupTimeoutMs = 5000;
 const canvasTargetKey = ({fileKey,pageId}) => JSON.stringify([fileKey,pageId]);
 const mcpStdio = fileURLToPath(new URL('./doubao-mcp-stdio.js', import.meta.url));
 const mcpBash = fileURLToPath(new URL('./doubao-mcp-client.js', import.meta.url));
-const workspaceInstructions = [
+export const workspaceInstructions = [
   '# Vizzie Deskmate 设计同桌', canvasInstructions,
-  '团队图像脚本所需 Python 可用 local_runtime 查询。', '',
+  '用户选定的技能以本轮资源链接中的已验证 SKILL.md 为入口。只读取该技能并相对它解析依赖，读取失败时停止，禁止使用同名副本。只将附件作为用户资料。团队图像脚本所需 Python 可用 local_runtime 查询。',
+  '仅在原生工具不可用时，可用环境变量 VIZZIE_NODE 指定的运行时执行 VIZZIE_FIGMA 入口。传入 list 查看工具，传入 call TOOL 并从标准输入读取 JSON 参数。先只读检查，禁止重复提交。', '',
 ].join('\n\n');
 
 // Recognize only exact copies of earlier managed files.
 const previousWorkspaceInstructionDigests = new Map([
+  [3220, '9e5830039026200b37db182ee7d508d73880e373ca6b6c4e71b16c4c3b79fff2'],
   [3248, '782ae57ad9756f71567c386b3f46bf1dffb606da09a60884fdafdeb0d5d23d5c'],
   [2060, '05d23be42d1fbe8efcf11001c7af5454b63c1af362e311d417b43d44f601b918'],
   [378, '9c413d37d97b1bb4727247136428cd068fb05910064f1d3b6d02ac75f9d69a7e'],
@@ -93,7 +95,9 @@ export function validateTurn(body) {
   if (!body.selection || !body.selection.fileKey || !body.selection.pageId || !Array.isArray(body.selection.nodes)) throw Error('未能读取当前 Figma 页面，请在设计文件中重新打开插件。');
   if(body.selection.nodes.length>12||body.selection.total>12)throw Error('最多可选 12 个图层。请减少选中的图层再发送。');
   if(body.selection.total!==undefined&&(!Number.isSafeInteger(body.selection.total)||body.selection.total!==body.selection.nodes.length))throw Error('未能读取完整选区，请重新选择图层再发送。');
-  const selection={fileKey:short(body.selection.fileKey,160),pageId:short(body.selection.pageId,120),pageName:short(body.selection.pageName,200),
+  const selection={fileKey:short(body.selection.fileKey,160),
+    ...(body.selection.fileName ? {fileName:short(body.selection.fileName,300)} : {}),
+    ...(body.selection.detached===true ? {detached:true} : {}),pageId:short(body.selection.pageId,120),pageName:short(body.selection.pageName,200),
     nodes:body.selection.nodes.map(n=>({id:short(n.id,120),name:short(n.name,300),type:short(n.type,60),width:n.width,height:n.height,x:n.x,y:n.y,...(typeof n.text==='string'?{text:n.text.slice(0,MAX_TEXT_LENGTH),textTruncated:n.textTruncated===true||n.text.length>MAX_TEXT_LENGTH}:{})}))};
   if (body.selection.viewport !== undefined) {
     const { center, bounds, zoom } = body.selection.viewport ?? {};
@@ -106,51 +110,23 @@ export function validateTurn(body) {
   if(body.attachments&&(!Array.isArray(body.attachments)||body.attachments.length>8))throw Error('每轮最多 8 个附件。');
   return selection;
 }
-export function makeTurnPrompt(body, skill, nativeSkillFile) {
-  // Bare slash commands can resolve to an older personal copy of the same skill.
-  if (nativeSkillFile) {
-    const instruction = '请执行本轮选择的 ' + skill + ' 技能。先用文件工具直接读取已核验的 ' +
-      JSON.stringify(nativeSkillFile) + '，以该文件所在目录解析技能引用。不要使用其他同名副本。读取失败时停止并说明。';
-    return body.prompt.trim() ? instruction + '\n' + body.prompt : instruction;
-  }
-  return skill ? (body.prompt.trim() ? `/${skill}\n${body.prompt}` : `/${skill}`) : body.prompt;
-}
-
-function localMcp(root, workspace, chatId, connectionId, python, recoveryOnly = false) {
-  const directory = fs.realpathSync(fs.mkdtempSync(path.join(root, 'bash-')));
-  const launcher = path.join(directory, 'vizzie-figma.mjs');
-  const shellQuote = value => process.platform === 'win32'
-    ? "'" + value.replaceAll("'", "''") + "'"
-    : "'" + value.replaceAll("'", "'\\''") + "'";
-  const command = (process.platform === 'win32' ? '& ' : '') + [process.execPath, launcher].map(shellQuote).join(' ');
-  const instructions = [
-    recoveryOnly
-      ? '优先调用原生 vizzie-figma。仅当原生工具传输超时或不可用时，用下面的本轮本机入口连接同一个 MCP，先只读核对。不得绕过授权、重复提交写入或使用旧入口。'
-      : 'This turn can access the Figma and file delivery tools through Bash.',
-    `Run ${command} list to discover the tools, then ${command} call TOOL with the JSON arguments on standard input.`,
-    ...(python ? [`For team image scripts, use Python at ${JSON.stringify(python)}.`] : []),
-  ].join('\n');
-  let resourceDirectory, instructionsPath, canonical;
-  const cleanup = () => {
-    for(const folder of [directory,resourceDirectory]){
-      if(folder)try{fs.rmSync(folder,{recursive:true,force:true});}catch{/* Capabilities have already been revoked. */}
-    }
-  };
+// The process inherits a per-connection recovery path, never a command in chat.
+// Both transports share the same turn capability and receipt store.
+function localMcp(root, launcher, chatId, connectionId) {
+  const directory=path.dirname(launcher);
+  fs.mkdirSync(directory,{mode:0o700});
+  const cleanup=()=>fs.rmSync(directory,{recursive:true,force:true});
   try {
-    fs.writeFileSync(launcher, `process.argv.splice(2, 0, ...${JSON.stringify([chatId, root, connectionId])});\nawait import(${JSON.stringify(pathToFileURL(mcpBash).href)});\n`, { mode: 0o400, flag: 'wx' });
-    if(recoveryOnly)return {cleanup,instructions};
-    resourceDirectory=fs.mkdtempSync(path.join(workspace,'.vizzie-tools-'));
-    instructionsPath=path.join(resourceDirectory,'figma-tools.txt');
-    fs.writeFileSync(instructionsPath, instructions, { mode: 0o400, flag: 'wx' });
-    canonical=fs.realpathSync(instructionsPath);
-  } catch (error) {
+    fs.writeFileSync(launcher, `process.argv.splice(2, 0, ...${JSON.stringify([chatId, root, connectionId])});\nawait import(${JSON.stringify(pathToFileURL(mcpBash).href)});\n`, {mode:0o400,flag:'wx'});
+    return cleanup;
+  } catch(error) {
     cleanup();
     throw error;
   }
-  return {
-    cleanup, instructions, instructionPaths:new Set([instructionsPath,canonical]),
-    resource: { type: 'resource_link', uri: pathToFileURL(instructionsPath).href, name: 'Figma and file delivery tools', mimeType: 'text/plain' },
-  };
+}
+
+function resourceLink(file, name, mimeType) {
+  return {type:'resource_link', uri:pathToFileURL(file).href, name, mimeType};
 }
 
 async function attachmentBlocks(chat, attachments, resources) {
@@ -166,15 +142,13 @@ async function attachmentBlocks(chat, attachments, resources) {
           const canonical=await fs.promises.realpath(file);
           resources.set(file,id);
           resources.set(canonical,id);
-          blocks.push({type:'resource_link',uri:pathToFileURL(file).href,name,mimeType});
-          continue;
         }
       }catch(error){
         if(!(error instanceof TypeError))throw error;
         // Some files declared as text contain binary data.
       }
     }
-    blocks.push({type:'text',text:'用户附件（可通过本机文件工具读取）\n'+JSON.stringify({name,mimeType,path:file})});
+    blocks.push(resourceLink(file,name,mimeType));
   }
   return blocks;
 }
@@ -217,7 +191,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
   const updater=connectorUpdater({root,ready:()=>healthy});
   const previewRoot = previewDirectory(root, port);
   const nativeFile = path.join(root, 'native-skills.json');
-  let teamSync;
+  let teamSync, retrySyncPackage;
   let enterpriseConfigured = !!previewRoot;
   const nativeOnly = () => enterpriseConfigured ||= fs.existsSync(nativeFile);
   const provider = nativeOnly() ? null : teamPackageOptions ?? await loadTeamProvider(root);
@@ -249,7 +223,13 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     const event=store.event(chat,kind,data,requestId,terminal);
     if(!event){stopForQuota(chat);return null;}return broadcast(chat,event);
   };
-  function clearPermissions(chat,requestId){for(const[id,p]of permissions)if(p.chatId===chat.id&&p.requestId===requestId){permissions.delete(id);try{p.client.respond(p.rpcId,{outcome:{outcome:'cancelled'}});}catch{}if(!chat.eventLimitReached)publish(chat,'permission_resolved',{id,outcome:'cancelled'},requestId);}}
+  function clearPermissions(chat,requestId) {
+    for(const [id,p] of permissions)if(p.chatId===chat.id && p.requestId===requestId){
+      permissions.delete(id);
+      try { p.respond({outcome:'cancelled'}); } catch { /* disconnected */ }
+      if(!chat.eventLimitReached)publish(chat,'permission_resolved',{id,outcome:'cancelled'},requestId);
+    }
+  }
   function clearQuestions(chat, requestId) {
     for (const [id, question] of questions) {
       if (question.chatId !== chat.id || question.requestId !== requestId) continue;
@@ -296,7 +276,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     clearTimeout(turn.idleTimer);
     turn.idleTimer = setTimeout(() => {
       trace(toolRunning?'tool_idle':'agent_idle',turn.requestId);
-      turn.rejectPrompt(Error(toolRunning ? '工具长时间未返回进度，本轮已停止。请先核对已有结果再继续。' : '豆包长时间未返回进度，本轮已停止。请先核对已有结果再重试。'));
+      turn.rejectPrompt(Error(toolRunning ? '工具长时间未返回进度，本轮已停止。' : '豆包长时间未返回进度，本轮已停止。'));
     }, toolRunning ? Math.max(promptIdleTimeoutMs,toolIdleTimeoutMs) : promptIdleTimeoutMs);
   }
   function cancelNative(chat) {
@@ -306,7 +286,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       clearTimeout(turn.idleTimer);
       if (turn.cancelTimer) return;
       turn.cancelTimer = setTimeout(() => {
-        turn.disconnected = Error('豆包未确认停止。请先核对已有结果。');
+        turn.disconnected = Error('豆包未确认停止。');
         turn.rejectPrompt(turn.disconnected);
       }, cancelGraceMs);
       try { turn.connection.client.cancel(turn.sessionId); } catch { /* The deadline still closes this connection. */ }
@@ -323,8 +303,9 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     return connection.closing;
   }
   function createConnection(chatWorkspace, id, readTextFile) {
-    const client=acpFactory({binary,cwd:chatWorkspace,...preferred,readTextFile,formElicitation:true});
-    const connection={client,id};
+    const recoveryLauncher=path.join(mcpRoot,'bash-'+randomUUID(),'vizzie-figma.mjs');
+    const client=acpFactory({binary,cwd:chatWorkspace,...preferred,readTextFile,formElicitation:true,recoveryLauncher});
+    const connection={client,id,recoveryLauncher};
     const isCurrent=turn=>turn&&turns.get(turn.chat.id)===turn&&turn.connection===connection;
     const activeRequest=(turn,message)=>!connection.disconnected&&!connection.closing&&isCurrent(turn)&&turn.prompted&&turn.sessionId===message.params?.sessionId&&turnActive(turn.chat,turn.requestId);
     client.on('notification',message=>{
@@ -360,13 +341,17 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         }catch{/* The turn process may have closed since emitting this request. */}
       };
       if(message.method==='fs/read_text_file'){
-        if(!activeRequest(turn,message))return reply('文件不属于本轮附件或工具说明。');
+        if(!activeRequest(turn,message))return reply('文件不属于本轮附件或所选技能。');
         refreshPromptTimeout(turn);
-        if(turn.fallback?.instructionPaths?.has(message.params.path)){
-          return reply(null,{content:turn.fallback.instructions});
+        if(turn.skillFile===message.params.path && turn.readSkill) {
+          void turn.readSkill().then(content=>{
+            if(!activeRequest(turn,message))throw Error('本轮技能已失效。');
+            reply(null,{content});
+          }).catch(()=>reply('所选技能已不可用。'));
+          return;
         }
         const assetId=turn.resources.get(message.params.path);
-        if(!assetId)return reply('文件不属于本轮附件或工具说明。');
+        if(!assetId)return reply('文件不属于本轮附件或所选技能。');
         void assetBytes(turn.chat,assetId).then(({bytes})=>{
           if(!activeRequest(turn,message))throw Error('本轮文件访问已结束。');
           const content=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);
@@ -399,7 +384,8 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         return reply(null,{outcome:{outcome:'cancelled'}});
       }
       const permissionId=randomUUID();
-      permissions.set(permissionId,{client,rpcId:message.id,chatId:chat.id,requestId:turn.requestId,options:message.params.options});
+      permissions.set(permissionId,{chatId:chat.id,requestId:turn.requestId,options:message.params.options,
+        respond:outcome=>client.respond(message.id,{outcome})});
       chat.state='waiting_permission';
       refreshPromptTimeout(turn);
       publish(chat,'permission',{id:permissionId,tool:message.params.toolCall,options:message.params.options},turn.requestId);
@@ -513,8 +499,8 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       team = { status: 'unavailable', packages: [], issue: 'account_unavailable', message: error.message };
     }
     const permissionOptions = nativePermissionOption()?.options || [];
-    return { version: VERSION, connected: healthy, models: catalog, preferred, permissionOptions, releaseManifestProtocol: 1, teamSkillProtocol: 1, teamConfigProtocol: 1, team,
-      ...(team.nativeUpdates && !previewRoot ? { teamSyncProtocol: 1 } : {}),
+    return { version: VERSION, accountScope:createHash('sha256').update(token).update(userId).digest('hex').slice(0,24), detachedSelection:true, connected: healthy, models: catalog, preferred, permissionOptions, releaseManifestProtocol: 1, teamSkillProtocol: 1, teamConfigProtocol: 1, team,
+      ...(team.nativeUpdates && !previewRoot ? { teamSyncProtocol: 1, passiveTeamSync:true } : {}),
       ...(managed && !team.issue ? { teamUpdateProtocol: 1, teamUpdate: knowledge.status() } : {}),
       canvas: { protocol: CANVAS_PROTOCOL, backgroundWrites: false, message: '关闭 Figma 插件后画布工具尚不可用。' } };
   }
@@ -728,16 +714,56 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       res.once('close',wait.cancel);
     });
   }
+  // Ask only at a real change of write target. A read-only follow-up in
+  // another file must neither change the last write target nor start a new batch.
+  function confirmWriteTarget(turn,res) {
+    const {chat,requestId,selection}=turn;
+    if(turn.targetDecision!==undefined)return turn.targetDecision;
+    if(!store.hasCapacity(chat,3))throw Error(quotaError);
+    const id=randomUUID();
+    const options=[{optionId:'reject_once',kind:'reject_once',name:'取消'},{optionId:'allow_once',kind:'allow_once',name:'在这里修改'}];
+    const target=[selection.fileName,selection.pageName].filter(Boolean).join(' / ')||'当前页';
+    const decision=new Promise(resolve=>{
+      const expire=()=>{
+        if(!permissions.delete(id))return;
+        resolve(false);
+        if(turnActive(chat,requestId)){
+          publish(chat,'permission_resolved',{id,outcome:'cancelled'},requestId);
+          resumeTurn(chat);
+        }
+      };
+      res.once('close',expire);
+      permissions.set(id,{chatId:chat.id,requestId,options,respond:outcome=>{
+        res.off('close',expire);
+        resolve(outcome.optionId==='allow_once');
+      }});
+      chat.state='waiting_permission';
+      refreshPromptTimeout(turn);
+      publish(chat,'permission',{id,tool:{title:'改到「'+target+'」制作？'},options},requestId);
+    });
+    turn.targetDecision=decision;
+    return decision;
+  }
   async function executeCanvas(chat,binding,args,callId,res){
     if(!turnActive(chat,binding.requestId))throw Error('本轮任务已结束或终止。');
     if(!args||!validId(callId)||!Array.isArray(args.operations)||args.operations.length<1||args.operations.length>100||typeof args.description!=='string'||args.description.length>300)throw Error('画布调用参数无效。');
-    const expiresAt=Date.now()+45000;
     const detail={batch:alias(callId),page:alias(canvasTargetKey(binding))};
     const key=operationKey(binding,callId);
     const digest=createHash('sha256').update(JSON.stringify({binding,operations:args.operations})).digest('hex');
     chat.toolReceipts ||= {};
     function replay(previous){if(previous.digest!==digest||previous.requestId!==binding.requestId)throw Error('画布调用 ID 已绑定其他操作。');if(previous.reconciled)throw Error('此操作已核对完成，但原工具输出未保留。请勿重复写入。');if(previous.state==='done')return previous.result;throw Error('此操作结果尚未确认或已失败；请先用新的只读调用回读目标，不要重复写入。');}
     if(chat.toolReceipts[key])return replay(chat.toolReceipts[key]);
+    const writes=args.operations.some(op=>{
+      if(op.op==='set')return op.width!==undefined||op.height!==undefined||Object.keys(op.props??{}).length>0;
+      return op.op==='remove'||DELIVERABLE_OPERATIONS.includes(op.op);
+    });
+    const turn=turns.get(chat.id);
+    if(writes && turn.selection.detached)throw Error('这条消息没有附带画布，不能修改图层。');
+    if(writes && turn.priorTarget && canvasTargetKey(turn.priorTarget)!==canvasTargetKey(binding)){
+      if(await confirmWriteTarget(turn,res)!==true)throw Error('未获准在此页面修改。');
+      if(!turnActive(chat,binding.requestId)||res.destroyed)throw Error('操作已停止。');
+    }
+    const expiresAt=Date.now()+45000;
     const operations=[];
     for (const operation of args.operations) {
       if (operation.op === 'image' || operation.op === 'replace_image_fill') {
@@ -765,11 +791,6 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         Array.isArray(op.fields) && op.fields.some(field=>AXIS_SIZING_FIELDS.includes(field)))) {
       throw Error('当前面板不支持分页或布局轴读取，整批未发送。请更新面板，或缩小检索范围并仅使用基础字段。');
     }
-    const writes=operations.some(op=>{
-      if(op.op==='set')return op.width!==undefined||op.height!==undefined||Object.keys(op.props??{}).length>0;
-      return op.op==='remove'||DELIVERABLE_OPERATIONS.includes(op.op);
-    });
-    const turn=turns.get(chat.id);
     if(writes && (turn.checkingDelivery || turn.needsReadback)) {
       throw Error('继续写入前请用 figma_delivery 的 verify（不带 links）核对已有成品。');
     }
@@ -779,12 +800,13 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     if(writes && [...canvasCalls.values()].some(call=>call.chat===chat && call.digest===digest)){
       throw Error('同一批写入还在等待画布回执。请先回读，不要重复提交。');
     }
-    if(writes && chat.delivery && invalidateDelivery(chat.delivery,operations)){
-      if(!publish(chat,'delivery',deliverySummary(chat.delivery),binding.requestId))throw Error(chat.limitError);
+    const plan=pageDelivery(chat,binding);
+    if(writes && plan && invalidateDelivery(plan,operations)){
+      if(!publish(chat,'delivery',deliverySummary(plan),binding.requestId))throw Error(chat.limitError);
     }
     chat.toolReceipts[key]={requestId:binding.requestId,digest,state:'pending',peerConnectionId:peer.connectionId,expiresAt,operationCount:operations.length};store.save(chat);
     const owners=requestPeers.get(requestKey(chat.id,binding.requestId))||new Set();owners.add(peer);requestPeers.set(requestKey(chat.id,binding.requestId),owners);
-    if(!publish(chat,'canvas_started',{callId,description:args.description,binding,expiresAt,writes},binding.requestId)){chat.toolReceipts[key].state='failed';store.save(chat);throw Error(chat.limitError);}
+    if(!publish(chat,'canvas_started',{callId,description:args.description,binding,expiresAt,writes,batchId:plan?.startSeq??null},binding.requestId)){chat.toolReceipts[key].state='failed';store.save(chat);throw Error(chat.limitError);}
     return new Promise((resolve,reject)=>{
       // Include reconnect time and leave room to return the result within the MCP client's 60 s deadline.
       const timer=setTimeout(()=>loseCanvasCall(key,'画布回执超时，结果不确定。请先回读。'),expiresAt-Date.now()+12000);
@@ -914,16 +936,15 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       turn.warmSlot=null;
     }
   }
-  async function ensure(turn,chatWorkspace,checkCancelled,python){
+  async function ensure(turn,chatWorkspace,checkCancelled){
     const {chat,requestId}=turn;
     const startedAt=performance.now();
-    const native=createConnection(chatWorkspace,requestId,turn.resources.size>0);
+    const native=createConnection(chatWorkspace,requestId,turn.resources.size>0||!!turn.skillFile);
     attachConnection(turn,native);
     let {info,mcp,fallbackReason}=await registerNative(native,chat,chatWorkspace,chat.sessionId,startedAt,checkCancelled);
     if(fallbackReason){
       await closeConnection(native);
       checkCancelled();
-      turn.fallback=localMcp(mcpRoot,chatWorkspace,chat.id,requestId,python);
       const fallback=createConnection(chatWorkspace,requestId,true);
       attachConnection(turn,fallback);
       try{
@@ -993,6 +1014,13 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     }
     return { managed, pkg, selected };
   }
+  function skillEntry(pkg, selected, workspace) {
+    if(pkg.source==='managed')return path.join(workspace,'.agents','skills',pkg.name,'skills',selected.name,'SKILL.md');
+    if(pkg.source==='preview' && previewRoot)return path.join(previewRoot,pkg.snapshot,'skills',selected.name,'SKILL.md');
+    if(pkg.source==='native')return path.join(doubaoDataRoot(),'agent_mode',userId,'workspace','.skills',selected.name,'SKILL.md');
+    if(selected.entryFile)return selected.entryFile;
+    throw Error('所选技能不可用，请重新同步。');
+  }
   async function run(turn,body,selection,files){
     let result,error,canPrewarm=false;
     const {chat,requestId,skillPackage}=turn;
@@ -1026,14 +1054,12 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         : undefined;
       if(efforts.length && !efforts.includes(effort))throw Error('这个模型不支持所选思考深度，请在运行设置中重新选择。');
       const mode=body.permissionMode||chat.permissionMode||'ask_always';
-      let skill, nativeSkillFile, nativeSelection;
+      let selectionSource;
       if(body.skill){
         const { managed, pkg, selected } = await resolveTurnSkill(skillPackage, body);
-        skill=selected.name;
+        selectionSource={source:pkg.source,snapshot:pkg.snapshot,version:pkg.version,hash:selected.packageHash};
         if (managed) await bindTeamWorkspace(chatWorkspace, await knowledge.installed(), knowledge.paths);
-        if (pkg.source === 'native' || pkg.source === 'preview') {
-          nativeSelection = { source: pkg.source, snapshot: pkg.snapshot, version: pkg.version, hash: selected.packageHash };
-        }
+        turn.skillFile = skillEntry(pkg, selected, chatWorkspace);
       }
       checkCancelled();
       const waitingSince=performance.now();
@@ -1054,23 +1080,31 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         checkCancelled();
         if(turn.connection&&!identity)await checkAccount();
         checkCancelled();
-        prepared=await ensure(turn,chatWorkspace,checkCancelled,python);
+        prepared=await ensure(turn,chatWorkspace,checkCancelled);
         waitMs=Math.round(performance.now()-waitingSince);
         checkCancelled();
         await configureTurn(turn,prepared.info,modelId,effort,mode,checkCancelled);
       }
       // Opening a session can refresh or remove embedded skills.
-      if (nativeSelection) {
-        const { pkg, selected } = await resolveTurnSkill(skillPackage, body);
-        if (pkg.source !== nativeSelection.source || pkg.snapshot !== nativeSelection.snapshot ||
-            pkg.version !== nativeSelection.version || selected.packageHash !== nativeSelection.hash) {
-          throw Error('所选技能已更新，请刷新后重新发送。');
-        }
-        const skillsDir = pkg.source === 'preview'
-          ? path.join(previewRoot, pkg.snapshot, 'skills')
-          : path.join(doubaoDataRoot(), 'agent_mode', userId, 'workspace', '.skills');
-        nativeSkillFile = path.join(skillsDir, skill, 'SKILL.md');
-        checkCancelled();
+      if (selectionSource) {
+        const validateEntry = async()=>{
+          const { pkg, selected } = await resolveTurnSkill(skillPackage, body);
+          if (pkg.source !== selectionSource.source || pkg.snapshot !== selectionSource.snapshot ||
+              pkg.version !== selectionSource.version || selected.packageHash !== selectionSource.hash ||
+              skillEntry(pkg,selected,chatWorkspace)!==turn.skillFile) {
+            throw Error('所选技能已更新，请刷新后重新发送。');
+          }
+          checkCancelled();
+        };
+        await validateEntry();
+        turn.readSkill=async()=>{
+          await checkAccount();
+          await validateEntry();
+          const text=await fs.promises.readFile(turn.skillFile,'utf8');
+          await validateEntry();
+          return text;
+        };
+        blocks.unshift(resourceLink(turn.skillFile,body.skill+'/SKILL.md','text/markdown'));
       }
       const {fileKey,pageId,nodes}=selection;
       const binding={chatId:chat.id,requestId,sessionId:turn.sessionId,fileKey,pageId,nodes:nodes.map(({id})=>({id}))};
@@ -1082,15 +1116,11 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       fs.writeFileSync(turn.mcpConfig,JSON.stringify({
         url:`http://127.0.0.1:${server.address().port}/mcp`,token:capability,requestId,chatId:chat.id,connectionId,
       }),{mode:0o600,flag:'wx'});
-      if(turn.fallback)blocks.push(turn.fallback.resource);
-      else {
-        // ACP can time out before a native call reaches our adapter. Use the same
-        // turn capability and receipt store even on a prewarmed connection.
-        try { turn.fallback=localMcp(mcpRoot,chatWorkspace,chat.id,connectionId,python,true); }
-        catch { /* A missing optional launcher must not block native MCP. */ }
+      try {
+        turn.cleanupLauncher=localMcp(mcpRoot,turn.connection.recoveryLauncher,chat.id,connectionId);
+      } catch(error) {
+        if(prepared.mcp.transport==='bash')throw error;
       }
-      const resume=turn.needsReadback?'这页已有成品记录。先调用 figma_delivery status 和 verify（不带 links）核对，再补做缺项。':'';
-      blocks.push({type:'text',text:[canvasRoute,resume,turn.fallback?.instructions].filter(Boolean).join('\n')});
       chat.state='running';
       const attachments=inputs.attachments.map(({id,name,mimeType,bytes})=>({id,name,mimeType,bytes}));
       publish(chat,'started',{attachments,sessionId:turn.sessionId,model:modelId,modelName:model.name,effort,permissionMode:chat.permissionMode,binding,mcpRegistration:{...prepared.mcp,prewarmHit,prewarmState:prepared.prewarmState||'cold',waitMs}});
@@ -1098,7 +1128,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       const interruption = new Promise((_, reject) => { turn.rejectPrompt = reject; });
       turn.prompted=true;
       refreshPromptTimeout(turn);
-      result=await Promise.race([interruption, turn.connection.client.prompt(turn.sessionId,makeTurnPrompt(body,skill,nativeSkillFile),blocks)]);
+      result=await Promise.race([interruption, turn.connection.client.prompt(turn.sessionId,body.prompt,blocks)]);
     }catch(cause){
       error=cause;
       if(!turn.prompted)try{checkCancelled();}catch(cancelled){error=cancelled;}
@@ -1120,8 +1150,8 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       else {
         terminalState = 'failed';
         if (!error) error = Error(stopReason === 'refusal' ? '豆包拒绝了本轮请求。'
-          : ['max_tokens', 'max_turn_requests'].includes(stopReason) ? '豆包已达到本轮处理上限。请先核对已有结果再继续。'
-          : '豆包未返回可确认的结束状态。请先核对已有结果。');
+          : ['max_tokens', 'max_turn_requests'].includes(stopReason) ? '豆包已达到本轮处理上限。'
+          : '豆包未返回可确认的结束状态。');
       }
       chat.replyFiles ||= {};
       chat.replyFiles[requestId]=await recordReplyFiles(store.root,chat,requestId,terminalState).catch(()=>[]);
@@ -1129,7 +1159,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       chat.requests[requestId].state=chat.state;publish(chat,'finished',{state:chat.state,stopReason,error:turn.disconnected?.message||error?.message,mcpRegistration:error?.mcpRegistration,...(!canvasStopped?{canvasOutcome:'unknown',warning:'画布撤销没有得到回执，请先回读结果。'}:{})},requestId);
       canPrewarm=closed===true&&canvasStopped&&!!result&&['done','cancelled'].includes(terminalState);
     }finally{
-      turn.fallback?.cleanup();
+      try { turn.cleanupLauncher?.(); } catch { /* Already revoked. */ }
       revokedRequests.delete(requestKey(chat.id,requestId));
       if(turns.get(chat.id)===turn)turns.delete(chat.id);
     }
@@ -1180,13 +1210,15 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
           context:nodeId=>{
             const {peer,state}=canvasRouteFor(binding);
             return {...figmaContext(selection,selectionImages,nodeId),liveCanvas:state,
-              ...(peer?{pagedReads:peer.target.pagedReads}:{}),
-              ...(chat.delivery?{delivery:deliverySummary(chat.delivery),needsReadback:scope.turn.needsReadback}:{})};
+              ...(peer?{pagedReads:peer.target.pagedReads}:{})};
           },
           delivery:async args=>{
             const {turn}=scope;
+            if(turn.selection.detached && args.action!=='status')throw Error('未附带画布时只能查看已有作品。');
             if(turn.checkingDelivery || [...canvasCalls.values()].some(call=>call.chat===chat && call.writes))
               throw Error('请等待本批画布操作返回后再核验。');
+            if(turn.needsReadback && args.action==='verify' && args.links!==undefined)
+              throw Error('登记前请用 verify（不带 links）检查已有作品。');
             turn.checkingDelivery=true;
             try {
               const result=await trackDelivery(chat,binding,args,{
@@ -1194,11 +1226,13 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
                 read:operations=>executeCanvas(chat,binding,{operations,description:'核验画布成品'},randomUUID(),res),
                 save:plan=>{
                   checkActive();
-                  chat.delivery=plan;
+                  if(plan.items.some(item=>item.nodeId && item.state==='unverified'))turn.needsReadback=true;
+                  else if(chat.delivery?.startSeq!==plan.startSeq)turn.needsReadback=false;
+                  selectDelivery(chat,plan);
                   if(!publish(chat,'delivery',deliverySummary(plan),requestId))throw Error(chat.limitError);
                 },
               });
-              if(args.action==='verify' && args.links===undefined)turn.needsReadback=false;
+              if(args.action==='verify')turn.needsReadback=false;
               return result;
             } finally {turn.checkingDelivery=false;}
           },
@@ -1266,7 +1300,8 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         return send(200, await capabilities(skillPackage));
       }
       if (url.pathname === '/team-plugin/sync') {
-        if (req.method !== 'POST' || !skillPackage || !body || Object.getPrototypeOf(body) !== Object.prototype || Object.keys(body).length) {
+        if (req.method !== 'POST' || !skillPackage || !body || Object.getPrototypeOf(body) !== Object.prototype ||
+            Object.keys(body).some(key=>key!=='allowGreeting' || body[key]!==true)) {
           return send(400, {error:'技能同步请求无效。'});
         }
         if (teamSync || closing || maintenanceUntil > Date.now() || knowledge?.switching() || updater.status().phase === 'installing') {
@@ -1283,13 +1318,21 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
           if (initial.team.status !== 'missing' && !(initial.team.status === 'unavailable' &&
               (!initial.team.issue || ['disabled','syncing'].includes(initial.team.issue)))) return send(200, initial);
           controller.signal.throwIfAborted();
-          await syncTeamSkills({
+          const allowGreeting=body.allowGreeting===true && retrySyncPackage===skillPackage;
+          retrySyncPackage=undefined;
+          const result=await syncTeamSkills({
+            allowGreeting,
             client: acpFactory({binary, cwd, ...preferred, sessionSetupTimeoutMs:30_000}), cwd,
             readTeam: async () => (await teamCatalog(skillPackage)).team,
             checkAccount: () => checkAccount(controller.signal), signal: controller.signal,
           });
           controller.signal.throwIfAborted();
-          return send(200, await capabilities(skillPackage));
+          const next=await capabilities(skillPackage);
+          if (result?.canRetryTeamSync && next.team.status==='missing' && !next.team.issue) {
+            retrySyncPackage=skillPackage;
+            next.canRetryTeamSync=true;
+          }
+          return send(200,next);
         } catch (error) {
           if (res.destroyed) return;
           if (error.accountIssue) throw error;
@@ -1354,7 +1397,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       if(req.method==='POST'&&url.pathname==='/chats'){
         const permissions = nativePermissionOption();
         const options = permissions?.options || [];
-        const defaultMode = ['always_allow', 'ask_always'].find(mode => options.some(option => option.value === mode)) ?? permissions?.currentValue;
+        const defaultMode = ['ask_always','ask_risky'].find(mode=>options.some(option=>option.value===mode));
         const chat=store.create(defaultMode);
         focusChat(chat.id);
         return send(201,chat);
@@ -1381,6 +1424,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       if(req.method==='POST'&&match[2]==='rename'){
         const title=typeof body.title==='string'?body.title.trim():'';
         if(!title||title.length>40||/[\x00-\x1f]/.test(title))return send(400,{error:'请输入 1 至 40 个字符的对话名称。'});
+        if(!chat.seq && !chat.renamed)store.checkHistoryCapacity();
         const prior={title:chat.title,renamed:chat.renamed};
         Object.assign(chat,{title,renamed:true});
         try { store.save(chat); }
@@ -1401,29 +1445,29 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         if(chat.requests[body.requestId])return chat.requests[body.requestId].fingerprint===fingerprint?send(200,{chatId:chat.id,requestId:body.requestId,state:chat.requests[body.requestId].state}):send(409,{error:'这条消息与之前发送的内容冲突，请先查看对话记录。'});
         if(body.skill&&!skillPackage)return send(400,{error:'当前面板未配置团队技能。'});
         if(activeStates.has(chat.state))return send(409,{error:'上一条任务还在进行，结束后即可发送。'});
-        const conflict=targetConflict(chat,selection,body);
-        if(conflict)return send(409,conflict);
         if(!store.hasCapacity(chat,8))return send(409,{error:'这段对话已达保存上限，请在新对话中继续。'});
         if([...store.chats.values()].filter(c=>activeStates.has(c.state)).length>=4)return send(429,{error:'已有 4 个任务在运行，等一个结束后再发送。'});
         const files = prepareInputs(chat, body);
         if(!chat.events.length&&!chat.renamed){
+          store.checkHistoryCapacity();
           const title=body.prompt.trim()||(body.skill && '/'+body.skill)||short(body.attachments?.[0]?.name,36).trim()||'附件';
           chat.title=title.slice(0,36);
         }
         chat.requestId=body.requestId;chat.cancelRequested=false;chat.state='connecting';chat.requests[body.requestId]={state:'connecting',fingerprint};
         focusChat(chat.id);
-        const needsReadback=resumeDelivery(chat,selection,body.prompt);
+        const priorTarget=chat.events.findLast(e=>e.kind==='canvas_started' && e.data.writes)?.data.binding ?? chat.delivery;
+        const needsReadback=!!pageDelivery(chat,selection)?.items.some(item=>item.nodeId);
         const unresolved=unresolvedCanvasWrites.get(canvasTargetKey(selection));
         const inspectBeforeWrite=unresolved && [...unresolved.values()].some(item=>item.chat===chat && stillUnresolved(item));
-        const turn={chat,requestId:body.requestId,prewarmEpoch,skillPackage,panelId:panelId(body.panelId),runningTools:new Map(),needsReadback,inspectBeforeWrite};
+        const turn={chat,requestId:body.requestId,prewarmEpoch,skillPackage,selection,panelId:panelId(body.panelId),runningTools:new Map(),priorTarget,needsReadback,inspectBeforeWrite};
         trace('turn',body.requestId,{page:alias(canvasTargetKey(selection))});
         turns.set(chat.id,turn);
         const {nodes,...target}=selection;
         const headerSelection={...target,nodes:nodes.map(({id,name,type})=>({id,name,type}))};
-        publish(chat,'user',{text:body.prompt,selection:headerSelection,skill:body.skill||null});
-        if(chat.delivery)publish(chat,'delivery',deliverySummary(chat.delivery));
+        const attachments=files.filter(file=>file.nodeId===undefined).map(({id,name,mimeType,bytes})=>({id,name,mimeType,bytes:bytes.length,unsaved:true}));
+        publish(chat,'user',{text:body.prompt,selection:headerSelection,skill:body.skill||null,...(attachments.length?{attachments}:{})});
         send(202,{chatId:chat.id,requestId:body.requestId,state:chat.state});
-        const { attachments, selection: snapshot, ...options } = body;
+        const { attachments: rawAttachments, selection: snapshot, ...options } = body;
         turn.done=run(turn,options,selection,files);
         return;
       }
@@ -1445,7 +1489,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         if (!store.hasCapacity(chat, 2)) { stopForQuota(chat); return send(409, { error: chat.limitError }); }
         question.client.respond(question.rpcId, answer ? { action, content: answer.content } : { action });
         questions.delete(body.id);
-        publish(chat, 'question_resolved', { id: body.id, action, answers: answer?.answers }, question.requestId);
+        publish(chat, 'question_resolved', { id:body.id, action, answers:answer?.answers, answerPairs:answer?.answerPairs, ...(action==='cancel'?{closedByUser:true}:{}) }, question.requestId);
         resumeTurn(chat);
         return send(200, { ok: true });
       }
@@ -1453,10 +1497,13 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         const permission=permissions.get(body.id);
         if(!permission||permission.chatId!==chat.id||!turnActive(chat,permission.requestId)||!permission.options.some(o=>o.optionId===body.optionId))return send(409,{error:'这次授权请求已失效。'});
         if(!store.hasCapacity(chat,2)){stopForQuota(chat);return send(409,{error:chat.limitError});}
-        permission.client.respond(permission.rpcId,{outcome:{outcome:'selected',optionId:body.optionId}});permissions.delete(body.id);publish(chat,'permission_resolved',{id:body.id,outcome:'selected',optionId:body.optionId},permission.requestId);resumeTurn(chat);return send(200,{ok:true});
+        permission.respond({outcome:'selected',optionId:body.optionId});permissions.delete(body.id);publish(chat,'permission_resolved',{id:body.id,outcome:'selected',optionId:body.optionId},permission.requestId);resumeTurn(chat);return send(200,{ok:true});
       }
       send(404,{error:'入口不存在。'});
-    }catch(error){send(400,{error:error.message,...(error.accountIssue==='account_changed'?{issue:error.accountIssue}:{})});}
+    }catch(error){
+      if(error.code==='history_full')return send(409,{code:error.code,error:error.message});
+      send(400,{error:error.message,...(error.accountIssue==='account_changed'?{issue:error.accountIssue}:{})});
+    }
   });
   const wss=new WebSocketServer({noServer:true,maxPayload:12*1024*1024});
   server.on('upgrade',(req,socket,head)=>{

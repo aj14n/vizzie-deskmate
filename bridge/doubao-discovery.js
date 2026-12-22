@@ -153,6 +153,8 @@ async function discoverLegacyPlugins(directory, commands, packageName) {
       skills.push({ name: dir.name, ...visuals,
         available, verified, packageHash, runtimeHash, ...(reason ? { reason } : {}),
         hash: text ? createHash('sha256').update(text).digest('hex') : undefined });
+      // Keep the verified source private to this process, out of the panel catalog.
+      if(verified)Object.defineProperty(skills.at(-1),'entryFile',{value:file});
     }
     installed.push({ name: manifest.name, version: manifest.version, skills });
   }
