@@ -34,13 +34,14 @@
   type SyncRun = { request?: AbortController; timer?: ReturnType<typeof setTimeout> };
   type Attachment = { id: string; name: string; mimeType: string; bytes: number; data: string };
   type Attempt = {
-    requestId: string; prompt: string; skill?: string; skillOffset?: number; files: string[];
+    requestId: string; prompt: string; skill?: string; skillOffset?: number; attachments: Attachment[];
     pageId: string; fileKey: string; detached: boolean;
   };
   type Draft = {
     prompt: string; skill?: string; skillOffset?: number; attachments: Attachment[]; permissionMode?: string;
     sending?: symbol; addingFiles?: boolean; stopping?: string; permission?: string; issue?: string;
-    answers?: Map<string, any>; readTop?: number;
+    answers?: Map<string, any>; readTop?: number; composing?: boolean;
+    submitted?: Attempt; rejected?: Record<string,Attempt>; historyOnly?: boolean;
     detached?: boolean; selectionFailed?: boolean; restored?: string[]; attempt?: Attempt; retry?: Attempt; targetWarning?: {message:string; token:string};
   };
   type TeamSkill = { name: string; displayName?: string; available: boolean; verified: boolean; packageHash?: string };
@@ -233,7 +234,7 @@
   const selectionOverflow = $derived(selectionCount > 12 && !draft?.detached);
   const skill = $derived(draft?.skill || '');
   const permissionMode = $derived(draft?.permissionMode ?? savedPermissionMode);
-  const canSend = $derived(synchronized && !switching && !busy && !sending && !addingFiles && !openingChat && !selectionOverflow && (!skill || !!selectedSkill) && !!selectedModel &&
+  const canSend = $derived(!draft?.historyOnly && synchronized && !switching && !busy && !sending && !addingFiles && !openingChat && !selectionOverflow && (!skill || !!selectedSkill) && !!selectedModel &&
     !!draft && !!(draft.prompt.trim() || skill || draft.attachments.length));
 
   function teamSkills(team: any): TeamSkill[] {
@@ -404,7 +405,7 @@
       throw Object.assign(Error(route.endsWith('/turn')
         ? '暂时无法确认发送结果。' : '无法读取连接程序的回复，请重新连接。'), { status: response.status, network: true });
     }
-    if (!response.ok) throw Object.assign(Error(result?.error || '操作未完成，请查看连接状态。'), { status: response.status, issue: result?.issue, code: result?.code, missingBytes: result?.missingBytes, confirmTarget: result?.confirmTarget });
+    if (!response.ok) throw Object.assign(Error(result?.error || '操作未完成，请查看连接状态。'), { status: response.status, issue: result?.issue, code: result?.code, historyOnly: result?.historyOnly, missingBytes: result?.missingBytes, confirmTarget: result?.confirmTarget });
     return result;
   }
 
@@ -527,7 +528,7 @@
     }
     if (added.length) {
       stream.events = stream.events.concat(added);
-      if (drafts[id]?.attempt) settleDraft(drafts[id], added);
+      if (drafts[id]) settleDraft(drafts[id], added);
     }
     if (snapshot && snapshot.seq >= stream.stateSeq && snapshot.seq <= stream.events.length) {
       stream.state = snapshot.state;
@@ -623,6 +624,7 @@
       registerChatView();
       drafts[id] ??= { prompt: '', attachments: [] };
       drafts[id].answers ??= new Map();
+      if (chat.historyOnly || stream.events.some(e => e.kind === 'finished' && e.data.historyOnly)) drafts[id].historyOnly = true;
       awayFromLatest = drafts[id].readTop !== undefined;
       lastScrollTop = 0;
       if (drafts[id].issue) {
@@ -677,17 +679,31 @@
     return openChat(chat.id);
   }
 
-  async function newChat() {
+  async function newChat(recovery?: Attempt) {
     if (!synchronized || creatingChat || openingChat) return;
     creatingChat = true;
     error = '';
     try {
-      const reuse = chatId && !busy && !events.length && !hasInput(drafts[chatId]) && !chats.find(c => c.id === chatId)?.renamed;
+      const owner = drafts[chatId];
+      const carry = !recovery && owner?.historyOnly && hasInput(owner);
+      if (carry && (owner.addingFiles || owner.sending)) return;
+      const reuse = !recovery && !owner?.historyOnly && chatId && !busy && !events.length && !hasInput(drafts[chatId]) && !chats.find(c => c.id === chatId)?.renamed;
       if (reuse) {
         drafts[chatId] = { prompt:'', attachments:[], answers:new Map() };
         savedPermissionMode = initialPermission();
       }
       if (reuse || await createChat()) {
+        // Transfer content only on explicit navigation. Never inherit broader
+        // permissions, resend automatically or overwrite another draft.
+        if (recovery || carry) {
+          const source = recovery || owner;
+          const target = drafts[chatId];
+          if (!target || target === owner || hasInput(target)) return;
+          restoreInput(target, source);
+          drafts[chatId] = { ...target };
+          if (recovery) delete owner.rejected?.[recovery.requestId];
+          else clearInput(owner);
+        }
         await showView('chat', false);
         promptInput?.focus();
       }
@@ -1571,7 +1587,7 @@
   }
 
   function hasInput(value?: Draft) {
-    return !!(value?.prompt || value?.skill || value?.attachments.length || value?.addingFiles || value?.sending);
+    return !!(value?.prompt || value?.skill || value?.attachments.length || value?.addingFiles || value?.sending || value?.composing);
   }
 
   function toggleSelection() {
@@ -1587,37 +1603,55 @@
   function matchesDraft(value: Draft, attempt: Attempt) {
     return value.prompt === attempt.prompt && (value.skill || '') === (attempt.skill || '') &&
       (!value.skill || (value.skillOffset || 0) === (attempt.skillOffset || 0)) &&
-      !!value.detached === attempt.detached && value.attachments.length === attempt.files.length &&
-      value.attachments.every((file, index) => file.id === attempt.files[index]);
+      !!value.detached === attempt.detached && value.attachments.length === attempt.attachments.length &&
+      value.attachments.every((file, index) => file.id === attempt.attachments[index].id);
   }
 
-  // An accepted HTTP request is not proof that the agent got the message.
-  // Keep the original draft until its own started event, even across chat switches.
+  function clearInput(value: Draft) {
+    value.prompt = '';
+    value.skill = '';
+    value.attachments = [];
+    delete value.skillOffset;
+    delete value.detached;
+    delete value.retry;
+  }
+
+  function restoreInput(value: Draft, source: Draft | Attempt) {
+    value.prompt = source.prompt;
+    value.skill = source.skill;
+    value.skillOffset = source.skillOffset;
+    value.detached = source.detached;
+    value.attachments = [...source.attachments];
+  }
+
+  // A start frees the editor but does not establish acceptance. Retain only
+  // this turn's inputs until a definitive result or an ambiguous disconnect.
   function settleDraft(value: Draft, changes: any[]) {
-    const attempt = value.attempt;
-    if (!attempt) return;
     for (const event of changes) {
-      if (event.requestId !== attempt.requestId) continue;
-      // The event stream may have confirmed the send before HTTP returns.
+      if (event.kind === 'finished' && event.data.historyOnly) value.historyOnly = true;
+      const attempt = value.attempt || value.submitted;
+      if (!attempt || event.requestId !== attempt.requestId) continue;
       delete value.sending;
-      if (event.kind === 'started') {
-        if (matchesDraft(value, attempt)) {
-          value.prompt = '';
-          value.skill = '';
-          value.attachments = [];
-          delete value.detached;
-        }
+      if (event.kind === 'started' && value.attempt) {
+        if (matchesDraft(value, attempt)) clearInput(value);
+        value.submitted = attempt;
         delete value.attempt;
-        return;
       }
-      if (event.kind === 'finished') {
-        if (event.data?.state === 'failed' && matchesDraft(value, attempt)) {
+      if (event.kind !== 'finished') continue;
+      const failed = event.data.rejected === true || event.data.historyOnly === true ||
+        (!value.submitted && event.data.state === 'failed');
+      if (failed) {
+        if (!hasInput(value) || !value.submitted && matchesDraft(value, attempt)) {
+          restoreInput(value, attempt);
           value.retry = attempt;
           value.restored = [...(value.restored || []), attempt.requestId];
+        } else {
+          // A newer draft, file read or IME composition owns the editor.
+          value.rejected = { ...value.rejected, [attempt.requestId]: attempt };
         }
-        delete value.attempt;
-        return;
       }
+      delete value.attempt;
+      delete value.submitted;
     }
   }
 
@@ -1640,7 +1674,7 @@
   }
 
   async function submit(confirmTarget?: string) {
-    if (!canSend) return;
+    if (!canSend || drafts[chatId]?.historyOnly) return;
     const targetId = chatId, currentDraft = drafts[targetId];
     const endpoint = socketGeneration, pairing = token;
     const text = currentDraft.prompt, files = [...currentDraft.attachments];
@@ -1676,7 +1710,7 @@
         else currentDraft.issue = currentDraft.targetWarning.message;
         return;
       }
-      currentDraft.attempt = { requestId, prompt:text, skill:choice.skill, skillOffset:choice.skillOffset, files:files.map(file => file.id),
+      currentDraft.attempt = { requestId, prompt:text, skill:choice.skill, skillOffset:choice.skillOffset, attachments:files,
         pageId:captured.pageId, fileKey:captured.fileKey, detached };
       delete currentDraft.retry;
       // Follow an explicit new turn, never a delayed HTTP acknowledgement.
@@ -1704,6 +1738,7 @@
       catch { if (socket && connected && !syncRun) synchronizeEvents(socket); }
     } catch (e: any) {
       if (pairing === token && endpoint === socketGeneration && blockChangedAccount(e)) return;
+      if (e?.historyOnly && drafts[targetId] === currentDraft) currentDraft.historyOnly = true;
       if (chatId === targetId && pairing === token) {
         if (typeof e?.confirmTarget === 'string') {
           currentDraft.targetWarning = { message:e.message, token:e.confirmTarget };
@@ -2304,7 +2339,7 @@
         {/if}
       </div>
       <button id="btn-new-chat" type="button" class="vd-new-chat" title="新对话" aria-label="新对话"
-        disabled={!synchronized || creatingChat || !!openingChat} onclick={newChat}>{@html icon('new')}</button>
+        disabled={!synchronized || creatingChat || !!openingChat} onclick={() => newChat()}>{@html icon('new')}</button>
     </div>
     <div class="vd-header-actions">
       <span class="vd-header-sep" aria-hidden="true"></span>
@@ -2345,7 +2380,9 @@
         showSkills={!!teamConfig} suggest={(text: string) => promptInput?.suggest(text)} disabled={!draft || sending} />
       {#if !welcome}
         <div class="vd-turns" use:watchMessages>
-          <DoubaoMessages {messages} answers={draft?.answers} {chatId} {token} {state} {executionOpen} {interactionTurnActive} {stopping} {synchronized}
+          <DoubaoMessages {messages} answers={draft?.answers} rejected={draft?.rejected}
+            recoverDraft={(requestId: string) => draft?.rejected?.[requestId] && newChat(draft.rejected[requestId])}
+            {chatId} {token} {state} {executionOpen} {interactionTurnActive} {stopping} {synchronized}
           {sendingPermission} {permission} {answerQuestion} {openNode} {replyStatusLabel} {toast} {skills} {permissionOptionLabel}
           {sendNative} fileKey={selection?.fileKey || ''} pageId={selection?.pageId || ''} {fileIndexReady} {fileIndexFailed} {retryFiles} />
         </div>
@@ -2378,7 +2415,7 @@
         </div>
       {/if}
       <div class="vd-composer">
-        <DoubaoEditor bind:this={promptInput} {hasSkills} draft={inputDraft} selected={selectedSkill} {submit} {slash} {picker} {dismiss} disabled={!inputDraft || sending} />
+        <DoubaoEditor bind:this={promptInput} {hasSkills} draft={inputDraft} selected={selectedSkill} {submit} {slash} {picker} {dismiss} disabled={!inputDraft || sending || draft?.historyOnly} />
         {#if inputDraft?.attachments.length}
           <div id="draft-attachments" class="vd-draft-attachments vd-scroll" aria-label="待发送附件" bind:this={draftAttachments}>
             {#each inputDraft.attachments as file (file.id)}
@@ -2393,11 +2430,11 @@
         {/if}
         <div class="vd-composer-tools">
           <input hidden type="file" multiple bind:this={attachmentInput} onchange={addFiles} />
-          <button id="attach-btn" type="button" title="添加附件" aria-label="添加附件" class="vd-tool-icon" disabled={!inputDraft || addingFiles || sending}
+          <button id="attach-btn" type="button" title="添加附件" aria-label="添加附件" class="vd-tool-icon" disabled={!inputDraft || addingFiles || sending || draft?.historyOnly}
             onclick={() => { popover=null; attachmentInput?.click(); }}>{@html icon('attach')}</button>
           {#if teamConfig}
             <button id="composer-skill-btn" type="button" title={hasSkills ? '选择技能 (/)' : '全部技能'} class="vd-skill-trigger"
-              class:is-active={popover==='skills'} disabled={!inputDraft || sending} onclick={() => hasSkills ? togglePopover('skills') : expand()}>
+              class:is-active={popover==='skills'} disabled={!inputDraft || sending || draft?.historyOnly} onclick={() => hasSkills ? togglePopover('skills') : expand()}>
               {@html icon('skill')}<span>技能</span>{#if hasSkills}<span class="vd-kbd-hint">/</span>{/if}
             </button>
           {/if}
@@ -2410,6 +2447,9 @@
             <button id="stop-btn" type="button" class="vd-stop-btn" title="停止任务" disabled={!activeRequestId || stopping || state==='cancelling' || !connected} onclick={cancel}>
               <span class="vd-stop-ring" aria-hidden="true"></span>{@html icon('stop')}<span class="sr-only">停止</span>
             </button>
+          {:else if draft?.historyOnly}
+            <button type="button" class="vd-mini-btn" disabled={!synchronized || creatingChat || !!openingChat || addingFiles}
+              onclick={() => newChat()}>{@html icon('new')}新对话</button>
           {:else}
             <button id="send-btn" type="button" class="vd-send-btn" title="按 Enter 发送" disabled={!canSend} onclick={submit}>
               <span class="sr-only">发送</span>{@html icon('send')}
@@ -2555,7 +2595,7 @@
     class:is-open={drawer} class:is-entering={drawer}>
     <div class="vd-drawer-head"><strong>历史对话</strong></div>
     <div class="vd-drawer-new-wrap">
-      <button id="drawer-new-chat" type="button" class="vd-drawer-new-btn" disabled={!synchronized || creatingChat || !!openingChat} onclick={newChat}>
+      <button id="drawer-new-chat" type="button" class="vd-drawer-new-btn" disabled={!synchronized || creatingChat || !!openingChat} onclick={() => newChat()}>
         {@html icon('plus')}新对话
       </button>
     </div>

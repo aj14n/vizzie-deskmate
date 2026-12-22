@@ -15,7 +15,7 @@ const source = fs.readFileSync(new URL('../src/components/DoubaoApp.svelte', imp
 const ast = ts.createSourceFile('DoubaoApp.ts', source, ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS);
 const tested = [
   'cancel', 'loadFiles', 'retryFiles', 'submit', 'snapshot', 'addFiles', 'remainingInputBytes', 'initialPermission', 'openChat', 'registerChatView', 'changePermissionMode', 'teamSkills', 'skillReady', 'canCheckReleases', 'checkReleases', 'pair', 'watchSetup', 'saveSetup', 'finishSetup',
-  'hasInput', 'settleDraft', 'matchesDraft', 'findSubmission', 'disconnect', 'newChat', 'toggleSelection', 'watchMessages', 'trackScroll', 'permissionOptionLabel', 'togglePanel', 'applyPanelState', 'native', 'permission', 'connectEvents', 'receive', 'rememberEvents',
+  'hasInput', 'settleDraft', 'clearInput', 'restoreInput', 'matchesDraft', 'findSubmission', 'disconnect', 'newChat', 'toggleSelection', 'watchMessages', 'trackScroll', 'permissionOptionLabel', 'togglePanel', 'applyPanelState', 'native', 'permission', 'connectEvents', 'receive', 'rememberEvents',
   'boundRecovery', 'recoverUpdate', 'copyUpdateHelp',
   'setLocalIssue', 'reachedVersion', 'clearVerifiedRecovery', 'decodeUpdate', 'noteUpdateDelay', 'readConnectorUpdate', 'scheduleConnectorUpdate', 'updateConnector', 'migrateLegacy', 'useMigrationHelper', 'validateCapabilities', 'recordInstalled',
   'readCapabilities', 'hasUnloadedTeamSkills', 'syncInstalled', 'refreshConnection', 'refreshTeamOnReturn', 'refreshFrom', 'watchNativeInstall', 'awaitingNativeSkills', 'syncTeamAfterInstall', 'canSyncTeam',
@@ -2591,4 +2591,68 @@ test('reading position belongs to a chat, and only explicit send resumes followi
   assert.equal(panel.followed,1);
   assert.equal(panel.awayFromLatest,false);
   assert.equal(panel.drafts.A.readTop, undefined);
+});
+
+test('a definite rejection after start restores the original attachments and skill without replay', async () => {
+  for (const later of ['', 'new draft']) {
+    const posted=[];
+    const {context:panel}=view({
+      skill:'poster',selectedSkill:{},
+      api:async (route,body)=>posted.push(body),
+      createChat:async()=>{ panel.chatId='B';return true; },
+    });
+    const owner=panel.drafts.A;
+    Object.assign(owner,{prompt:'a  b',skill:'poster',skillOffset:2,attachments:[{id:'file',bytes:1,data:'eA=='}]});
+    await panel.submit();
+    panel.receive(event(1,'user',{text:'a  b'},'request'),'A');
+    panel.receive(event(2,'started',{},'request'),'A');
+    assert.equal(owner.prompt,'');
+    owner.prompt=later;
+    panel.chatId='B';
+    panel.receive(event(3,'finished',{state:'failed',rejected:true},'request'),'A');
+    assert.equal(panel.drafts.B.prompt,'');
+    const recovered=later ? owner.rejected.request : owner;
+    assert.equal(recovered.prompt,'a  b');
+    assert.equal(recovered.attachments[0].data,'eA==');
+    assert.equal(recovered.skill,'poster');
+    assert.equal(recovered.skillOffset,2);
+    if (later) {
+      panel.chatId='A';
+      await panel.newChat(recovered);
+      assert.equal(owner.prompt,later);
+      assert.equal(panel.drafts.B.prompt,'a  b');
+      assert.equal(panel.drafts.B.attachments[0].data,'eA==');
+    }
+    assert.equal(posted.length,1);
+  }
+});
+
+test('a read-only chat never accepts another turn and only explicit navigation transfers its draft', async () => {
+  const posts=[];
+  const {context:panel}=view({
+    api:async (route,body)=>posts.push(body),
+    createChat:async()=>{panel.chatId='B';return true;},
+  });
+  await panel.submit();
+  panel.receive(event(1,'started',{},'request'),'A');
+  panel.receive(event(2,'finished',{state:'failed',historyOnly:true,rejected:true},'request'),'A');
+  await panel.submit();
+  assert.equal(panel.drafts.A.prompt,'task');
+  await panel.newChat();
+  assert.equal(panel.drafts.B.prompt,'task');
+  assert.equal(panel.drafts.B.retry,undefined);
+  assert.equal(panel.drafts.A.prompt,'');
+  assert.equal(posts.length,1);
+});
+
+test('a post-dispatch disconnect does not restore or replay an unconfirmed turn',async()=>{
+  const posts=[];
+  const {context:panel}=view({api:async(route,body)=>posts.push(body)});
+  await panel.submit();
+  panel.receive(event(1,'started',{},'request'),'A');
+  panel.receive(event(2,'finished',{state:'interrupted'},'request'),'A');
+  assert.equal(panel.drafts.A.prompt,'');
+  assert.equal(panel.drafts.A.retry,undefined);
+  assert.equal(panel.drafts.A.submitted,undefined);
+  assert.equal(posts.length,1);
 });

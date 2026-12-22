@@ -9,11 +9,12 @@
   import DoubaoPermission from './DoubaoPermission.svelte';
   import DoubaoText, { unlinkedLayers } from './DoubaoText.svelte';
 
-  let { messages, answers, skills, chatId, token, state: chatState, executionOpen, interactionTurnActive,
+  let { messages, answers, rejected, recoverDraft, skills, chatId, token, state: chatState, executionOpen, interactionTurnActive,
     stopping, synchronized, sendingPermission, permission, permissionOptionLabel, answerQuestion,
     openNode, replyStatusLabel, toast, sendNative, fileKey, pageId,
     fileIndexReady = false, fileIndexFailed = false, retryFiles }: {
     pageId?: string; fileIndexReady?: boolean; fileIndexFailed?: boolean; retryFiles?: () => void;
+    rejected?: Record<string,unknown>; recoverDraft?: (requestId:string) => void;
     answers?: Map<string, any>; messages: any[]; skills: { name: string; displayName: string }[]; chatId: string; token: string;
     state: string; executionOpen: Record<string, boolean>; interactionTurnActive: boolean;
     stopping: boolean; synchronized: boolean; sendingPermission: string; fileKey: string;
@@ -164,6 +165,9 @@
         {/if}
         {#if replyLabel}
           <strong class:attention={reply.outcome.reply !== 'cancelled'}>{replyLabel}</strong>
+          {#if rejected?.[reply.requestId]}
+            <button type="button" class="vd-mini-btn" onclick={() => recoverDraft?.(reply.requestId)}>在新对话中编辑</button>
+          {/if}
         {/if}
         {#each reply.notices as notice (notice.id)}
           <div class="attention"><DoubaoText text={notice.text} {openNode} /></div>
