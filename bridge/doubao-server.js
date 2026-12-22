@@ -1171,24 +1171,21 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     return { managed, pkg, selected };
   }
   const foreground = () => [...turns.values()].filter(turn => !turn.waitingHistory);
-  async function run(turn,body,selection,files){
+  async function run(turn,body,files){
     let result,error,rejected=false,canPrewarm=false;
-    const {chat,requestId,skillPackage}=turn;
+    const {chat,requestId,skillPackage,selection}=turn;
     const checkCancelled=()=>{if(chat.cancelRequested||chat.requestId!==requestId)throw Object.assign(Error('会话准备期间已终止，本轮没有发送给豆包。'),{cancelledBeforePrompt:true});};
     try{
-      await history.waitForPrevious(turn);
+      const cancelled = new Promise(resolve => { turn.stopWaiting = resolve; });
+      await history.waitForPrevious(turn, cancelled);
       checkCancelled();
       while (turn.waitingHistory && foreground().length >= 4) {
-        const cancelled = new Promise(resolve => { turn.stopWaiting = resolve; });
         await Promise.race([cancelled, ...foreground().map(item => item.done)]);
-        turn.stopWaiting = undefined;
         checkCancelled();
       }
       turn.waitingHistory = false;
       if (!healthy) {
-        const cancelled = new Promise(resolve => { turn.stopWaiting = resolve; });
         await Promise.race([recoverDiscovery(), cancelled]);
-        turn.stopWaiting = undefined;
         checkCancelled();
         if (!healthy) throw Error('豆包尚未就绪，请确认已登录后刷新。');
       }
@@ -1640,7 +1637,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
           ...(body.retryOf ? {retryOf:body.retryOf}:{}),...(attachments.length?{attachments}:{})});
         send(202,{chatId:chat.id,requestId:body.requestId,state:chat.state});
         const { attachments: rawAttachments, selection: snapshot, ...options } = body;
-        turn.done=run(turn,options,selection,files);
+        turn.done=run(turn,options,files);
         return;
       }
       if(req.method==='POST'&&match[2]==='cancel'){

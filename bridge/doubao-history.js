@@ -8,7 +8,7 @@ const toolUpdate = update => ['tool_call', 'tool_call_update'].includes(update.s
 
 // Only a dispatched request can own a native user message. A connection can carry
 // late output from other tasks even after a successful load and a fresh prompt.
-export function historyPlan(chat) {
+function historyPlan(chat) {
   const turns = new Map();
   for (const event of chat.events) {
     const { requestId, kind, data } = event;
@@ -32,37 +32,32 @@ export function historyPlan(chat) {
       }
       if (data.sessionUpdate === 'user_message_chunk' && identified(data.messageId)) turn.userId = data.messageId;
     }
-    turn.events.push(event);
+    if (kind !== 'native_history') turn.events.push(event);
   }
   const sent = [...turns.values()].filter(turn => turn.started?.sessionId === chat.sessionId && !turn.finished?.rejected);
-  let pending = false, previousMissing = false, unresolvedWork = false;
+  let previousMissing = false, unresolvedWork = false;
   for (const [index, turn] of sent.entries()) {
     const state = turn.finished?.state || chat.requests[turn.requestId]?.state;
     // Older logs lack the quarantine flag. In particular a contaminated second
     // turn may have an apparently complete answer, so include it in the repair.
     turn.guarded = turn.started.verifyHistory || unresolvedWork || previousMissing;
     const missing = !turn.guarded && state === 'done' && turn.tools.size > 0 &&
-      (!!turn.finished?.checkingReplyUntil || latestTurnOutcome(turn.events.filter(event =>
-        event.kind !== 'native_history'), state)?.reply === 'missing_reply');
+      (!!turn.finished?.checkingReplyUntil || latestTurnOutcome(turn.events, state)?.reply === 'missing_reply');
     const interrupted = (state === 'interrupted' || state === 'failed' && !turn.finished?.stopReason) &&
       (turn.tools.size > 0 || !!turn.userId || index === 0 && turn.messages.size > 0);
     turn.check = !turn.recovered && (missing || interrupted || turn.guarded && state === 'done');
     if (missing && turn.messages.size && turn.trailingTool !== 'completed') {
-      turn.progressIds = new Set(turn.messages);
+      turn.progressIds = turn.messages;
     }
-    pending ||= turn.check;
     unresolvedWork ||= !turn.guarded && turn.check && turn.tools.size > 0;
     previousMissing = missing;
-    // Only the initial session/new stream can supply a trusted assistant ID.
-    if (turn.guarded) turn.observed = turn.messages;
-    if (index || turn.guarded) turn.messages = new Set();
     if (turn.guarded) {
       turn.tools.clear();
       turn.userId = undefined;
     }
   }
   const last = sent.at(-1);
-  return { sent, pending, guardNext: unresolvedWork || !!previousMissing,
+  return { sent, guardNext: unresolvedWork || previousMissing,
     waitUntil: last?.check && last.progressIds && !last.checked ? last.finishedAt + followUpWait : 0 };
 }
 
@@ -100,7 +95,7 @@ function groupHistory(updates) {
   return { groups, owners };
 }
 
-export function nativeCorrections(plan, updates) {
+function nativeCorrections(plan, updates) {
   const history = groupHistory(updates);
   if (!history) return [];
   const { groups, owners } = history;
@@ -111,7 +106,8 @@ export function nativeCorrections(plan, updates) {
     const anchors = new Set([
       userId && owners.get('user:' + userId),
       ...[...turn.tools].map(id => owners.get('tool:' + id)),
-      ...[...turn.messages].map(id => owners.get('answer:' + id)),
+      // Only session/new can supply trusted live assistant IDs.
+      ...(!index && !turn.guarded ? [...turn.messages].map(id => owners.get('answer:' + id)) : []),
     ].filter(Boolean));
     if (anchors.size > 1) return [];
     let [group] = anchors;
@@ -133,14 +129,15 @@ export function nativeCorrections(plan, updates) {
     if (turn.progressIds && turn.check && ![...(group?.final || [])].some(id => !turn.progressIds.has(id))) unresolved = true;
     if (!group || !turn.check || !group.final.size ||
         [...group.tools.values()].some(status => !['completed', 'failed', 'cancelled'].includes(status))) continue;
-    const answers = [...group.answers].map(([messageId, text]) => ({ messageId, text, final: group.final.has(messageId) }));
+    const answers = [...group.answers].map(([messageId, text]) => ({
+      messageId, text, final: group.final.has(messageId) && !turn.progressIds?.has(messageId),
+    }));
     // A native task can also finish *after* the next user's group has begun.
     // Do not assign a new, unseen trailing message to that follow-up.
-    if (unresolved && turn.guarded && !answers.some(answer => answer.final && turn.observed.has(answer.messageId))) continue;
+    if (unresolved && turn.guarded && !answers.some(answer => answer.final && turn.messages.has(answer.messageId))) continue;
     // Completion of the original tool alone does not turn its earlier progress
     // message into a new answer. Wait for a distinct native message.
-    if (!answers.some(answer => answer.final && answer.text.trim() && !turn.progressIds?.has(answer.messageId))) continue;
-    for (const answer of answers) if (turn.progressIds?.has(answer.messageId)) answer.final = false;
+    if (!answers.some(answer => answer.final && answer.text.trim())) continue;
     corrections.push({ requestId: turn.requestId, data: {
       sessionId: turn.started.sessionId, userMessageId: group.id, answers,
       tools: [...group.tools].map(([toolCallId, status]) => ({ toolCallId, status })),
@@ -182,10 +179,11 @@ export function historyRecovery({ createClient, sameAccount, idle, append, delay
     job.controller.abort();
     return job.closing;
   }
-  function schedule(chat) {
+  function schedule(chat, plan) {
     if (active.has(chat) || !idle(chat)) return;
-    const plan = historyPlan(chat);
-    if (!plan.pending) return;
+    plan ??= historyPlan(chat);
+    const pending = () => plan.sent.some(turn => turn.check);
+    if (!pending()) return;
     const { sessionId, cwd } = chat;
     const job = { controller: new AbortController() };
     const { signal } = job.controller;
@@ -216,7 +214,7 @@ export function historyRecovery({ createClient, sameAccount, idle, append, delay
           if (!current() || !append(chat, correction)) return;
           plan.sent.find(turn => turn.requestId === correction.requestId).check = false;
         }
-        if (!plan.sent.some(turn => turn.check)) return;
+        if (!pending()) return;
       }
     };
     job.done = run().catch(() => { /* Retry on reopen without altering the original record. */ }).finally(() => {
@@ -230,7 +228,7 @@ export function historyRecovery({ createClient, sameAccount, idle, append, delay
       }
     });
   }
-  async function waitForPrevious(turn) {
+  async function waitForPrevious(turn, cancelled) {
     const { chat } = turn;
     if (!chat.sessionId) return;
     const plan = historyPlan(chat);
@@ -238,19 +236,12 @@ export function historyRecovery({ createClient, sameAccount, idle, append, delay
     const remaining = plan.waitUntil - Date.now();
     if (remaining > 0) {
       turn.waitingHistory = true;
-      schedule(chat);
+      schedule(chat, plan);
       const job = active.get(chat);
       if (job) {
         let timer;
-        try {
-          await Promise.race([job.done, new Promise(resolve => {
-            turn.stopWaiting = resolve;
-            timer = setTimeout(resolve, remaining);
-          })]);
-        } finally {
-          clearTimeout(timer);
-          turn.stopWaiting = undefined;
-        }
+        const timeout = new Promise(resolve => { timer = setTimeout(resolve, remaining); });
+        await Promise.race([job.done, cancelled, timeout]).finally(() => clearTimeout(timer));
       }
     }
     await stop(chat);
