@@ -51,10 +51,11 @@ class FakeACP {
     const process=new EventEmitter();
     const active=new Map();
     const register=async (method, sessionId, cwd, mcpServers)=>{
-      const registration={method,sessionId,cwd,mcpServers,process};
+      const [,chatId,,readyFile,connectionId]=mcpServers[0]?.args || [];
+      const registration={method,sessionId,cwd,mcpServers,process,chatId,connectionId};
       this.registrations.push(registration);
       if(await this.onRegister?.(registration)!==false&&mcpServers.length){
-        await fs.writeFile(mcpServers[0].args[3],'ready',{flag:'r+'});
+        await fs.writeFile(readyFile,'ready',{flag:'r+'});
       }
     };
     return Object.assign(process,{
@@ -138,7 +139,7 @@ function promptResources(prompt) {
   return prompt.blocks;
 }
 function turnConfig(bridge,chatId,requestId){return mcpConfigFile(path.join(bridge.store.root,'mcp'),chatId,requestId);}
-const warmRegistration = fake => fake.registrations.findLast(r=>r.mcpServers[0]?.args[4].startsWith('warm-'));
+const warmRegistration = fake => fake.registrations.findLast(r=>r.method==='load' && r.connectionId);
 const startedRegistration = chat => chat.events.findLast(e=>e.kind==='started').data.mcpRegistration;
 function toolEvent(prompt,toolCallId,status,title,rawInput) {
   const sessionUpdate=['pending','in_progress'].includes(status)?'tool_call':'tool_call_update';
@@ -152,13 +153,13 @@ function nativeOperation(prompt, args) {
   return ()=>toolEvent(prompt,id,'completed');
 }
 async function nativeClient(t, fake, chatId) {
-  const server = fake.registrations.flatMap(r => r.mcpServers).findLast(s => s.args[1] === chatId);
+  const { mcpServers: [server], process } = fake.registrations.findLast(r => r.chatId === chatId);
   const client = new Client({ name: 'test', version: '1' });
   t.after(() => client.close());
   await client.connect(new StdioClientTransport({ command: server.command, args: server.args, stderr: 'pipe' }));
   const call=client.callTool.bind(client);
   client.callTool=async (request,...rest)=>{
-    const prompt=fake.prompts.findLast(p=>p.process===fake.registrations.find(r=>r.mcpServers.includes(server)).process);
+    const prompt=fake.prompts.findLast(p=>p.process===process);
     const done=prompt && request.name==='figma_operations' && nativeOperation(prompt,request.arguments);
     try{return await call(request,...rest);}
     finally{if(done)done();}
@@ -506,39 +507,19 @@ test('resuming a chat removes managed instructions and preserves user edits and 
   });
 });
 
-test('cancel during native session setup never submits a prompt afterwards',async t=>{
-  const {b,fake,request}=await fixture(t);let release;fake.onRegister=()=>new Promise(r=>release=r);const a=await createChat(request);await request(`/chats/${a.id}/turn`,body());await until(()=>Boolean(release));await request(`/chats/${a.id}/cancel`,{requestId:b.store.get(a.id).requestId});release();await until(()=>b.store.get(a.id).state==='cancelled');assert.equal(fake.prompts.length,0);
-});
-
-test('a preparation cancellation stops fallback even after an explicit startup failure', async t => {
-  const { b, fake, request } = await fixture(t);
-  let failRegistration;
-  fake.onRegister = () => new Promise((_, reject) => { failRegistration = reject; });
-  const chat = await createChat(request);
-  const input = body();
-  await request(`/chats/${chat.id}/turn`, input);
-  await until(() => Boolean(failRegistration));
-  await request(`/chats/${chat.id}/cancel`, {requestId:input.requestId});
-  failRegistration(startupError());
-  await until(() => b.store.get(chat.id).state === 'cancelled');
+for (const outcome of ['ready', 'failed']) test('cancelling during native registration prevents dispatch: ' + outcome, async t => {
+  const { b, request, chat, fake, route } = await chatFixture(t);
+  const input = body(), registration = Promise.withResolvers();
+  fake.onRegister = () => registration.promise;
+  await request(route + '/turn', input);
+  await until(() => fake.registrations.length === 2);
+  assert.equal((await request(route + '/cancel', { requestId: input.requestId })).status, 202);
+  if (outcome === 'ready') registration.resolve();
+  else registration.reject(startupError());
+  await until(() => chat.state === 'cancelled');
   assert.deepEqual(fake.registrations.map(r => r.mcpServers.length), [0, 1]);
   assert.equal(fake.prompts.length, 0);
   await assert.rejects(fs.access(turnConfig(b, chat.id, input.requestId)), { code: 'ENOENT' });
-});
-
-for (const restore of [false,true]) test('native startup failure never opens a second transport, restore='+restore,async t=>{
-  const {b,fake,request}=await fixture(t);
-  const chat=b.store.create();
-  if(restore)chat.sessionId=randomUUID();
-  const session=chat.sessionId;
-  fake.onRegister=()=>{throw startupError();};
-  await request('/chats/'+chat.id+'/turn',body());
-  await until(()=>chat.state==='failed');
-  assert.equal(chat.events.at(-1).data.mcpRegistration.reason,'startup-failed');
-  assert.equal(chat.sessionId,session);
-  assert.equal(fake.prompts.length,0);
-  assert.deepEqual(fake.registrations.map(r=>r.mcpServers.length),[0,1]);
-  assert.equal(fake.registrations.at(-1).process.options.recoveryLauncher,undefined);
 });
 
 test('a new ACP session ID survives unconfirmed registration and is the only ID used on retry', async t => {
@@ -574,39 +555,42 @@ test('a new ACP session ID survives unconfirmed registration and is the only ID 
   await until(() => saved.state === 'done');
 });
 
-test('registration uncertainty, timeout, invalid parameters, and post-prompt errors never trigger fallback', async t => {
+test('failed native registration never opens a second transport or sends a prompt', async t => {
+  const failStartup = () => { throw startupError(); };
   const cases = [
+    { reason: 'startup-failed', method: 'new', handler: failStartup },
+    { reason: 'startup-failed', handler: failStartup },
     { reason: 'readiness-unknown', handler: () => false },
     { reason: 'timeout', handler: () => { throw Object.assign(Error('Internal error: MCP servers did not become ready in time.'), { code: -32603 }); } },
     { reason: 'invalid-params', handler: () => { throw Object.assign(Error('Invalid parameters'), { code: -32602 }); } },
   ];
-  for (const { reason, handler } of cases) await t.test(reason, async t => {
-    const { b, fake, request } = await fixture(t);
-    const chat = b.store.create();
-    chat.sessionId = 'original-session';
+  for (const { reason, method = 'load', handler } of cases) await t.test(method + ' ' + reason, async t => {
+    const { b, fake, request, chat, route } = await chatFixture(t);
+    if (method === 'load') chat.sessionId = 'original-session';
+    const session = chat.sessionId, input = body();
     fake.onRegister = handler;
-    const input = body();
-    await request(`/chats/${chat.id}/turn`, input);
+    await request(route + '/turn', input);
     await until(() => chat.state === 'failed');
-    assert.equal(chat.sessionId, 'original-session');
+    assert.equal(chat.sessionId, session);
     assert.equal(fake.prompts.length, 0);
     assert.deepEqual(fake.registrations.map(r => r.mcpServers.length), [0, 1]);
+    assert.equal(fake.registrations.at(-1).method, method);
     assert.equal(chat.events.at(-1).data.mcpRegistration.transport, null);
     assert.equal(chat.events.at(-1).data.mcpRegistration.reason, reason);
     await assert.rejects(fs.access(turnConfig(b, chat.id, input.requestId)), { code: 'ENOENT' });
   });
-  await t.test('post-prompt failure', async t => {
-    const { b, fake, request } = await fixture(t);
-    const chat = b.store.create();
-    fake.onPrompt = async () => { throw startupError(); };
-    const input = body();
-    await request(`/chats/${chat.id}/turn`, input);
-    await until(() => chat.state === 'failed');
-    assert.equal(fake.prompts.length, 1);
-    assert.deepEqual(fake.registrations.map(r => r.mcpServers.length), [0, 1]);
-    assert.equal(chat.events.find(e => e.kind === 'started').data.mcpRegistration.transport, 'native');
-    await assert.rejects(fs.access(turnConfig(b, chat.id, input.requestId)), { code: 'ENOENT' });
-  });
+});
+
+test('a post-prompt startup error never retries the message', async t => {
+  const { b, fake, request, chat, route } = await chatFixture(t);
+  fake.onPrompt = async () => { throw startupError(); };
+  const input = body();
+  await request(route + '/turn', input);
+  await until(() => chat.state === 'failed');
+  assert.equal(fake.prompts.length, 1);
+  assert.deepEqual(fake.registrations.map(r => r.mcpServers.length), [0, 1]);
+  assert.equal(startedRegistration(chat).transport, 'native');
+  await assert.rejects(fs.access(turnConfig(b, chat.id, input.requestId)), { code: 'ENOENT' });
 });
 
 test('cancel invalidates only the matching request permission before an old allow can arrive',async t=>{
@@ -734,7 +718,7 @@ test('a clean cancellation warms only after closure and binds the next selection
   const warmed=warmRegistration(fake);
   assert.equal(warmed.sessionId,sessionId);
   assert.equal(warmed.process.options.readTextFile,true);
-  const warmConfig=turnConfig(b,id,warmed.mcpServers[0].args[4]);
+  const warmConfig=turnConfig(b,id,warmed.connectionId);
   await assert.rejects(fs.access(warmConfig),{code:'ENOENT'});
   const adapter=await nativeClient(t,fake,id);
   assert.equal(adapter.getInstructions(),canvasInstructions);
@@ -783,111 +767,92 @@ test('a clean cancellation warms only after closure and binds the next selection
   await until(()=>chat.state==='cancelled');
   await assert.rejects(fs.access(warmConfig),{code:'ENOENT'});
   assert.equal((await context(adapter)).isError,true);
-  assert.notEqual(warmRegistration(fake).mcpServers[0].args[4],warmed.mcpServers[0].args[4]);
+  assert.notEqual(warmRegistration(fake).connectionId,warmed.connectionId);
 });
 
-test('a send during tool discovery claims that standby and waits without opening a second connection',async t=>{
-  const { request, fake, chat, route, id } = await chatFixture(t, { prewarm: true });
-  let release;
-  fake.onRegister=({mcpServers})=>{
-    if(!mcpServers[0]?.args[4].startsWith('warm-'))return;
-    return new Promise(resolve=>{release=resolve;});
-  };
-  await request(route+'/turn',body());
-  await until(()=>fake.prompts.length===1);
+async function finishAndPrewarm({fake, chat}, onRegister) {
+  const index = fake.registrations.length;
+  fake.onRegister = onRegister;
   fake.pending.get(chat.sessionId)({stopReason:'end_turn'});
-  await until(()=>Boolean(release));
-  const warming=warmRegistration(fake);
-  const input=body();
-  try{
-    const concurrent=await Promise.all([request(route+'/turn',input),request(route+'/turn',input)]);
-    assert.deepEqual(concurrent.map(response=>response.status).sort(),[200,202]);
-    assert.equal((await request(route+'/turn',body())).status,409);
-    const adapter=await nativeClient(t,fake,id);
-    assert.equal((await adapter.callTool({name:'figma_context',arguments:{}})).isError,true);
-    assert.equal(fake.prompts.length,1);
-    assert.equal(fake.registrations.length,3);
-  }finally{release();}
-  await until(()=>fake.prompts.length===2);
-  assert.equal(fake.prompts[1].process,warming.process);
-  assert.equal(startedRegistration(chat).prewarmHit,true);
-  assert.equal(startedRegistration(chat).prewarmState,'joined');
-  assert.ok(startedRegistration(chat).waitMs>0);
-  assert.equal(fake.registrations.length,3);
-});
+  await until(() => fake.registrations[index]);
+  fake.onRegister = undefined;
+  return fake.registrations[index];
+}
 
-test('cancellation and registration failure while waiting on in-flight prewarm close the claimed connection',async t=>{
-  for(const ending of ['cancel','failure'])await t.test(ending,async t=>{
-    const { request, fake, chat, route, id } = await chatFixture(t, { prewarm: true });
-    let endWarm;
-    fake.onRegister=({mcpServers})=>{
-      if(!mcpServers[0]?.args[4].startsWith('warm-'))return;
-      return new Promise((_,reject)=>{endWarm=()=>reject(startupError());});
-    };
-    await request(route+'/turn',body());
-    await until(()=>fake.prompts.length===1);
-    fake.pending.get(chat.sessionId)({stopReason:'end_turn'});
-    await until(()=>Boolean(endWarm));
-    const warming=warmRegistration(fake);
-    const input=body();
-    try{
-      await request(route+'/turn',input);
-      const adapter=await nativeClient(t,fake,id);
-      assert.equal((await adapter.callTool({name:'figma_context',arguments:{}})).isError,true);
-      assert.equal(chat.state,'connecting');
-      assert.equal(fake.registrations.length,3);
-      if(ending==='cancel'){
-        await request(route+'/cancel',{requestId:input.requestId});
-        await until(()=>chat.state==='cancelled');
-        assert.equal(fake.prompts.length,1);
-        assert.equal(fake.registrations.length,3);
-        assert.equal(chat.events.some(e=>e.kind==='started'&&e.requestId===input.requestId),false);
-      }else{
-        endWarm();
-        await until(()=>fake.prompts.length===2);
-        assert.equal(fake.registrations.length,4);
-        assert.notEqual(fake.prompts[1].process,warming.process);
-        assert.equal(startedRegistration(chat).prewarmState,'cold');
-        assert.equal(startedRegistration(chat).prewarmHit,false);
+test('a send during tool discovery claims the standby without opening a second connection', async t => {
+  for (const ending of ['ready', 'cancel', 'failure']) await t.test(ending, async t => {
+    const bridge = await runningTurn(t, { prewarm: true });
+    const { request, fake, chat, route, id } = bridge;
+    const discovery = Promise.withResolvers();
+    const warming = await finishAndPrewarm(bridge, () => discovery.promise);
+    const input = body();
+    try {
+      const concurrent = await Promise.all([request(route+'/turn', input), request(route+'/turn', input)]);
+      assert.deepEqual(concurrent.map(response => response.status).sort(), [200, 202]);
+      assert.equal((await request(route+'/turn', body())).status, 409);
+      const adapter = await nativeClient(t, fake, id);
+      assert.equal((await adapter.callTool({name:'figma_context', arguments:{}})).isError, true);
+      assert.equal(chat.state, 'connecting');
+      assert.equal(fake.prompts.length, 1);
+      assert.equal(fake.registrations.length, 3);
+      if (ending === 'cancel') {
+        await request(route+'/cancel', {requestId:input.requestId});
+        await until(() => chat.state === 'cancelled');
+        assert.equal(fake.prompts.length, 1);
+        assert.equal(fake.registrations.length, 3);
+        assert.equal(chat.events.some(e => e.kind==='started' && e.requestId===input.requestId), false);
+      } else {
+        const joined = ending === 'ready';
+        if (joined) discovery.resolve();
+        else discovery.reject(startupError());
+        await until(() => fake.prompts.length === 2);
+        const started = startedRegistration(chat);
+        assert.equal(fake.registrations.length, joined ? 3 : 4);
+        assert.equal(fake.prompts[1].process === warming.process, joined);
+        assert.equal(started.prewarmHit, joined);
+        assert.equal(started.prewarmState, joined ? 'joined' : 'cold');
+        if (joined) assert.ok(started.waitMs > 0);
       }
-      assert.equal(warming.process.closed,true);
-    }finally{endWarm();}
+      if (ending !== 'ready') assert.equal(warming.process.closed, true);
+    } finally { discovery.reject(startupError()); }
   });
 });
 
-test('speculative startup failures use a cold native connection and never submit twice',async t=>{
-  const { request, fake, chat, route, id } = await chatFixture(t, { prewarm: true });
-  fake.onRegister=({mcpServers})=>{if(mcpServers[0]?.args[4].startsWith('warm-'))throw startupError();};
-  await request(route+'/turn',body());
-  await until(()=>fake.prompts.length===1);
-  fake.pending.get(chat.sessionId)({stopReason:'end_turn'});
-  await until(()=>warmRegistration(fake)?.process.closed);
-  assert.equal(chat.state,'done');
-  assert.equal(chat.events.filter(e=>e.kind==='finished').length,1);
-  fake.onRegister=undefined;
-  await request(route+'/turn',body());
-  await until(()=>fake.prompts.length===2);
-  assert.equal(startedRegistration(chat).transport,'native');
-  assert.equal(startedRegistration(chat).prewarmHit,false);
-  fake.pending.get(chat.sessionId)({stopReason:'end_turn'});
-  await until(()=>Boolean(warmRegistration(fake)&&!warmRegistration(fake).process.closed));
-  const warmed=warmRegistration(fake);
+test('an idle standby failure leaves the completed turn intact and the next send cold', async t => {
+  const bridge = await runningTurn(t, { prewarm: true });
+  const { request, fake, chat, route } = bridge;
+  const failed = await finishAndPrewarm(bridge, () => { throw startupError(); });
+  await until(() => failed.process.closed);
+  assert.equal(chat.state, 'done');
+  assert.equal(chat.events.filter(e => e.kind === 'finished').length, 1);
+  await request(route+'/turn', body());
+  await until(() => fake.prompts.length === 2);
+  assert.equal(startedRegistration(chat).transport, 'native');
+  assert.equal(startedRegistration(chat).prewarmHit, false);
+  const recovered = await finishAndPrewarm(bridge);
+  assert.equal(recovered.sessionId, chat.sessionId);
+  assert.ok(!recovered.process.closed);
+});
+
+test('failed warm configuration and cold startup cannot dispatch another prompt', async t => {
+  const bridge = await runningTurn(t, { prewarm: true });
+  const { request, fake, chat, route, id } = bridge;
+  const warmed = await finishAndPrewarm(bridge);
   await nativeClient(t,fake,id);
   fake.onConfigure=({process})=>{if(process===warmed.process)throw Error('Warm configuration unavailable');};
   fake.onRegister=({mcpServers})=>{if(mcpServers.length)throw startupError();};
   await request(route+'/turn',body());
   await until(()=>chat.state==='failed');
   assert.equal(warmed.process.closed,true);
-  assert.equal(fake.prompts.length,2);
+  assert.equal(fake.prompts.length,1);
   assert.equal(chat.events.at(-1).data.mcpRegistration.reason,'startup-failed');
-  assert.equal(chat.events.filter(e=>e.kind==='started').length,2);
+  assert.equal(chat.events.filter(e=>e.kind==='started').length,1);
 });
 
 test('cancelling while configuring a claimed standby sends no prompt and does not retry',async t=>{
-  const { request, fake, chat, route, id } = await runningTurn(t, { prewarm: true });
-  fake.pending.get(chat.sessionId)({stopReason:'end_turn'});
-  await until(()=>Boolean(warmRegistration(fake)));
-  const warmed=warmRegistration(fake);
+  const bridge = await runningTurn(t, { prewarm: true });
+  const { request, fake, chat, route, id } = bridge;
+  const warmed = await finishAndPrewarm(bridge);
   await nativeClient(t,fake,id);
   let configuring=false;
   fake.onConfigure=({process})=>{
@@ -910,13 +875,14 @@ test('cancelling while configuring a claimed standby sends no prompt and does no
 });
 
 test('an expired standby is closed and can never be claimed',async t=>{
-  const { request, fake, chat, route } = await runningTurn(t, { prewarm: true, prewarmTtlMs: 60 });
-  fake.pending.get(chat.sessionId)({stopReason:'end_turn'});
-  await until(()=>warmRegistration(fake)?.process.closed);
+  const bridge = await runningTurn(t, { prewarm: true, prewarmTtlMs: 60 });
+  const { request, fake, chat, route } = bridge;
+  const expired = await finishAndPrewarm(bridge);
+  await until(() => expired.process.closed);
   await request(route+'/turn',body());
   await until(()=>fake.prompts.length===2);
   assert.equal(startedRegistration(chat).prewarmHit,false);
-  assert.notEqual(fake.prompts[1].process,warmRegistration(fake).process);
+  assert.notEqual(fake.prompts[1].process,expired.process);
 });
 
 test('chat navigation, panel disconnect and unhealthy discovery retire the idle native connection',async t=>{
@@ -925,13 +891,10 @@ test('chat navigation, panel disconnect and unhealthy discovery retire the idle 
   const other = await createChat(request);
   const peer = await canvasPeer(t,bridge);
   const finishTurn=async count=>{
-    const previous=warmRegistration(fake);
     await request(route+'/turn',body());
     await until(()=>fake.prompts.length===count);
     assert.equal(startedRegistration(chat).prewarmHit,false);
-    fake.pending.get(chat.sessionId)({stopReason:'end_turn'});
-    await until(()=>Boolean(warmRegistration(fake)&&warmRegistration(fake)!==previous));
-    return warmRegistration(fake);
+    return finishAndPrewarm(bridge);
   };
   const first=await finishTurn(1);
   peer.send({type:'chat_view',chatId:other.id});
