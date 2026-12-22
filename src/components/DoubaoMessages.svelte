@@ -66,7 +66,7 @@
   {@const stopped = reply.outcome.reply === 'cancelled' || !reply.done && (stopping || chatState === 'cancelling')}
   {@const permissions = stopped ? [] : reply.permissions}
   {@const questions = reply.questions.filter(({ resolution }: any) => !stopped || resolution && (resolution.action !== 'cancel' || resolution.closedByUser))}
-  {@const previewGeneratedImages = reply.done && !reply.images.some((asset: any) => asset.source === 'published')}
+  {@const previewGeneratedImages = !reply.images.some((asset: any) => asset.source === 'published')}
   {@const layers = reply.canvas ? unlinkedLayers([...reply.canvas.primary, ...reply.canvas.more], reply.body, previewGeneratedImages) : []}
   {@const unavailable = reply.unavailable}
   {@const failedIndex = fileIndexFailed && reply.requestId === lastFiles}

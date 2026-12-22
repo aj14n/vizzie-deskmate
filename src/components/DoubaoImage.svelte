@@ -17,12 +17,16 @@
   } = $props();
   let url = $state(''), error = $state(''), dimensions = $state(''), retry = $state(0);
   let blob: Blob | undefined;
+  // Replaying later messages can replace the descriptor without changing the asset.
+  const assetId = $derived(asset.id);
+  const mime = $derived(asset.mimeType);
+  const alternate = $derived(asset.fallback);
   const imageName = $derived(asset.name || '图片');
   const kind = $derived(asset.mimeType?.startsWith('image/')
     ? asset.mimeType.slice(6).toUpperCase().replace('JPEG', 'JPG')
     : imageName.includes('.') ? imageName.split('.').at(-1)?.toUpperCase().slice(0, 4) : 'FILE');
-  const key = $derived(fileKey + '/' + chatId + '/' + asset.id);
-  const shouldPreview = $derived(!attachment || /^image\/(png|jpeg|webp)$/.test(asset.mimeType || ''));
+  const key = $derived(fileKey + '/' + chatId + '/' + assetId);
+  const shouldPreview = $derived(!asset.unsaved && (!attachment || /^image\/(png|jpeg|webp)$/.test(mime || '')));
   const originalSize = $derived(asset.width && asset.height ? asset.width + ' × ' + asset.height : dimensions);
   const meta = $derived(attachment ? [kind, sizeLabel(asset.bytes)] : [originalSize, kind]);
 
@@ -34,7 +38,7 @@
   }
 
   $effect(() => {
-    if (!shouldPreview || asset.unsaved) return;
+    if (!shouldPreview) return;
     retry;
     const abort = new AbortController();
     let objectUrl: string;
@@ -42,8 +46,8 @@
     blob = undefined;
     const base = `http://localhost:${CONNECTOR_PORT}/chats/${chatId}/`;
     const options = { headers: { Authorization: 'Bearer ' + token }, signal: abort.signal };
-    const { fallback, mimeType } = asset;
-    void fetch(base + 'assets/' + asset.id, options).then(async response => {
+    const fallback = alternate, mimeType = mime;
+    void fetch(base + 'assets/' + assetId, options).then(async response => {
       if (fallback && [400, 404].includes(response.status)) response = await fetch(base + 'files/' + fallback, options);
       if (!response.ok) throw Error();
       const data = await response.blob();
@@ -63,7 +67,7 @@
     if (!output || !sendNative) return;
     let active = true;
     const resource = key;
-    void requestPlacement(sendNative, { action: 'lookup', fileKey, chatId, assetId: asset.id })
+    void requestPlacement(sendNative, { action: 'lookup', fileKey, chatId, assetId })
       .then(result => {
         if (!active || placing.has(resource)) return;
         if (result.existing) placed.add(resource);
