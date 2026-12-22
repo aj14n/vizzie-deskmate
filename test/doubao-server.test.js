@@ -2945,6 +2945,8 @@ test('reopening a delivery keeps real write receipts and protects the original p
   // The last two writes landed, but the agent never linked their receipts.
   const more=items.slice(1);
   const rest=outputLinks(await createPosters(client,more),more);
+  // Older connectors saved the write without a batch ID.
+  delete first.chat.events.findLast(e=>e.kind==='canvas_started'&&e.data.writes).data.batchId;
   await first.finish();
   assert.equal(first.bridge.b.store.list()[0].latestOutcome.delivery.verified,1);
 
