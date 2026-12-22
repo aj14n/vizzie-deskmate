@@ -5,6 +5,39 @@ import { latestTurnOutcome } from './doubao-reply.js';
 
 export const validId = value => typeof value === 'string' && /^[a-f0-9-]{36}$/i.test(value);
 
+export function historyOnlyError(error) {
+  return error?.data?.reason === 'stop_unconfirmed' ||
+    error?.message === 'Internal error: Execution could not be confirmed stopped. This session is history-only.';
+}
+
+const legacyInputErrors = new Set([
+  'Invalid params: File references on this host require client fs/read_text_file support.',
+  '文件不属于本轮附件。',
+]);
+
+// Only a missing session with a complete local history of rejected inputs can be
+// replaced. A gap, an actual native answer, a cancellation or an uncertain turn
+// must preserve the existing binding, even if load says "Resource not found".
+export function onlyRejectedPrompts(chat) {
+  const { events, sessionId, requestId } = chat;
+  if (!sessionId || chat.nativeSessionId || chat.historyOnly || events.length !== chat.seq ||
+      events.at(-1)?.kind !== 'user' || events.at(-1).requestId !== requestId) return false;
+  let matched = false;
+  for (let i = 0; i < events.length - 1;) {
+    const user = events[i++];
+    const started = events[i]?.kind === 'started' ? events[i++] : null;
+    const finished = events[i++];
+    if (user.kind !== 'user' || finished?.kind !== 'finished' || finished.requestId !== user.requestId ||
+        finished.data.state !== 'failed' || chat.requests[user.requestId]?.state !== 'failed') return false;
+    if (!started) continue;
+    if (started.requestId !== user.requestId) return false;
+    const legacy = started.data.attachments?.length && legacyInputErrors.has(finished.data.error);
+    if (finished.data.rejected !== true && !legacy) return false;
+    if (started.data.sessionId === sessionId) matched = true;
+  }
+  return matched;
+}
+
 export class DoubaoStore {
   constructor(root, identity, {eventLimit=40000}={}) {
     if(!Number.isSafeInteger(eventLimit)||eventLimit<16||eventLimit>40000)throw Error('会话事件限额无效。');
@@ -16,6 +49,8 @@ export class DoubaoStore {
       if (!name.endsWith('.json') || !validId(name.slice(0, -5))) continue;
       const chat = JSON.parse(fs.readFileSync(path.join(this.root, name), 'utf8'));
       if (!validId(chat.id)) throw Error('会话存储损坏，请从本机备份恢复。');
+      if (chat.events.some(event => event.kind === 'finished' &&
+          (event.data.historyOnly === true || historyOnlyError({ message: event.data.error })))) chat.historyOnly = true;
       // ACP is called only after started has been persisted. Recover only the
       // exact pre-dispatch state, leaving older or ambiguous records interrupted.
       const request=validId(chat.requestId) && chat.requests?.[chat.requestId];
