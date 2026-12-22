@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, onDestroy, tick } from 'svelte';
+  import { formatBytes } from './reply-assets.js';
   import { makeId } from '../utils';
   import '../v7.css';
   import { icon, mark } from '../v7-icons.js';
@@ -1825,12 +1826,6 @@
       const details = await snapshot();
       if (selection === previous && popover === 'selection') selection = details;
     } catch (e) { if (popover === 'selection') fail(e); }
-  }
-
-  function formatBytes(bytes: number) {
-    if (bytes < 1024) return bytes + ' B';
-    if (bytes < 1024 * 1024) return Math.round(bytes / 1024) + ' KB';
-    return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
   }
 
   function windowKeydown(e: KeyboardEvent) {

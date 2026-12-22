@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { CONNECTOR_PORT } from '../doubao-plugin-config.js';
+  import { fetchReplyAsset, fileExtension } from './reply-assets.js';
   import { icon } from '../v7-icons.js';
 
   let { file, chatId, requestId, token, exported = false, label }: {
@@ -7,7 +7,7 @@
     file: { id: string; name: string; fallback?: string }; chatId: string; requestId: string; token: string; exported?: boolean;
   } = $props();
 
-  const extension = $derived(file.name.includes('.') ? file.name.split('.').at(-1)?.toUpperCase().slice(0, 4) : 'FILE');
+  const extension = $derived(fileExtension(file.name));
   let saving = $state(false), error = $state('');
 
   async function save() {
@@ -16,10 +16,7 @@
     error = '';
     try {
       const route = exported ? `assets/${file.id}` : `files/${requestId}/${file.id}`;
-      const base = `http://localhost:${CONNECTOR_PORT}/chats/${chatId}/`;
-      const headers = { Authorization: 'Bearer ' + token };
-      let response = await fetch(base + route, { headers });
-      if (file.fallback && [400, 404].includes(response.status)) response = await fetch(base + 'files/' + file.fallback, { headers });
+      const response = await fetchReplyAsset(chatId, token, route, file.fallback);
       if (response.status === 404) {
         error = '文件无法下载，可能已更改或被移除。';
         return;
