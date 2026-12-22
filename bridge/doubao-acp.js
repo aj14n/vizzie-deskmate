@@ -40,10 +40,8 @@ export class DoubaoACP extends EventEmitter {
     this.buffer = '';
     this.decoder = new StringDecoder('utf8');
   }
-  async start() {
-    if (this.ready) return this.ready;
-    this.ready = this.connect();
-    return this.ready;
+  start() {
+    return this.ready ??= this.connect();
   }
   async connect() {
     const { binary, cwd, model, effort, readTextFile, formElicitation } = this.options;
@@ -63,7 +61,6 @@ export class DoubaoACP extends EventEmitter {
       clientInfo: { name: 'vizzie-deskmate', version: VERSION } });
     if (info.agentInfo?.name === 'doubao') requireCompatibleCli(info.agentInfo.version);
     if (!info.agentCapabilities?.loadSession) throw Error('此豆包版本不支持原生会话恢复。');
-    this.info = info;
     return info;
   }
   consume(bytes) {

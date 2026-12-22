@@ -253,6 +253,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
   if(!/^[a-f0-9]{64}$/.test(token))throw Error('本地配对数据损坏。');
   const userId=identity||await account(binary,true);
   const store=new DoubaoStore(path.join(root,'chats'),userId,{eventLimit});
+  const hasActiveChats = () => [...store.chats.values()].some(chat => activeStates.has(chat.state));
   // Timing records contain only local, session-scoped aliases and fixed labels.
   const timingFile=path.join(store.root,'canvas-timing.ndjson');
   const salt=randomBytes(16);
@@ -282,7 +283,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
   const nativeOnly = () => enterpriseConfigured ||= fs.existsSync(nativeFile);
   const provider = nativeOnly() ? null : teamPackageOptions ?? await loadTeamProvider(root);
   const knowledge = provider ? teamPackageManager({root, ...provider,
-    busy:()=>[...store.chats.values()].some(c=>activeStates.has(c.state)) || maintenanceUntil>Date.now(),
+    busy:()=>hasActiveChats() || maintenanceUntil>Date.now(),
     reload:async installed=>{ await checkAccount(); await invalidatePrewarm(); return reloadDiscovery(installed); },
   }) : null;
   const isManaged = name => !!knowledge && !nativeOnly() && name === knowledge.paths.name;
@@ -369,13 +370,9 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
   // Pause the inactivity deadline during permission and question prompts.
   function refreshPromptTimeout(turn) {
     if (!turn) return;
-    if (!turn.prompted || turn.chat.cancelRequested || turn.chat.state !== 'running') {
-      clearTimeout(turn.idleTimer);
-      turn.idleTimer = undefined;
-      return;
-    }
-    const toolRunning=turn.runningTools.size>0;
     clearTimeout(turn.idleTimer);
+    if (!turn.prompted || turn.chat.cancelRequested || turn.chat.state !== 'running') return;
+    const toolRunning=turn.runningTools.size>0;
     turn.idleTimer = setTimeout(() => {
       trace(toolRunning?'tool_idle':'agent_idle',turn.requestId);
       turn.rejectPrompt(Error(toolRunning ? '工具长时间未返回进度，本轮已停止。' : '豆包长时间未返回进度，本轮已停止。'));
@@ -473,9 +470,10 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         }).catch(error=>reply(error.message));
         return;
       }
-      if(activeRequest(turn,message))turn.executionSeen=true;
+      const active=activeRequest(turn,message);
+      if(active)turn.executionSeen=true;
       if (message.method === 'elicitation/create') {
-        if (!activeRequest(turn, message)) return reply(null, { action: 'cancel' });
+        if (!active) return reply(null, { action: 'cancel' });
         const { mode, message: prompt, requestedSchema } = message.params;
         const form = mode === 'form' && readElicitation(prompt, requestedSchema);
         if (!form) return reply(null, { action: 'decline' });
@@ -492,7 +490,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         return;
       }
       if(message.method!=='session/request_permission')return reply('此 ACP 方法不可用。');
-      if(!activeRequest(turn,message))return reply(null,{outcome:{outcome:'cancelled'}});
+      if(!active)return reply(null,{outcome:{outcome:'cancelled'}});
       const chat=turn.chat;
       if(!store.hasCapacity(chat,3)){
         stopForQuota(chat);
@@ -649,13 +647,9 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     return recoveringDiscovery;
   }
   function showImage(chat,asset,requestId,source,canvasCallId){
-    chat.publishedImages||={};
-    const key=[requestId,source,canvasCallId||'',asset.id].join('/');
-    if(!chat.publishedImages[key]){
-      if(!publish(chat,'image',{...asset,source,...(canvasCallId?{canvasCallId}:{})},requestId))throw Error(chat.limitError);
-      chat.publishedImages[key]=true;
-      store.save(chat);
-    }
+    const sent=chat.events.findLast(({kind,requestId:id,data})=>kind==='image' && id===requestId &&
+      data.source===source && data.canvasCallId===canvasCallId && data.id===asset.id);
+    if(!sent && !publish(chat,'image',{...asset,source,...(canvasCallId?{canvasCallId}:{})},requestId))throw Error(chat.limitError);
     return asset;
   }
   async function retainCanvasImages(chat,result,requestId,callId){
@@ -996,8 +990,8 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     const candidate=rememberCanvasWrite(call.chat,call.binding,call.callId,Date.now());
     if(candidate)for(const peer of peers)if(canLookUp(peer,candidate)&&peer.receiptBudget>0)queueReceiptLookup(peer,candidate);
   }
-  const registration=(startedAt,transport,detail)=>({transport,durationMs:Math.round(performance.now()-startedAt),...detail});
-  const registrationFailure=(startedAt,error,reason,detail)=>Object.assign(error,{mcpRegistration:registration(startedAt,null,{reason,...detail})});
+  const registration=(startedAt,transport)=>({transport,durationMs:Math.round(performance.now()-startedAt)});
+  const registrationFailure=(startedAt,error,reason)=>Object.assign(error,{mcpRegistration:{...registration(startedAt,null),reason}});
   const unknownRegistration=startedAt=>registrationFailure(startedAt,Error('无法确认豆包原生 MCP 工具目录已就绪，本轮未发送。'),'readiness-unknown');
   const openSession=(client,sessionId,workspace,mcpServers)=>sessionId
     ? client.load(sessionId,workspace,mcpServers) : client.create(workspace,mcpServers);
@@ -1016,8 +1010,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         return {info,mcp:marker()==='ready'?registration(startedAt,'native'):null};
       }catch(error){
         checkCurrent();
-        const reason=acpRegistrationFailure(error);
-        throw registrationFailure(startedAt,error,reason);
+        throw registrationFailure(startedAt,error,acpRegistrationFailure(error));
       }
     }finally{
       try{fs.rmSync(readyFile,{force:true});}catch{/* This marker carries no credentials. */}
@@ -1100,13 +1093,13 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       turn.warmSlot=null;
     }
   }
-  async function ensure(turn,chatWorkspace,checkCancelled){
+  async function ensure(turn,readTextFile,checkCancelled){
     const {chat,requestId}=turn;
     const startedAt=performance.now();
     const register=sessionId=>{
-      const native=createConnection(chatWorkspace,requestId,turn.readTextFile);
+      const native=createConnection(chat.cwd,requestId,readTextFile);
       attachConnection(turn,native);
-      return registerNative(native,chat,chatWorkspace,sessionId,startedAt,checkCancelled);
+      return registerNative(native,chat,chat.cwd,sessionId,startedAt,checkCancelled);
     };
     let previous=chat.sessionId, prepared;
     try { prepared=await register(previous); }
@@ -1123,8 +1116,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     if(!info||typeof sessionId!=='string'||!sessionId||info.sessionId&&info.sessionId!==sessionId)throw unknownRegistration(startedAt);
     if([...store.chats.values()].some(other=>other!==chat&&other.sessionId===sessionId))throw Error('此豆包会话已绑定到设计同桌的其他对话。');
     // Save a known native ID even when the catalog could not be verified.
-    chat.cwd=chatWorkspace;chat.sessionId=sessionId;
-    if(mcp)chat.config=info.configOptions;
+    chat.sessionId=sessionId;
     store.save(chat);
     if(!mcp)throw unknownRegistration(startedAt);
     turn.sessionId=sessionId;
@@ -1148,7 +1140,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     checkCancelled();
     if(turn.connection.disconnected)throw turn.connection.disconnected;
     if(permissionOption)turn.chat.permissionMode=mode;
-    turn.chat.model=modelId;turn.chat.effort=effort;turn.chat.config=info.configOptions;
+    turn.chat.model=modelId;turn.chat.effort=effort;
   }
   async function checkAccount(signal) {
     if (identity) return;
@@ -1216,7 +1208,6 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       const inputs=await saveInputs(chat,files);
       files = null;
       turn.resources=new Map();
-      turn.readTextFile=inputs.attachments.length>0;
       const python=await installedPython(root);
       checkCancelled();
       const modelId=body.model||chat.model||preferred.model;const model=catalog.find(m=>m.id===modelId);
@@ -1250,16 +1241,14 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
           await configureTurn(turn,prepared.info,modelId,effort,mode,checkCancelled);
         }catch{
           await closeConnection(turn.connection);
-          checkCancelled();
           prepared=null;
         }
       }
-      const prewarmHit=!!prepared;
       if(!prepared){
         checkCancelled();
         if(turn.connection&&!identity)await checkAccount();
         checkCancelled();
-        prepared=await ensure(turn,chatWorkspace,checkCancelled);
+        prepared=await ensure(turn,inputs.attachments.length>0,checkCancelled);
         waitMs=Math.round(performance.now()-waitingSince);
         checkCancelled();
         await configureTurn(turn,prepared.info,modelId,effort,mode,checkCancelled);
@@ -1292,7 +1281,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       const text = userText(body);
       publish(chat,'started',{attachments,sessionId:turn.sessionId,
         ...(turn.verifyHistory ? { verifyHistory: true } : {}), ...(body.skill ? { sentText: text } : {}),
-        model:modelId,modelName:model.name,effort,permissionMode:chat.permissionMode,binding,mcpRegistration:{...prepared.mcp,prewarmHit,prewarmState:prepared.prewarmState||'cold',waitMs}});
+        model:modelId,modelName:model.name,effort,permissionMode:chat.permissionMode,binding,mcpRegistration:{...prepared.mcp,prewarmHit:!!prepared.prewarmState,prewarmState:prepared.prewarmState||'cold',waitMs}});
       checkCancelled();
       const interruption = new Promise((_, reject) => { turn.rejectPrompt = reject; });
       turn.prompted=true;
@@ -1378,9 +1367,9 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         if(!active())return send(401,{error:'本轮 MCP 连接已过期。'});
         const body=JSON.parse(Buffer.concat(chunks).toString('utf8'));
         if(body.method==='tools/call')scope.turn.executionSeen=true;
-        const {chat,binding,selection,selectionImages,python}=scope;
+        const {chat,binding,selection,selectionImages,python,turn}=scope;
         const {requestId}=binding;
-        refreshPromptTimeout(scope.turn);
+        refreshPromptTimeout(turn);
         const checkActive=()=>{if(!active())throw Error('本轮 MCP 连接已过期。');};
         await handleMcp(req,res,body,{
           context:nodeId=>{
@@ -1389,7 +1378,6 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
               ...(peer?{pagedReads:peer.target.pagedReads}:{})};
           },
           delivery:async args=>{
-            const {turn}=scope;
             if(turn.selection.detached && args.action!=='status')throw Error('未附带画布时只能查看已有作品。');
             if(turn.checkingDelivery || [...canvasCalls.values()].some(call=>call.chat===chat && call.writes))
               throw Error('请等待本批画布操作返回后再核验。');
@@ -1410,7 +1398,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
           },
           runtime:{workspace:chat.cwd,...(python?{python}:{})},
           checkActive,
-          execute:(args,callId)=>withNativeOperation(scope.turn,args,
+          execute:(args,callId)=>withNativeOperation(turn,args,
             claim=>executeCanvas(chat,binding,args,callId,res,claim)),
           observe:data=>{
             if(data.name && ['figma_context','figma_operations','figma_delivery'].includes(data.name))
@@ -1432,7 +1420,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
             return {name:reference.name,path:reference.path};
           },
         });
-        if(active())refreshPromptTimeout(scope.turn);
+        if(active())refreshPromptTimeout(turn);
       }catch(error){if(!res.headersSent)send(400,{error:error.message});else res.end();}
       return;
     }
@@ -1535,7 +1523,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
           if(!body || typeof body.version!=='string' || Object.keys(body).some(k=>k!=='version'&&k!=='recovery'&&k!=='automatic') ||
              (Object.hasOwn(body,'automatic')&&(body.automatic!==true||port===4332||body.recovery)) ||
              (Object.hasOwn(body,'recovery')&&!validRecovery(body.recovery))) return send(400,{error:'更新请求无效。'});
-          const busy = !!teamSync || [...store.chats.values()].some(c => activeStates.has(c.state))
+          const busy = !!teamSync || hasActiveChats()
             || closing || maintenanceUntil > Date.now() || knowledge?.switching();
           return send(202, receipt(updater.start(body.version, busy, body.recovery, body.automatic)));
         } catch(error) {
@@ -1550,7 +1538,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         if(knowledge?.switching())return send(409,{code:'active_tasks',error:'知识包正在切换，请稍后重试。'});
         if(!validId(body.owner))return send(400,{error:'维护操作标识无效。'});
         if(maintenanceUntil>Date.now()&&maintenanceOwner!==body.owner)return send(409,{error:'另一个维护操作正在进行，请稍后重试。'});
-        if([...store.chats.values()].some(c=>activeStates.has(c.state)))return send(409,{code:'active_tasks',error:'仍有豆包任务运行，请完成任务，或在设计同桌插件中将其终止，再重试。'});
+        if(hasActiveChats())return send(409,{code:'active_tasks',error:'仍有豆包任务运行，请完成任务，或在设计同桌插件中将其终止，再重试。'});
         // Check in the same turn as taking the lease so a follow-up always wins
         // during the grace period, even if it came from a different panel.
         if (body.update === true && updateIdleDelay(store.chats.values())) {
@@ -1562,8 +1550,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       if(req.method==='POST'&&url.pathname==='/refresh')return send(200,await capabilities(skillPackage,true));
       if(req.method==='GET'&&url.pathname==='/chats')return send(200,store.list());
       if(req.method==='POST'&&url.pathname==='/chats'){
-        const permissions = nativePermissionOption();
-        const options = permissions?.options || [];
+        const options = nativePermissionOption()?.options || [];
         const defaultMode = ['ask_always','ask_risky'].find(mode=>options.some(option=>option.value===mode));
         const chat=store.create(defaultMode);
         focusChat(chat.id);
@@ -1619,7 +1606,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         }
         if(body.skill&&!skillPackage)return send(400,{error:'当前面板未配置团队技能。'});
         if(activeStates.has(chat.state))return send(409,{error:'上一条任务还在进行，结束后即可发送。'});
-        if(!store.hasCapacity(chat,8))return send(409,{error:'这段对话已达保存上限，请在新对话中继续。'});
+        if(!store.hasCapacity(chat,8))return send(409,{error:quotaError});
         if(foreground().length>=4)return send(429,{error:'已有 4 个任务在运行，等一个结束后再发送。'});
         const files = prepareInputs(chat, body);
         if(!chat.events.length&&!chat.renamed){
