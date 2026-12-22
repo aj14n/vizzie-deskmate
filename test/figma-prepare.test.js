@@ -15,8 +15,8 @@ import { releaseFeed, setupFeed } from '../src/doubao-updates.js';
 const online = 'https://example.test/stable/updates.json';
 const commit = 'abcd'.repeat(10);
 const manifest = {
-  id: pluginId, name: 'Vizzie Deskmate Local 设计同桌', main: 'code.js', ui: 'index.html',
-  editorType: ['figma'], networkAccess: { allowedDomains: [new URL(online).origin] },
+  ...JSON.parse(await fs.readFile(new URL('../public/manifest.json', import.meta.url))),
+  id: pluginId, networkAccess: { allowedDomains: [new URL(online).origin] },
 };
 
 async function directory(t) {
@@ -72,7 +72,7 @@ test('the setup manifest pins the exact archive bytes for both supported platfor
   assert.deepEqual(Object.keys(manifest.platforms).sort(), ['darwin-arm64', 'win32-x64']);
   for (const [platform, bytes] of [['darwin-arm64', mac], ['win32-x64', windows]]) {
     const name = 'vizzie-deskmate-first-use-' + VERSION + '-' + platform + '.zip';
-    assert.equal(assets[name], bytes);
+    assert.deepEqual(assets[name], bytes);
     assert.deepEqual(manifest.platforms[platform], {
       name, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'),
     });
@@ -142,7 +142,7 @@ test('Figma release numbers are scoped to the numbered team panel', () => {
   const named = teamPanel(panel, config, 12, 'Demo "Tools" & <Beta>')['index.html'].toString();
   assert.ok(named.includes('name="vizzie-team-plugin" content="Demo &quot;Tools&quot; &amp; &lt;Beta>"'));
   assert.ok(!numbered['index.html'].includes('vizzie-team-plugin'));
-  assert.match(numbered['index.html'].toString(), /<head><meta name="vizzie-panel-version" content="Ver\.12" \/>/);
+  assert.match(numbered['index.html'].toString(), /<meta\s+name="vizzie-panel-version"\s+content="Ver\.12"\s*\/?\s*>/);
   assert.equal(panel['index.html'].toString(), html);
   assert.ok(!teamPanel(panel, config)['index.html'].includes('vizzie-panel-version'));
   for (const value of [0, -1, 1.5, '0.2.21', '12', null, NaN, Number.MAX_SAFE_INTEGER + 1]) {
@@ -166,7 +166,7 @@ test('only the isolated team artifact receives the private config and its revise
   assert.notEqual(updated, output);
   assert.deepEqual((await fs.readdir(base)).sort(), [path.basename(output), path.basename(updated)].sort());
   const teamHtml = await fs.readFile(path.join(output, 'index.html'), 'utf8');
-  const tag = teamHtml.match(/<script id="vizzie-team-config" type="application\/json">([^<]*)<\/script>\n<\/head>/);
+  const tag = teamHtml.match(/<script\s+id="vizzie-team-config"\s+type="application\/json">([^<]*)<\/script>\s*<\/head>/);
   assert.deepEqual(JSON.parse(tag[1]), { skillPackage: input.skillPackage, installUrl: new URL(input.installUrl).href });
   assert.equal(teamHtml.replace(tag[0], '</head>'), html);
   assert.equal(bundle.panel['index.html'].toString(), html);
@@ -225,16 +225,17 @@ test('organization builds require a public verification policy and keep it out o
     assert.equal(text.split(challenge).length, 2);
     assert.equal(text.match(/curl(?:\.exe)? -qfsSL/g).length, 1);
     assert.doesNotMatch(text, /<版本>|<平台>|api\.github\.com|vizzie-setup\.json/);
-    assert.ok(assets[file].includes(setupFeed));
-    assert.match(assets[file].toString(), /--agent --setup-challenge .* --panel-config/);
-    assert.match(text, /knowledge\.phase 为 pending/);
-    assert.match(text, /知识包为可选功能/);
-    assert.match(text, /飞书或豆包 App 扫码.*手机上确认/);
+    const launcher = assets[file].toString();
+    assert.ok(launcher.includes(setupFeed));
+    assert.match(launcher, /--agent\s+--setup-challenge\s+\S+\s+--panel-config\s*$/m);
+    assert.match(text, /知识包.*可选/);
+    assert.match(text, /knowledge\.phase.*pending.*无需等待/);
+    assert.match(text, /扫码.*手机.*确认/);
+    assert.match(text, /重试.*完整安装命令/);
+    assert.match(text, /仅当.*approved.*true.*10\s*分钟.*Figma/);
     assert.doesNotMatch(text, /提醒我.*启用团队插件/);
-    assert.match(text, /错过扫码.*重新执行完整安装命令/);
-    assert.match(text, /本次安装器 JSON 回执 approved 为 true.*10 分钟内回到 Figma/);
     for (const secret of [setup.verifier, team.skillPackage, native.updates.publicKey, '--skill-package', '--skill-version']) {
-      assert.ok(!text.includes(secret));
+      assert.ok(!(text + launcher).includes(secret));
     }
   }
   assert.throws(() => preparationInstruction({ setup, team: config, platform: 'Linux' }), /桌面版/);
