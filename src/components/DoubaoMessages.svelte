@@ -119,7 +119,9 @@
           </div>
         {/if}
         {#if message.text || message.skill}
-          <div>{#if message.skill}<span class="vd-inline-token" title={message.skill}>{@html icon('skill')}<span>{skills.find(skill => skill.name === message.skill)?.displayName || message.skill}</span></span>{/if}<span class="user-text">{message.text || ''}</span></div>
+          {@const text = message.text || ''}
+          {@const offset = message.skillOffset || 0}
+          <div class="user-text">{text.slice(0, offset)}{#if message.skill}<span class="vd-inline-token" title={message.skill}>{@html icon('skill')}<span>{skills.find(skill => skill.name === message.skill)?.displayName || message.skill}</span></span>{/if}{text.slice(offset)}</div>
         {/if}
       </div>
     </div>

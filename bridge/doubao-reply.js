@@ -276,6 +276,8 @@ function collectTurns(history, currentState) {
       turn.hasUser = true;
       turn.sentAt = event.at;
       turn.headers.push({ id: 'user:' + seq, role: 'user', text: data.text, selection: data.selection, skill: data.skill,
+        ...(Number.isSafeInteger(data.skillOffset) ? { skillOffset:data.skillOffset } : {}),
+        ...(data.retryOf ? { retryOf:data.retryOf } : {}),
         ...(data.attachments?.length ? { attachments: data.attachments } : {}) });
     } else if (kind === 'started') {
       turn.started = true;
@@ -339,6 +341,7 @@ function collectTurns(history, currentState) {
           turn.finished = true;
           turn.finishedAt = event.at;
           turn.stopReason = data.stopReason;
+          turn.rejected = data.rejected === true;
         }
       }
       // The revocation warning also fires for reads and cannot override a recovered receipt.
@@ -382,6 +385,7 @@ function turnOutcome(turn) {
   if (!done) return { requestId, reply: null, canvas: null, ...progress };
   let reply;
   if (terminalState === 'cancelled') reply = terminalState;
+  else if (turn.rejected && hasUser) reply = 'not_sent';
   else if (stopReason === 'max_tokens' || stopReason === 'max_turn_requests') reply = 'incomplete';
   else if (stopReason === 'refusal') reply = 'refused';
   else if (terminalState === 'done' && stopReason === 'end_turn') {
@@ -546,5 +550,20 @@ function presentTurn(turn, files) {
 }
 
 export function doubaoReplies(history, currentState, files = {}) {
-  return Array.from(collectTurns(history, currentState).values(), turn => presentTurn(turn, files[turn.requestId] || []));
+  const replies = new Map();
+  for (const turn of collectTurns(history, currentState).values()) {
+    const reply = presentTurn(turn, files[turn.requestId] || []);
+    // Only a successful, explicitly linked retry can supersede a failure.
+    // Identical text, a start event, or a lost response is insufficient.
+    if (turn.finished && turn.started && reply.outcome.reply === 'done') {
+      let previous = reply.headers.find(header => header.role === 'user')?.retryOf;
+      while (previous && replies.get(previous)?.outcome.reply === 'not_sent') {
+        const prior = replies.get(previous);
+        replies.delete(previous);
+        previous = prior.headers.find(header => header.role === 'user')?.retryOf;
+      }
+    }
+    replies.set(turn.requestId, reply);
+  }
+  return [...replies.values()];
 }

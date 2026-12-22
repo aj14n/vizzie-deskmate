@@ -1584,9 +1584,9 @@
         return;
       }
       if (event.kind === 'finished') {
-        if (matchesDraft(value, attempt)) {
+        if (event.data?.state === 'failed' && matchesDraft(value, attempt)) {
           value.retry = attempt;
-          if (event.data?.state === 'failed') value.restored = [...(value.restored || []), attempt.requestId];
+          value.restored = [...(value.restored || []), attempt.requestId];
         }
         delete value.attempt;
         return;
@@ -1652,7 +1652,9 @@
         pageId:captured.pageId, fileKey:captured.fileKey, detached };
       delete currentDraft.retry;
       try {
-        await api(`/chats/${targetId}/turn`, { requestId, panelId: nativeInitId, prompt: text, selection: captured, attachments: files,
+        await api(`/chats/${targetId}/turn`, { requestId,
+          ...(retry && retry.requestId !== requestId && matchesDraft(currentDraft, retry) ? { retryOf:retry.requestId } : {}),
+          panelId: nativeInitId, prompt: text, selection: captured, attachments: files,
           ...(typeof confirmTarget==='string' && confirmTarget !== target ? {confirmTarget}:{}), ...choice },
           AbortSignal.timeout(60_000), !!choice.skill && capabilities?.teamSkillProtocol === 1);
       } catch (e: any) {

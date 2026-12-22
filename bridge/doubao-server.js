@@ -1473,12 +1473,16 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
           prompt:body.prompt,selection,previews:body.selection.nodes.map(n=>n.previewDataUrl||''),attachments:body.attachments||[],
           model:body.model||'',effort:body.effort||'',permissionMode:body.permissionMode||'',skill:body.skill||'',
           ...(body.skill && body.skillOffset ? {skillOffset:body.skillOffset}:{}),
+          ...(body.retryOf ? {retryOf:body.retryOf}:{}),
           ...(body.expectedSkillSource?{expectedSkillSource:body.expectedSkillSource}:{}),
           expectedTeamVersion:body.expectedTeamVersion||'',...(body.expectedSkillHash?{expectedSkillHash:body.expectedSkillHash}:{}),
           ...(body.skill && body.minimumSkillVersion ? { minimumSkillVersion: body.minimumSkillVersion } : {}),
           ...(body.skill&&skillPackage?{skillPackage}:{}),
         })).digest('hex');
         if(chat.requests[body.requestId])return chat.requests[body.requestId].fingerprint===fingerprint?send(200,{chatId:chat.id,requestId:body.requestId,state:chat.requests[body.requestId].state}):send(409,{error:'这条消息与之前发送的内容冲突，请先查看对话记录。'});
+        if(body.retryOf !== undefined && (!validId(body.retryOf) || chat.requests[body.retryOf]?.state !== 'failed')) {
+          return send(400,{error:'找不到要重新发送的原稿。'});
+        }
         if(body.skill&&!skillPackage)return send(400,{error:'当前面板未配置团队技能。'});
         if(activeStates.has(chat.state))return send(409,{error:'上一条任务还在进行，结束后即可发送。'});
         if(!store.hasCapacity(chat,8))return send(409,{error:'这段对话已达保存上限，请在新对话中继续。'});
@@ -1500,7 +1504,9 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         const {nodes,...target}=selection;
         const headerSelection={...target,nodes:nodes.map(({id,name,type})=>({id,name,type}))};
         const attachments=files.filter(file=>file.nodeId===undefined).map(({id,name,mimeType,bytes})=>({id,name,mimeType,bytes:bytes.length,unsaved:true}));
-        publish(chat,'user',{text:body.prompt,selection:headerSelection,skill:body.skill||null,...(attachments.length?{attachments}:{})});
+        publish(chat,'user',{text:body.prompt,selection:headerSelection,skill:body.skill||null,
+          ...(body.skill && body.skillOffset !== undefined ? {skillOffset:body.skillOffset}:{}),
+          ...(body.retryOf ? {retryOf:body.retryOf}:{}),...(attachments.length?{attachments}:{})});
         send(202,{chatId:chat.id,requestId:body.requestId,state:chat.state});
         const { attachments: rawAttachments, selection: snapshot, ...options } = body;
         turn.done=run(turn,options,selection,files);
