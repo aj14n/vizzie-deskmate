@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 
 // Run inside the built panel. Only the Figma host and the connector are simulated.
 function stopWhileWaiting() {
-  const chat = { id: 'A', state: 'idle', events: [], seq: 0 };
+  const chat = { id: 'A', state: 'idle', events: [], seq: 0, updatedAt: Date.now() };
   const cancels = [];
   window.postMessage = ({ pluginMessage }) => {
     if (pluginMessage?.type !== 'init') return;
@@ -22,7 +22,10 @@ function stopWhileWaiting() {
     if (path === '/chats') return Response.json([chat]);
     if (path === '/chats/A' || path === '/chats/A/events') return Response.json(chat);
     if (path.endsWith('/cancel')) {
-      return new Promise(resolve => cancels.push({ path, ...JSON.parse(options.body), ack: () => resolve({ ok: true, json: async () => ({}) }) }));
+      const { promise, resolve } = Promise.withResolvers();
+      const ack = () => resolve({ ok: true, json: async () => ({}) });
+      cancels.push({ path, requestId: JSON.parse(options.body).requestId, ack });
+      return promise;
     }
     return Response.json({});
   };
@@ -43,7 +46,8 @@ function stopWhileWaiting() {
       emit(id, kind, data);
       await tick();
       const button = stop();
-      if (!button?.checkVisibility() || button.disabled) throw Error(id + ' cannot stop');
+      button?.getAnimations().forEach(animation => animation.finish());
+      if (!button?.checkVisibility({ opacityProperty: true, visibilityProperty: true }) || button.disabled) throw Error(id + ' cannot stop');
       const { x, y, width, height } = button.getBoundingClientRect();
       const target = document.elementFromPoint(x + width / 2, y + height / 2);
       if (!button.contains(target)) throw Error(id + ' stop is obscured');
@@ -77,7 +81,7 @@ test('the built panel stops both waiting turns and ignores a late response', asy
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, 'panel.html');
   writeFileSync(file, readFileSync(panel, 'utf8').replace('<head>', () => '<head><script>(' + stopWhileWaiting + ')()</script>'));
-  const { stdout } = await promisify(execFile)(chrome, ['--headless', '--user-data-dir=' + dir, '--no-first-run',
+  const { stdout } = await promisify(execFile)(chrome, ['--headless', '--use-mock-keychain', '--user-data-dir=' + dir, '--no-first-run',
     '--disable-background-networking', '--virtual-time-budget=1000', '--dump-dom', pathToFileURL(file).href], { timeout: 15000 });
   assert.deepEqual(JSON.parse(stdout.match(/<body>([^<]+)<\/body>/)?.[1] ?? 'null'),
     [['/chats/A/cancel', 'turn-a'], ['/chats/A/cancel', 'turn-b']]);
