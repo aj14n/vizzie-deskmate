@@ -72,10 +72,11 @@
   {@const failedIndex = fileIndexFailed && reply.requestId === lastFiles}
   {@const hasOutput = layers.length || reply.images.length || reply.files.length || reply.exports.length || unavailable.length}
   {@const missing = reply.outcome.reply === 'missing_reply'}
-  {@const previous = missing && !reply.body.length && !hasOutput && steps.findLast((step: any) => step.role === 'progress')}
-  {@const replyLabel = reply.outcome.reply && reply.outcome.reply !== 'done'
+  {@const previous = (missing || reply.checkingReply) && !reply.body.length && !hasOutput && steps.findLast((step: any) => step.role === 'progress')}
+  {@const checking = reply.checkingReply && !reply.body.length && !hasOutput && !previous && !stopped}
+  {@const replyLabel = !reply.checkingReply && reply.outcome.reply && reply.outcome.reply !== 'done'
     && !(missing && (hasOutput || reply.notices.length || reply.canvas?.needsReadback)) && replyStatusLabel(reply.outcome)}
-  {@const live = !reply.done && !stopped && chatState === 'running'}
+  {@const live = checking || !reply.done && !stopped && chatState === 'running'}
   {#each reply.headers.filter((item: any) => item.role === 'user') as message (message.id)}
     {@const nodes = message.selection?.nodes}
     {@const sourceId = chatId + '/' + message.id}
@@ -128,7 +129,7 @@
     </div>
   {/each}
 
-  {#if model || steps.length || permissions.length || questions.length || reply.body.length || replyLabel || reply.notices.length || hasOutput || reply.canvas?.needsReadback || failedIndex}
+  {#if checking || model || steps.length || permissions.length || questions.length || reply.body.length || replyLabel || reply.notices.length || hasOutput || reply.canvas?.needsReadback || failedIndex}
     <div class="vd-msg-assistant is-entering" style:--enter-i={Math.min(index * 2 + 1, 5)}>
       <div class="vd-msg-author">
         <span class="vd-avatar" class:is-live={live}>{@html mark(20)}</span>
@@ -149,7 +150,7 @@
           <DoubaoQuestion {question} {answers} requestId={reply.requestId} expired={reply.done || chatState === 'cancelling'}
             available={synchronized && interactionTurnActive && !stopping} onanswer={answerQuestion} />
         {/each}
-        {#if live && !reply.body.length && !steps.length && !permissions.length && !questions.length}
+        {#if checking || live && !reply.body.length && !steps.length && !permissions.length && !questions.length}
           <div class="vd-thinking">正在处理…</div>
         {/if}
         {#if previous}
