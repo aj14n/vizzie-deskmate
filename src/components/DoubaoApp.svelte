@@ -82,7 +82,6 @@
   let token = $state(''), chatId = $state('');
   type Setup = { verifier: string; expiresAt: number };
   let setup = $state.raw<Setup | undefined>();
-  let setupHint = $state('');
   let setupExpired = $state(false);
   let syncDelayed = $state(false);
   let setupCanvas = $state<HTMLCanvasElement>();
@@ -204,7 +203,7 @@
   const connecting = $derived(connection === 'connecting' || connection === 'initial');
   const connectionLabel = $derived(connection === 'incompatible' ? '版本不兼容' : connected
     ? synchronization === 'synced' ? '已连接' : '正在同步'
-    : connection === 'reconnecting' ? '正在重连' : connecting ? '正在连接' : setup ? '等待连接' : '未连接');
+    : connection === 'reconnecting' ? '正在重连' : connecting ? '正在连接' : '未连接');
   const selectedModel = $derived(capabilities?.models?.find((m: any) => m.id === model));
   const team = $derived(connected && teamConfig && capabilities?.teamSkillProtocol === 1 ? capabilities.team : undefined);
   const teamStatusMessage = $derived(teamGuidance(team));
@@ -285,7 +284,7 @@
     fileIndex?.chatId === chatId && fileIndex.token === token ? fileIndex.files : {}));
   const welcome = $derived(!messages.length && !busy);
   const processing = $derived(busy && state !== 'waiting_permission' && state !== 'waiting_input');
-  const miniState = $derived(!connected ? 'interrupted' : state.startsWith('waiting_') ? state
+  const miniState = $derived(!connected ? (token ? 'interrupted' : 'idle') : state.startsWith('waiting_') ? state
     : waitingElsewhere[0]?.state ?? (anyBusy ? 'running' : state));
   const mini = $derived(miniStatus(miniState));
   const modelTitle = $derived((selectedModel?.name || selectedModel?.id || '暂无模型') +
@@ -303,7 +302,8 @@
     ? messages.findLast((turn: any) => turn.done)?.requestId : undefined);
   const fileIndexReady = $derived(!!fileIndex && fileIndex.chatId === chatId && fileIndex.token === token && fileIndex.through === filesThrough);
 
-  $effect(() => {
+  $effect(loadFiles);
+  function loadFiles() {
     const id = chatId, pairing = token, through = filesThrough;
     fileRetry;
     fileIndexFailed = false;
@@ -318,9 +318,9 @@
       try {
         const files = await api('/chats/' + id + '/files', undefined, request.signal);
         if (!abort.signal.aborted) fileIndex = { chatId: id, token: pairing, through, files };
-      } catch {
-        if (abort.signal.aborted) return;
-        if (retry) timer = setTimeout(() => readFiles(false), 800);
+      } catch (e: any) {
+        if (abort.signal.aborted || blockChangedAccount(e)) return;
+        if (retry && e?.status !== 401) timer = setTimeout(() => readFiles(false), 800);
         else fileIndexFailed = true;
       } finally {
         clearTimeout(timeout);
@@ -329,7 +329,7 @@
     }
     void readFiles(true);
     return () => { abort.abort(); clearTimeout(timer); };
-  });
+  }
 
   function openNode(fileKey: string, nodeId: string) {
     error = '';
@@ -1408,12 +1408,8 @@
   $effect(watchSetup);
   function watchSetup() {
     const pending = setup;
-    setupHint = '';
     if (!pending || token) return;
     const started = Date.now();
-    const remind = setTimeout(() => {
-      setupHint = '已发送指令？可在豆包工作查看安装进度。';
-    }, 60000);
     let timer: ReturnType<typeof setTimeout>;
     let controller: AbortController | undefined;
     async function poll() {
@@ -1448,7 +1444,6 @@
     return () => {
       window.removeEventListener('focus', resume);
       document.removeEventListener('visibilitychange', resume);
-      clearTimeout(remind);
       clearTimeout(timer);
       controller?.abort();
     };
@@ -2410,7 +2405,7 @@
 
   {#if view === 'setup'}
     <DoubaoSetup bind:canvas={setupCanvas} team={teamConfig} {installTeam} {setup} {saveSetup}
-      connecting={!!token} ready={setupReady} expired={setupExpired} {setupHint} {syncDelayed} {retrySetupSync} />
+      connecting={!!token} ready={setupReady} expired={setupExpired} {syncDelayed} {retrySetupSync} />
   {:else if view === 'skills'}
     <div id="view-skills" class="vd-skills-page">
       <div class="vd-skills-head">

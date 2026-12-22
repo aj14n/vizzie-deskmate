@@ -4,7 +4,7 @@
   import { createSetup, preparationInstruction, validSetup } from '../doubao-onboarding.js';
   import { copyInstruction } from '../doubao-update-help.js';
 
-  let { canvas = $bindable(), team, installTeam, setup, saveSetup, connecting, ready, expired, setupHint,
+  let { canvas = $bindable(), team, installTeam, setup, saveSetup, connecting, ready, expired,
     syncDelayed, retrySetupSync } = $props();
   const modifier = /Mac/i.test(navigator.platform) ? '⌘' : 'Ctrl';
   let copying = $state(false), manual = $state(''), message = $state(''), recopied = $state(false);
@@ -112,7 +112,7 @@
             <p role="status">暂未同步成功，请确认本机连接器正在运行。</p>
           {:else if connecting}
             <p class="connecting" role="status"><i class="spinner" aria-hidden="true"></i>连接中...</p>
-          {:else if waiting && !manual && !setupHint}
+          {:else if waiting && !manual}
             <p>如弹出登录窗口，用飞书或豆包 App 扫码确认。</p>
           {/if}
         </li>
@@ -125,8 +125,6 @@
         </button>
       {:else if syncDelayed}
         <button class="action" type="button" onclick={retrySetupSync}>{@html icon('refresh', 15)}重新连接</button>
-      {:else if setupHint && !manual}
-        <p class="hint" role="status">{setupHint}</p>
       {/if}
     </div>
   </div>
@@ -165,7 +163,6 @@
   strong { font-size:13px; font-weight:500; }
   li[aria-current] strong { font-weight:600; }
   p { margin:4px 0 0; font-size:12px; line-height:1.65; color:var(--vd-muted); }
-  .hint { padding:0 8px; text-wrap:pretty; }
   kbd { display:inline-block; font:500 11px/18px var(--font-mono); min-width:19px; padding:0 4px; text-align:center;
     border-radius:5px; color:var(--vd-ink-2); background:var(--vd-hover); box-shadow:inset 0 -1px 0 var(--vd-line-heavy),inset 0 0 0 1px var(--vd-line-strong); }
   button { display:inline-flex; align-items:center; justify-content:center; gap:7px; border:0; }
