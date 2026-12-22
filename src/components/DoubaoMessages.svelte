@@ -62,12 +62,12 @@
   {@const offPage = origin?.pageId && pageId && pageId !== origin.pageId}
   {@const source = offFile ? [origin.fileName, origin.pageName].filter(Boolean).join(' / ') || '打开原文件' : offPage && origin.pageName}
   {@const model = reply.headers.find((item: any) => item.role === 'status')?.model}
-  {@const steps = reply.steps.filter((step: any) => step.role !== 'permission')}
+  {@const steps = reply.steps.filter((step: any) => step.role !== 'permission' || step.resolution && !step.withdrawn)}
   {@const stopped = reply.outcome.reply === 'cancelled' || !reply.done && (stopping || chatState === 'cancelling')}
-  {@const permissions = [...reply.steps.filter((step: any) => step.role === 'permission'), ...reply.permissions]
-    .filter(step => !stopped || step.resolution && !step.withdrawn)}
+  {@const permissions = stopped ? [] : reply.permissions}
   {@const questions = reply.questions.filter(({ resolution }: any) => !stopped || resolution && (resolution.action !== 'cancel' || resolution.closedByUser))}
-  {@const layers = reply.canvas ? unlinkedLayers([...reply.canvas.primary, ...reply.canvas.more], reply.body) : []}
+  {@const previewGeneratedImages = reply.done && !reply.images.some((asset: any) => asset.source === 'published')}
+  {@const layers = reply.canvas ? unlinkedLayers([...reply.canvas.primary, ...reply.canvas.more], reply.body, previewGeneratedImages) : []}
   {@const unavailable = fileIndexReady || fileIndexFailed ? reply.unavailable : []}
   {@const failedIndex = fileIndexFailed && reply.requestId === lastFiles}
   {@const hasOutput = layers.length || reply.images.length || reply.files.length || reply.exports.length || unavailable.length}
@@ -158,7 +158,7 @@
         {/if}
         {#each reply.body as message (message.id)}
           <DoubaoText text={message.text} {openNode} currentFile={fileKey} rich
-            previewGeneratedImages={reply.done && !reply.images.some((asset: any) => asset.source === 'published')} />
+            {previewGeneratedImages} />
         {/each}
         {#if reply.canvas?.needsReadback}
           <div class="attention" role="alert">{reply.uncertainWork ? reply.uncertainWork + '的结果暂时无法确认。'

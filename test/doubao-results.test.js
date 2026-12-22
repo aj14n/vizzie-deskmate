@@ -288,6 +288,37 @@ test('canvas permissions identify the exact layer, keeping descriptions only whe
   assert.equal(permissionSummary({ ...tool, description: '修改文字 1:2' }, page).text, '修改文字');
 });
 
+test('native slash-separated operation titles use the actual action, target and scope', () => {
+  const selection = { ...page, nodes: [{ id: '2:3', name: '封面' }] };
+  const tool = { title: 'vizzie-figma / figma_operations', description: '读取选区',
+    rawInput: { operations: [{ op: 'remove', nodeId: '2:3' }, { op: 'create', props: { name: '新封面' } }] } };
+  assert.deepEqual(permissionSummary(tool, selection), { text: '删除「封面」、创建「新封面」', detail: 'Campaign / Launch' });
+  assert.equal(permissionSummary({ title: 'vizzie-figma / figma_context' }, selection).text, '读取 Figma 选区');
+  assert.equal(permissionSummary({ title: 'vizzie-figma / figma_delivery', rawInput: { action: 'plan' } }, selection).text, '保存作品清单');
+  assert.equal(permissionSummary({ ...tool, title: 'other / figma_operations' }, selection).text, 'other / figma_operations');
+  const t = transcript({ text: '改稿', selection });
+  t.add('permission', { id: 'change', tool, options: [{ kind: 'allow_once', optionId: 'allow' }] });
+  assert.match(t.view({ permissionOptionLabel: () => '允许本次' }), /删除「封面」、创建「新封面」/);
+  t.add('permission_resolved', { id: 'change', outcome: 'selected', optionId: 'allow' });
+  assert.doesNotMatch(t.view(), /已允许本次操作|等待授权|figma_operations/);
+  assert.match(t.view({ executionOpen: { ['demo/' + t.requestId + '/active']: true } }), /已允许本次操作.*删除「封面」/);
+});
+
+test('status icons do not consume links in table cells or hide the only navigation target', () => {
+  for (const icon of ['✅', '⚠️']) {
+    const t = transcript();
+    t.start('write');
+    t.finish('write', { deliverables: [layer] });
+    const href = 'https://www.figma.com/design/designA/demo?node-id=2-3';
+    t.text('| 成品 | 版本 |\n|---|---|\n| ' + icon + ' [封面](' + href + ') | A |');
+    t.end();
+    assert.equal(t.view().match(/在画布定位「封面」/g)?.length, 1);
+    assert.ok(t.view().includes(icon));
+    assert.equal(t.view({ fileKey: 'elsewhere' }).split('href="' + href + '"').length, 2);
+    assert.doesNotMatch(t.view(), /\[封面\]|在画布定位「Poster」/);
+  }
+});
+
 test('stopping withdraws pending prompts without hiding earlier answers or decisions', () => {
   const t = transcript();
   const prompt = (id, command) => t.add('permission', { id, tool: { title: 'Bash', rawInput: { command } },
@@ -305,11 +336,13 @@ test('stopping withdraws pending prompts without hiding earlier answers or decis
     assert.match(html, /Color.*Blue/s);
     assert.doesNotMatch(html, /second-command|Style|失效/);
   };
-  assertStopped(t.view({ stopping: true }));
+  const expanded = state => ({ executionOpen: { ['demo/' + t.requestId + '/' + state]: true } });
+  assertStopped(t.view({ stopping: true, ...expanded('active') }));
   t.add('permission_resolved', { id: 'pending', outcome: 'cancelled' });
   t.add('question_resolved', { id: 'pending-question', action: 'cancel' });
   t.end('cancelled');
-  assertStopped(t.view());
+  assert.doesNotMatch(t.view(), /已允许本次操作|确认已失效|second-command/);
+  assertStopped(t.view(expanded('done')));
 });
 
 test('attachment-only requests keep the original file name on setup failure', () => {

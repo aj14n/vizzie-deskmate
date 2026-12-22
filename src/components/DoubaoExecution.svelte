@@ -24,13 +24,20 @@
     <ol class="vd-exec-steps vd-scroll" aria-label="处理过程">
       {#each steps as step (step.id)}
         <li>
-          <div class="vd-exec-step-row">
-            <DoubaoText text={step.text} {openNode} />
-            {#if step.role === 'tool' && statusLabels[step.status] && (!done || !['pending', 'in_progress'].includes(step.status))}
-              <small class:failed={step.status === 'failed'} class:pending={step.status !== 'completed'}>{statusLabels[step.status]}</small>
-            {/if}
-          </div>
-          {#if step.detail}<pre class="vd-exec-code">{step.detail}</pre>{/if}
+          {#if step.role === 'permission'}
+            <details>
+              <summary>{@html icon('chev-right')}{step.resolution} · {step.text}</summary>
+              <pre class="vd-exec-code">{step.tool?.title}{step.tool?.rawInput != null ? '\n' + JSON.stringify(step.tool.rawInput, null, 2) : ''}</pre>
+            </details>
+          {:else}
+            <div class="vd-exec-step-row">
+              <DoubaoText text={step.text} {openNode} />
+              {#if step.role === 'tool' && statusLabels[step.status] && (!done || !['pending', 'in_progress'].includes(step.status))}
+                <small class:failed={step.status === 'failed'} class:pending={step.status !== 'completed'}>{statusLabels[step.status]}</small>
+              {/if}
+            </div>
+            {#if step.detail}<pre class="vd-exec-code">{step.detail}</pre>{/if}
+          {/if}
           {#if step.images?.length}
             {@const imageKey = step.id + (done ? '/done' : '/active')}
             <details open={!!openImages[imageKey]} ontoggle={(event) => openImages[imageKey] = event.currentTarget.open}>
