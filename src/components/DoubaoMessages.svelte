@@ -62,7 +62,10 @@
   {@const source = offFile ? [origin.fileName, origin.pageName].filter(Boolean).join(' / ') || '打开原文件' : offPage && origin.pageName}
   {@const model = reply.headers.find((item: any) => item.role === 'status')?.model}
   {@const steps = reply.steps.filter((step: any) => step.role !== 'permission')}
-  {@const permissions = [...reply.steps.filter((step: any) => step.role === 'permission'), ...reply.permissions]}
+  {@const stopped = reply.outcome.reply === 'cancelled' || !reply.done && (stopping || chatState === 'cancelling')}
+  {@const permissions = [...reply.steps.filter((step: any) => step.role === 'permission'), ...reply.permissions]
+    .filter(step => !stopped || step.resolution && !step.withdrawn)}
+  {@const questions = reply.questions.filter(({ resolution }: any) => !stopped || resolution && (resolution.action !== 'cancel' || resolution.closedByUser))}
   {@const layers = reply.canvas ? [...reply.canvas.primary, ...reply.canvas.more] : []}
   {@const unavailable = fileIndexReady || fileIndexFailed ? reply.unavailable : []}
   {@const failedIndex = fileIndexFailed && reply.requestId === lastFiles}
@@ -71,13 +74,13 @@
   {@const previous = missing && !reply.body.length && !hasOutput && steps.findLast((step: any) => step.role === 'progress')}
   {@const replyLabel = reply.outcome.reply && reply.outcome.reply !== 'done'
     && !(missing && (hasOutput || reply.notices.length || reply.canvas?.needsReadback)) && replyStatusLabel(reply.outcome)}
-  {@const live = !reply.done && chatState === 'running'}
+  {@const live = !reply.done && !stopped && chatState === 'running'}
   {#each reply.headers.filter((item: any) => item.role === 'user') as message (message.id)}
     {@const nodes = message.selection?.nodes}
     {@const sourceId = chatId + '/' + message.id}
     <div class="vd-msg-user-wrap is-entering" style:--enter-i={Math.min(index * 2, 5)}>
       <div class="vd-msg-user" aria-label="你的消息">
-        {#if source && (nodes?.length || reply.canvas || reply.permissions.length)}
+        {#if source && (nodes?.length || reply.canvas || permissions.length)}
           {#if offFile}
             <a class="source" target="_blank" rel="noreferrer"
               href={'https://www.figma.com/design/' + encodeURIComponent(origin.fileKey) + '/?node-id=' + encodeURIComponent(origin.pageId || '')}>
@@ -122,7 +125,7 @@
     </div>
   {/each}
 
-  {#if model || steps.length || permissions.length || reply.questions.length || reply.body.length || replyLabel || reply.notices.length || hasOutput || reply.canvas?.needsReadback || failedIndex}
+  {#if model || steps.length || permissions.length || questions.length || reply.body.length || replyLabel || reply.notices.length || hasOutput || reply.canvas?.needsReadback || failedIndex}
     <div class="vd-msg-assistant is-entering" style:--enter-i={Math.min(index * 2 + 1, 5)}>
       <div class="vd-msg-author">
         <span class="vd-avatar" class:is-live={live}>{@html mark(20)}</span>
@@ -139,11 +142,11 @@
             available={synchronized && interactionTurnActive && !stopping && !sendingPermission}
             choose={permission} {permissionOptionLabel} />
         {/each}
-        {#each reply.questions as question (question.id)}
+        {#each questions as question (question.id)}
           <DoubaoQuestion {question} expired={reply.done || chatState === 'cancelling'}
             available={synchronized && interactionTurnActive && !stopping} onanswer={answerQuestion} />
         {/each}
-        {#if live && !reply.body.length && !steps.length && !permissions.length && !reply.questions.length}
+        {#if live && !reply.body.length && !steps.length && !permissions.length && !questions.length}
           <div class="vd-thinking">正在处理…</div>
         {/if}
         {#if previous}

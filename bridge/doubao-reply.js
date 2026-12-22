@@ -280,7 +280,8 @@ function collectTurns(history, currentState) {
           ['allow_once', '已允许本次操作'], ['allow_always', '已设为始终允许'],
           ['reject_once', '已拒绝'], ['reject_always', '已设为始终拒绝'],
         ]);
-        step.resolution = data.outcome === 'cancelled' ? '确认已失效' : decisions.get(kind) || '已处理';
+        step.withdrawn = data.outcome === 'cancelled';
+        step.resolution = step.withdrawn ? '确认已失效' : decisions.get(kind) || '已处理';
       }
       // Closing a turn expires outstanding prompts after the final text.
       if (data.outcome !== 'cancelled') turn.lastWork = seq;
@@ -411,9 +412,14 @@ function presentTurn(turn, files) {
       : byAsset.get(asset.id)?.find(item => item.seq < seq && item.finished > seq);
     const exported = call?.result?.results?.find?.(result => result?.asset?.id === asset.id && result.fillIndex === undefined);
     const owner = exported && deliverables.get(nodeKey({ fileKey: call.fileKey, nodeId: exported.nodeId }));
-    if (owner || asset.exported && !deliverables.size) {
+    if (asset.source === 'published') {
+      images.set(asset.id, asset);
+    } else if (owner || asset.exported && !deliverables.size) {
       // Only promote previews attributable to a deliverable, or standalone exports.
-      if (!images.has(asset.id)) images.set(asset.id, owner ? { ...asset, name: owner.name } : asset);
+      const ext = asset.name?.match(/\.(?:png|jpe?g|webp)$/i)?.[0] || '';
+      if (!images.has(asset.id)) images.set(asset.id, owner ? {
+        ...asset, name: owner.name.toLowerCase().endsWith(ext.toLowerCase()) ? owner.name : owner.name + ext,
+      } : asset);
     } else if (call) {
       call.step.images ||= [];
       if (!call.step.images.some(image => image.id === asset.id)) call.step.images.push(asset);
@@ -474,6 +480,17 @@ function presentTurn(turn, files) {
   const listed = new Set(files.map(file => file.reference));
   const unavailable = filesToCheck.flatMap((file, index) => file.published && !listed.has(index + 1)
     ? [{ name: file.name, reference: index + 1 }] : []);
+  const copies = new Map();
+  const downloads = files.filter(file => {
+    if (copies.has(file.assetId) || !images.has(file.assetId) && !turn.exports.has(file.assetId)) return true;
+    // A separately published copy can still be retrieved if the retained asset disappears.
+    copies.set(file.assetId, file);
+    return false;
+  });
+  function withCopy(asset) {
+    const file = copies.get(asset.id);
+    return file ? { ...asset, name: file.name, fallback: requestId + '/' + file.id } : asset;
+  }
   return {
     requestId, done, outcome, headers, notices, body, steps: history, current, permissions,
     delivery:turn.delivery,
@@ -483,9 +500,9 @@ function presentTurn(turn, files) {
       primary: [...primary.values()], more: [...deliverables.values()], needsReadback: outcome.canvas !== 'verified',
     } : null,
     links, unavailable,
-    images: [...images.values()].filter(asset => done || asset.source === 'published'),
-    files: done ? files : [],
-    exports: done ? [...turn.exports.values()] : [],
+    images: [...images.values()].filter(asset => done || asset.source === 'published').map(withCopy),
+    files: done ? downloads : [],
+    exports: done ? [...turn.exports.values()].filter(asset => !images.has(asset.id)).map(withCopy) : [],
     fileReferences: filesToCheck,
   };
 }

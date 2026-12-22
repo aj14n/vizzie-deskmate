@@ -121,10 +121,14 @@ export async function listReplyFiles(root, chat) {
   if (!directory) return files;
   const latest = latestReferences(turns);
   for (const turn of turns) {
+    const assets = new Set([...turn.images, ...turn.exports].map(asset => asset.id));
     for (const candidate of referencesFor(chat, turn, latest)) {
       const opened = await openReplyFile(chat, directory, turn.requestId, candidate);
       if (!opened) continue;
       await opened.handle.close();
+      // Canvas exports and published images use the same content digest as recorded files.
+      const digest = candidate.recorded?.digest;
+      if (assets.has(digest)) opened.file.assetId = digest;
       (files[turn.requestId] ||= []).push(opened.file);
     }
   }
