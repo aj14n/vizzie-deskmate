@@ -2304,12 +2304,14 @@ test('late files and images follow the bottom until the reader scrolls up or edi
   viewport.scrollHeight = 1200;
   resize();
   assert.equal(viewport.scrollTop, 480);
+  assert.equal(panel.drafts.A.readTop, 480);
   viewport.scrollTop = 900;
   panel.trackScroll();
   panel.document.activeElement = {matches:()=>true};
   viewport.scrollHeight = 1300;
   resize();
   assert.equal(viewport.scrollTop, 900);
+  assert.equal(panel.drafts.A.readTop, undefined);
   panel.document.activeElement = null;
   resize();
   assert.equal(viewport.scrollTop, 1000);
@@ -2573,4 +2575,20 @@ test('an attachment read owns the blank chat and delivers late errors only to it
   assert.equal(panel.drafts.A.attachments[0].name,'first');
   assert.equal(panel.drafts.B.attachments.length,0);
   assert.equal(panel.error,'');
+});
+
+test('reading position belongs to a chat, and only explicit send resumes following', async () => {
+  const {context:panel}=view({
+    api:async()=>({state:'idle',events:[]}), awayFromLatest:true,
+    scrollToLatest:async()=>{panel.followed=(panel.followed||0)+1;},
+  });
+  panel.drafts.A.readTop=0;
+  await panel.openChat('B');
+  assert.equal(panel.awayFromLatest,false);
+  await panel.openChat('A');
+  assert.equal(panel.awayFromLatest,true);
+  await panel.submit();
+  assert.equal(panel.followed,1);
+  assert.equal(panel.awayFromLatest,false);
+  assert.equal(panel.drafts.A.readTop, undefined);
 });

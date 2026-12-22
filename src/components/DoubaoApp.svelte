@@ -40,7 +40,7 @@
   type Draft = {
     prompt: string; skill?: string; skillOffset?: number; attachments: Attachment[]; permissionMode?: string;
     sending?: symbol; addingFiles?: boolean; stopping?: string; permission?: string; issue?: string;
-    answers?: Map<string, any>;
+    answers?: Map<string, any>; readTop?: number;
     detached?: boolean; selectionFailed?: boolean; restored?: string[]; attempt?: Attempt; retry?: Attempt; targetWarning?: {message:string; token:string};
   };
   type TeamSkill = { name: string; displayName?: string; available: boolean; verified: boolean; packageHash?: string };
@@ -314,7 +314,7 @@
   const pageTitle = $derived([selection?.fileName, selection?.pageName].filter(Boolean).join(' / '));
   const interactionTurnActive = $derived(['running', 'waiting_permission', 'waiting_input'].includes(state));
   const filesThrough = $derived(messages.some((turn: any) => turn.fileReferences.length)
-    ? messages.findLast((turn: any) => turn.done)?.requestId : undefined);
+    ? [messages.findLast((turn: any) => turn.done)?.requestId, events.findLast(event => event.kind === 'native_history')?.seq].filter(Boolean).join('/') : undefined);
   const fileIndexReady = $derived(!!fileIndex && fileIndex.chatId === chatId && fileIndex.token === token && fileIndex.through === filesThrough);
 
   $effect(loadFiles);
@@ -568,11 +568,14 @@
       if (scrollHeight - scrollTop - clientHeight <= 4) awayFromLatest = false;
       else if (scrollTop < lastScrollTop) awayFromLatest = true;
       lastScrollTop = scrollTop;
+      if (drafts[chatId]) drafts[chatId].readTop = awayFromLatest ? scrollTop : undefined;
     }
   }
 
   async function scrollToLatest() {
+    const owner = chatId;
     await tick();
+    if (chatId !== owner) return;
     if (!minimized && messagesElement) messagesElement.scrollTop = messagesElement.scrollHeight;
     trackScroll();
   }
@@ -620,6 +623,8 @@
       registerChatView();
       drafts[id] ??= { prompt: '', attachments: [] };
       drafts[id].answers ??= new Map();
+      awayFromLatest = drafts[id].readTop !== undefined;
+      lastScrollTop = 0;
       if (drafts[id].issue) {
         error = drafts[id].issue!;
         delete drafts[id].issue;
@@ -653,7 +658,14 @@
   async function selectChat(id: string) {
     error = '';
     try {
-      if (await openChat(id)) { await showView('chat'); await scrollToLatest(); }
+      if (!await openChat(id)) return;
+      await showView('chat');
+      if (chatId !== id || !messagesElement) return;
+      if (drafts[id].readTop === undefined) await scrollToLatest();
+      else {
+        messagesElement.scrollTop = drafts[id].readTop!;
+        lastScrollTop = messagesElement.scrollTop;
+      }
     } catch (e) { fail(e); }
   }
 
@@ -1392,7 +1404,7 @@
       if (!current()) return;
       connectEvents();
       if (returnToChat && view !== 'setup') await showView('chat', false);
-      if (view === 'chat') await scrollToLatest();
+      if (view === 'chat' && !awayFromLatest) await scrollToLatest();
     } catch (e: any) {
       if (disposed || pairing !== token || generation !== socketGeneration && connection !== 'incompatible') return;
       if (blockChangedAccount(e)) return;
@@ -1667,6 +1679,12 @@
       currentDraft.attempt = { requestId, prompt:text, skill:choice.skill, skillOffset:choice.skillOffset, files:files.map(file => file.id),
         pageId:captured.pageId, fileKey:captured.fileKey, detached };
       delete currentDraft.retry;
+      // Follow an explicit new turn, never a delayed HTTP acknowledgement.
+      delete currentDraft.readTop;
+      if (chatId === targetId) {
+        awayFromLatest = false;
+        void scrollToLatest();
+      }
       try {
         await api(`/chats/${targetId}/turn`, { requestId,
           ...(retry && retry.requestId !== requestId && matchesDraft(currentDraft, retry) ? { retryOf:retry.requestId } : {}),
@@ -1682,7 +1700,6 @@
         delete currentDraft.attempt;
         throw e;
       }
-      if (chatId === targetId && !awayFromLatest) await scrollToLatest();
       try { await refreshHistory(); }
       catch { if (socket && connected && !syncRun) synchronizeEvents(socket); }
     } catch (e: any) {
