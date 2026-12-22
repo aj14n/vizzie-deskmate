@@ -2246,8 +2246,14 @@ test('disconnect discards an incomplete export and a false success cannot claim 
   const args={name:'figma_operations',arguments:{description:'Export SVG',operations:[{op:'export',nodeId:'1:3',format:'SVG'}]}};
   const bad=client.callTool(args);await until(()=>peer.calls().length===1);
   const first=peer.calls()[0];
-  peer.send({type:'canvas_result',operationKey:first.operationKey,digest:first.digest,chatId:chat.id,requestId:input.requestId,
-    result:{fileKey:selection.fileKey,pageId:selection.pageId,results:[{nodeId:'1:3',asset:{path:'/fake.svg'}}]}});
+  const reply={type:'canvas_result',operationKey:first.operationKey,digest:first.digest,chatId:chat.id,requestId:input.requestId,
+    callId:first.callId,result:{fileKey:selection.fileKey,pageId:selection.pageId,results:[{nodeId:'1:3',asset:{path:'/fake.svg'}}]}};
+  for(const callId of [undefined,randomUUID()]){
+    peer.send({...reply,callId});
+    await peer.flush();
+    assert.equal(b.store.get(chat.id).toolReceipts[first.operationKey].state,'pending');
+  }
+  peer.send(reply);
   assert.match((await bad).content[0].text,/未收到完整导出文件/);
   const interrupted=client.callTool(args);await until(()=>peer.calls().length===2);
   const call=peer.calls()[1],data=Buffer.alloc(EXPORT_CHUNK_BYTES,32);data.write('<svg xmlns="http://www.w3.org/2000/svg">');
