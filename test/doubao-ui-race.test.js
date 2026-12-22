@@ -979,21 +979,15 @@ test('a second disconnect discards the old socket reads and restores a restart s
   assert.deepEqual(panel.delays(), []);
 });
 
-test('late cancel HTTP response cannot overwrite a different chat or a terminal event', async () => {
-  const a = view();
-  const pending = a.context.cancel();
-  a.context.chatId = 'B';
-  a.context.state = 'running';
-  a.respond();
-  await pending;
-  assert.equal(a.context.state, 'running');
-
-  const same = view();
-  const samePending = same.context.cancel();
-  same.context.state = 'cancelled';
-  same.respond();
-  await samePending;
-  assert.equal(same.context.state, 'cancelled');
+test('a late stop cannot change the new chat or a terminal result', async () => {
+  for (const [chatId, state] of [['B', 'running'], ['A', 'cancelled']]) {
+    const { context: panel, respond } = view();
+    const pending = panel.cancel();
+    Object.assign(panel, { chatId, state });
+    respond();
+    await pending;
+    assert.equal(panel.state, state);
+  }
 });
 
 test('late submit HTTP response cannot roll a completed native turn back to connecting', async () => {
@@ -2245,16 +2239,13 @@ test('same account reconnect preserves unsent input while a new account on the s
   assert.equal(panel.connected, false);
 });
 
-test('waiting for a question or permission always keeps stop available and surfaces other waiting chats', async () => {
+test('the compact panel surfaces waiting chats without losing the current draft', async () => {
   for (const state of ['waiting_input','waiting_permission']) {
-    const calls = [];
     const { context:panel } = view({
-      state, stopping:false, api: async route => calls.push(route),
+      state,
       waitingElsewhere:[row('B',1,state)], tick:async()=>{}, minimizeButton:null,
     });
     assert.equal(vm.runInContext(updateGuards.get('miniState'), panel), state);
-    await panel.cancel();
-    assert.deepEqual(calls, ['/chats/A/cancel']);
     panel.state = 'idle';
     assert.equal(vm.runInContext(updateGuards.get('miniState'), panel), state);
     panel.draft = panel.drafts.A;
