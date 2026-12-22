@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { doubaoCommand } from '../bridge/doubao-command.js';
-import { installedPython, preparePythonRuntime, stagePythonRuntime } from '../bridge/doubao-python.js';
+import { installedPython, stagePythonRuntime } from '../bridge/doubao-python.js';
 import { macPlist,windowsTask,withServiceLock } from '../scripts/doubao-service.js';
 import fs from 'node:fs/promises';
 import http from 'node:http';
@@ -379,7 +379,7 @@ test('only a completed per-user Python runtime is exposed to the agent', async t
   assert.equal(await installedPython(root), null);
 });
 
-test('prepared Python becomes visible only after activation, and the existing immediate API still reuses it', {
+test('prepared Python becomes visible only after activation and is reused without staging it again', {
   skip:process.platform === 'win32',
 }, async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(),'vd-python-stage-'));
@@ -402,7 +402,7 @@ test('prepared Python becomes visible only after activation, and the existing im
   assert.equal(await installedPython(root),null);
   await staged.activate();
   assert.equal(await installedPython(root),staged.binary);
-  assert.equal(await preparePythonRuntime(root,requirements,{candidates:[]}),staged.binary);
+  assert.deepEqual(await stagePythonRuntime(root, requirements, { candidates: [] }), { binary: staged.binary });
 });
 
 test('one-click update waits for old and new busy replies, but refuses other maintenance owners', async t => {

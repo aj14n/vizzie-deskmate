@@ -154,14 +154,3 @@ export async function stagePythonRuntime(root, requirementsFile, { candidates = 
       : '无法准备团队图像脚本的本机 Python 环境。请检查 PyPI 与 GitHub 的连接后重试安装。', { cause: error });
   }
 }
-
-export async function preparePythonRuntime(root, requirementsFile, options) {
-  const prepared = await stagePythonRuntime(root, requirementsFile, options);
-  try {
-    await prepared.activate?.();
-    return prepared.binary;
-  } catch (error) {
-    await prepared.discard?.();
-    throw error;
-  }
-}
