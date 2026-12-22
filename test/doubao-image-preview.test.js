@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
-import { doubaoGeneratedImageLinks, doubaoGeneratedImageOrigin } from '../src/doubao-generated-image.js';
+import { doubaoGeneratedImageLinks } from '../src/doubao-generated-image.js';
 
-const url = doubaoGeneratedImageOrigin + '/fixture.webp?fixture=1';
+const origin = 'https://p5-flow-imagex-sign.byteimg.com';
+const url = origin + '/fixture.webp?fixture=1';
 const link = href => `[Image](${href})`;
 const image = link(url);
 
@@ -24,9 +25,9 @@ test('Doubao generated images occupy their own Markdown paragraphs', () => {
 
 test('the preview accepts only the observed Doubao HTTPS origin allowed by the manifest', () => {
   const manifest = JSON.parse(fs.readFileSync(new URL('../public/manifest.json', import.meta.url)));
-  assert.deepEqual(manifest.networkAccess.allowedDomains, [
-    'http://localhost:4322', 'ws://localhost:4322', doubaoGeneratedImageOrigin,
-  ]);
+  assert.deepEqual(new Set(manifest.networkAccess.allowedDomains), new Set([
+    'http://localhost:4322', 'ws://localhost:4322', origin,
+  ]));
   for (const href of [
     'https://example.test/fixture.webp',
     url.replace('https:', 'http:'), url.replace('p5-', 'p6-'),

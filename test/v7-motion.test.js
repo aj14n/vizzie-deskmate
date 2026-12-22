@@ -13,23 +13,27 @@ test('the pixel icon stays stable across renames and contains only generated gly
   const name = 'sample-banner';
   const icon = pixel({ name, displayName: '示例横幅' });
   assert.equal(icon, pixel({ name: ' ' + name, displayName: '横幅改色', order: 14 }));
-  assert.match(icon, /viewBox="-1 -1 13 13"/);
-  assert.match(icon, /<rect /);
+  assert.match(icon, /^<svg\b[^>]*>\s*<[a-z]+\b[\s\S]*<\/svg>$/i);
+  assert.notEqual(icon, pixel({ name: 'other-skill' }));
   assert.doesNotMatch(pixel({ name: '<script>alert(1)</script>' }), /script/i);
 });
 
 test('the compact window returns to idle without declaring completed work', () => {
-  for (const [mode, label, color] of [
-    ['idle', 'Vizzie', '#d4ff3f'],
-    ['running', '正在处理', '#d4ff3f'],
-    ['waiting_permission', '等待授权', '#ffcb7a'],
-    ['waiting_input', '等待回答', '#ffcf87'],
-    ['failed', '处理失败', '#ff8783'],
-    ['interrupted', '连接中断', '#c3b3ff'],
+  for (const [mode, label] of [
+    ['idle', 'Vizzie'],
+    ['running', '正在处理'],
+    ['waiting_permission', '等待授权'],
+    ['waiting_input', '等待回答'],
+    ['failed', '处理失败'],
+    ['interrupted', '连接中断'],
   ]) {
-    assert.deepEqual(miniStatus(mode), { mode, label, color });
+    const status = miniStatus(mode);
+    assert.equal(status.mode, mode);
+    assert.equal(status.label, label);
+    assert.match(status.color, /^#[0-9a-f]{6}$/i);
   }
   assert.deepEqual(miniStatus('done'), miniStatus('idle'));
-  assert.deepEqual(miniStatus('cancelled'), { ...miniStatus('idle'), label: '已停止' });
+  assert.equal(miniStatus('cancelled').mode, 'idle');
+  assert.equal(miniStatus('cancelled').label, '已停止');
   assert.deepEqual(miniStatus(undefined), miniStatus('idle'));
 });

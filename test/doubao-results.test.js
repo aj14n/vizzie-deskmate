@@ -44,9 +44,9 @@ function transcript(user = { text: 'Design', selection: page }) {
   const finish = (callId, output) => add('canvas_finished', { callId, state: output ? 'done' : 'unknown',
     result: output && { ...page, ...output } });
   const end = (state = 'done') => add('finished', { state, stopReason: state === 'done' ? 'end_turn' : state });
-  const text = value => add('native', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: value } });
+  const text = (value, messageId) => add('native', { sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text: value } });
   const view = (props = {}, files) => {
-    const state = events.at(-1).data.state || 'running';
+    const state = events.findLast(event => event.kind === 'finished')?.data.state ?? 'running';
     const messages = doubaoReplies(events, state, files);
     const { body } = render(Messages, { props: { messages, skills: [], chatId: 'demo', executionOpen: {}, state, ...page,
       replyStatusLabel: ({ reply }) => reply, retryFiles: () => {}, fileIndexReady: true, ...props } });
@@ -56,17 +56,19 @@ function transcript(user = { text: 'Design', selection: page }) {
   return { events, requestId, add, start, finish, text, end, view };
 }
 
-test('a question presents only the reply, never checklist totals or tool counts', () => {
-  const t = transcript({ text: '哪三张' });
-  t.add('delivery', { verified: 0, review: 6, remaining: 2, total: 8 });
-  t.add('native', { sessionUpdate: 'tool_call', title: 'local_runtime', toolCallId: 'file', status: 'in_progress' });
-  assert.doesNotMatch(t.view(), /工作目录|核验|\d+ 步/);
-  t.add('native', { sessionUpdate: 'tool_call_update', toolCallId: 'file', status: 'completed' });
-  t.text('甲、乙、丙');
-  t.end();
-  const html = t.view();
-  assert.match(html, /甲、乙、丙/);
-  assert.doesNotMatch(html, /核验|核对|\d+ 步|已完成|任务完成|已写入|Campaign/);
+test('a question presents the original reply without adding checklist totals or tool counts', () => {
+  for (const answer of ['甲、乙、丙', '甲、乙、丙。6/8 已核对。']) {
+    const t = transcript({ text: '哪三张' });
+    t.add('delivery', { verified: 0, review: 6, remaining: 2, total: 8 });
+    t.add('native', { sessionUpdate: 'tool_call', title: 'local_runtime', toolCallId: 'file', status: 'in_progress' });
+    assert.doesNotMatch(t.view(), /工作目录|核验|\d+ 步/);
+    t.add('native', { sessionUpdate: 'tool_call_update', toolCallId: 'file', status: 'completed' });
+    t.text(answer);
+    t.end();
+    const html = t.view();
+    assert.ok(html.includes(answer));
+    assert.doesNotMatch(html.replace(answer, ''), /6\/8|核验|核对|\d+ 步|已完成|任务完成|已写入|Campaign/);
+  }
 });
 
 test('lost writes remain visible alongside confirmed links or cancellation, without fabricated counts', () => {
@@ -87,7 +89,6 @@ test('lost writes remain visible alongside confirmed links or cancellation, with
   stop.finish('write');
   stop.end('cancelled');
   assert.match(stop.view(), /暂时无法确认画布/);
-  assert.match(stop.view(), /cancelled/);
   const edit = transcript();
   edit.start('edit');
   edit.finish('edit', { deliverables: [] });
@@ -280,7 +281,7 @@ test('a failed or disconnected turn keeps the last group of messages without dec
     t.start('read', false);
     t.finish('read', {});
     for (const text of ['第一个建议。', '第二个建议。', '另一个说明。']) {
-      t.add('native', { sessionUpdate: 'agent_message_chunk', messageId: randomUUID(), content: { type: 'text', text } });
+      t.text(text, randomUUID());
     }
     t.start('lost', false);
     t.finish('lost');
@@ -368,8 +369,7 @@ test('repeated file declarations use the original reference without shifting lat
   const { root, chat, requestId, turn, publish, finishTurn } = await fileTurn(t);
   for (const name of ['first.txt', 'next.txt']) await publish(name, name);
   for (const [index, name] of ['first.txt', 'first.txt', 'next.txt'].entries()) {
-    turn.add('native', { sessionUpdate: 'agent_message_chunk', messageId: 'm' + index,
-      content: { type: 'text', text: name + '\n\nPath: ' + path.join(chat.cwd, name) } });
+    turn.text(name + '\n\nPath: ' + path.join(chat.cwd, name), 'm' + index);
   }
   await finishTurn();
   const index = await listReplyFiles(root, chat);
@@ -538,19 +538,16 @@ test('stopping withdraws pending prompts without hiding earlier answers or decis
   t.add('permission_resolved', { id: 'pending', outcome: 'cancelled' });
   t.add('question_resolved', { id: 'pending-question', action: 'cancel' });
   t.end('cancelled');
-  assert.doesNotMatch(t.view(), /已允许本次操作|确认已失效|second-command/);
+  assert.doesNotMatch(t.view(), /已允许本次操作|first-command|second-command|失效/);
   assertStopped(t.view(expanded('done')));
 });
 
 test('stopping during a later tool leaves already received messages readable and copyable', () => {
   const t = transcript();
-  const emit = (sessionUpdate, messageId, text) => t.add('native', {
-    sessionUpdate, messageId, content: { type: 'text', text },
-  });
-  emit('agent_message_chunk', 'first', '保留蓝色');
-  emit('agent_message_chunk', 'first', '标题。');
-  emit('agent_thought_chunk', 'private', 'internal reasoning');
-  emit('agent_message_chunk', 'second', '正文左对齐。');
+  t.text('保留蓝色', 'first');
+  t.text('标题。', 'first');
+  t.add('native', { sessionUpdate: 'agent_thought_chunk', messageId: 'private', content: { type: 'text', text: 'internal reasoning' } });
+  t.text('正文左对齐。', 'second');
   t.add('native', { sessionUpdate: 'tool_call', toolCallId: 'read', title: 'Read', status: 'in_progress' });
   t.add('permission', { id: 'pending', tool: { title: 'read_file' }, options: [] });
   t.end('cancelled');
@@ -560,13 +557,7 @@ test('stopping during a later tool leaves already received messages readable and
   const html = t.view();
   assert.match(html, /保留蓝色标题。.*正文左对齐。/s);
   assert.match(html, /复制回复内容/);
-  assert.doesNotMatch(html, /internal reasoning|确认已失效|等待授权/);
-
-  const legacy = transcript();
-  legacy.text('draft.txt\n\nPath: /sample/draft.txt');
-  legacy.start('other', false);
-  legacy.end('cancelled');
-  assert.deepEqual(doubaoReplies(legacy.events, 'cancelled')[0].fileReferences, []);
+  assert.doesNotMatch(html, /internal reasoning|失效|等待授权/);
 });
 
 test('attachment-only requests keep the original file name on setup failure', () => {

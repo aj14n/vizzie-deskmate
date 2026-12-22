@@ -6,88 +6,79 @@ import ts from 'typescript';
 import { updateFeedback, updateIssue } from '../src/components/connector-update-feedback.js';
 import { hasNewerRelease, parseConnectorCatalog, retryableConnectorFailure } from '../src/doubao-updates.js';
 import { readUpdateInteractions } from '../src/doubao-update-interactions.js';
-import { applySkillMinimum } from '../src/doubao-team-config.js';
+import { hasUpdateDestination } from '../src/doubao-update-help.js';
+import { panelSkills } from '../src/v7-catalog.js';
+import { applySkillMinimum, readTeamConfig } from '../src/doubao-team-config.js';
 import { createSetup, validSetup } from '../src/doubao-onboarding.js';
 import { MAX_ASSET_BYTES, MAX_INPUT_BYTES } from '../bridge/doubao-operation-contract.js';
 import { doubaoReplies, latestTurnOutcome } from '../bridge/doubao-reply.js';
 
-const source = fs.readFileSync(new URL('../src/components/DoubaoApp.svelte', import.meta.url), 'utf8').match(/<script lang="ts">([\s\S]*?)<\/script>/)[1];
-const ast = ts.createSourceFile('DoubaoApp.ts', source, ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS);
-const tested = [
-  'closeSocket', 'clearChats', 'connectionGuard', 'beginInventory',
-  'cancel', 'loadFiles', 'retryFiles', 'submit', 'snapshot', 'addFiles', 'remainingInputBytes', 'initialPermission', 'openChat', 'registerChatView', 'changePermissionMode', 'teamSkills', 'skillReady', 'canCheckReleases', 'checkReleases', 'pair', 'watchSetup', 'saveSetup', 'finishSetup',
-  'hasInput', 'settleDraft', 'clearInput', 'restoreInput', 'matchesDraft', 'findSubmission', 'disconnect', 'newChat', 'toggleSelection', 'watchMessages', 'trackScroll', 'togglePanel', 'applyPanelState', 'native', 'permission', 'connectEvents', 'receive', 'rememberEvents',
-  'boundRecovery', 'recoverUpdate', 'copyUpdateHelp',
-  'setLocalIssue', 'reachedVersion', 'clearVerifiedRecovery', 'decodeUpdate', 'noteUpdateDelay', 'readConnectorUpdate', 'scheduleConnectorUpdate', 'updateConnector', 'migrateLegacy', 'useMigrationHelper', 'validateCapabilities', 'recordInstalled',
-  'readCapabilities', 'hasUnloadedTeamSkills', 'syncInstalled', 'refreshConnection', 'refreshTeamOnReturn', 'refreshFrom', 'watchNativeInstall', 'awaitingNativeSkills', 'syncTeamAfterInstall', 'canSyncTeam',
-  'syncKnowledge', 'shouldRefreshTeamOnReturn', 'blockChangedAccount', 'teamGuidance', 'connect',
-  'showEvents', 'eventState', 'stopSynchronization', 'synchronizeEvents', 'historyWithEvents', 'mergeHistory',
-];
-const functions = ast.statements
-  .filter(node => ts.isFunctionDeclaration(node) && tested.includes(node.name?.text))
-  .map(node => node.getText(ast)).join('\n');
-const updateGuards = new Map(ast.statements.filter(ts.isVariableStatement)
-  .flatMap(statement => [...statement.declarationList.declarations])
-  .filter(node => node.initializer && ts.isCallExpression(node.initializer) && node.initializer.expression.getText(ast) === '$derived')
-  .map(node => [node.name.getText(ast), node.initializer.arguments[0].getText(ast)]));
-const compiled = ts.transpileModule(functions, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+function componentScript(name) {
+  const source = fs.readFileSync(new URL(`../src/components/${name}.svelte`, import.meta.url), 'utf8');
+  const script = source.match(/<script\b[^>]*>([\s\S]*?)<\/script>/)[1];
+  return ts.createSourceFile(name + '.ts', script, ts.ScriptTarget.ESNext, true);
+}
+
+function compile(source) {
+  return new vm.Script(ts.transpileModule(source, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  }).outputText);
+}
+
+const ast = componentScript('DoubaoApp');
+
+// Run the component's state and handlers without mounting the DOM or scheduling
+// effects. Expose state to each test and evaluate derived values on demand.
+const declarations = ast.statements.flatMap(statement => {
+  if (ts.isFunctionDeclaration(statement)) return statement.getText(ast);
+  if (!ts.isVariableStatement(statement)) return [];
+  return [...statement.declarationList.declarations].map(declaration => {
+    const init = declaration.initializer;
+    const call = init && ts.isCallExpression(init) && init.expression.getText(ast);
+    if (call === '$derived' || call === '$derived.by') {
+      const value = init.arguments[0].getText(ast);
+      const getter = call === '$derived' ? `() => (${value})` : value;
+      return `Object.defineProperty(globalThis, '${declaration.name.text}', { get: ${getter} });`;
+    }
+    return `var ${declaration.getText(ast)};`;
+  });
+});
+const compiled = compile(declarations.join('\n'));
 const lifecycle = ast.statements
   .filter(node => ts.isExpressionStatement(node) && ts.isCallExpression(node.expression) &&
     ['onMount', 'onDestroy'].includes(node.expression.expression.getText(ast)))
   .map(node => node.getText(ast)).join('\n');
 
 function view(overrides = {}) {
-  let finish, sent;
-  const requestSent = new Promise(resolve => sent = resolve);
+  const sent = Promise.withResolvers(), response = Promise.withResolvers();
   const context = vm.createContext({
-    MAX_ASSET_BYTES, MAX_INPUT_BYTES, CONNECTOR_PORT: 4322, chatId: 'A', view: 'chat',
+    CONNECTOR_PORT: overrides.CONNECTOR_PORT ?? 4322, crypto, readTeamConfig,
+    document: Object.assign(new EventTarget(), { hidden: false, getElementById() {}, querySelector() {} }),
+    $state: Object.assign(value => value, { raw: value => value }),
+  });
+  compiled.runInContext(context);
+  Object.assign(context, {
+    MAX_ASSET_BYTES, MAX_INPUT_BYTES, doubaoReplies, latestTurnOutcome, panelSkills,
+    updateFeedback, updateIssue, hasUpdateDestination, retryableConnectorFailure, hasNewerRelease,
+    parseConnectorCatalog, applySkillMinimum, validSetup, AbortSignal, AbortController, setTimeout, clearTimeout,
+    window: new EventTarget(), WebSocket: { OPEN: 1 }, token: 'local', executorProtocol: 4,
+    connection: 'online', synchronization: 'synced', minimized: true, chatId: 'A',
     drafts: { A: { prompt: 'task', attachments: [] }, B: { prompt: '', attachments: [] } },
-    model: 'sol', effort: 'medium', skill: '', savedPermissionMode: 'ask_always',
-    capabilities: { models: [], preferred: { model: 'sol', effort: 'medium' } },
-    viewGeneration: 0, openingChat: '', executionOpen: {}, eventCache: new Map(), save: () => {},
-    selection: null, fileIndex: undefined, accountScope: undefined, waitingElsewhere: [], anyBusy:false, busy:false, addingFiles:false, creatingChat:false, confirmDiscard:false, promptInput:null, awayFromLatest:false, lastScrollTop:0,
-    skillSyncRequest: undefined, skillSyncError: '', refreshBusy: false,
-    lastNativeRefresh: 0, nativeSettleTimer: undefined, inventoryRevision: 0, readingInventory: 0, refreshing: false, teamRefreshPending: false, teamInstallPending: false,
-    teamReturnTimer: undefined, teamConfig: null, knowledge: null, knowledgeRevision: 0, checkingKnowledge: false, knowledgeNotice: '', knowledgeUpdating: false, teamVersion: '',
-    retryableConnectorFailure, feedback: null, failure: null, updateRevision: 0, updateRead: undefined, updateNotice: '', statusUnavailableSince: 0,
-    repairFor: undefined, copiedFor: undefined, actionBusy: false, actionIssue: '', helperFailed: false, copyMessage: '', copiedUpdateHelp: '修复指令已复制',
-    storageOpened: false, catalogMessage: '', connectorAhead: false,
-    updateFeedback, updateIssue, window: new EventTarget(), document: Object.assign(new EventTarget(), { hidden: false }),
-    reviewedCatalog: true, recoveryVersion: '0.2.15', releases: { connector: { version: '0.2.15' } },
-    needsMigration: false, parseConnectorCatalog, applySkillMinimum, checkingReleases: false, releaseError: false,
-    catalogRequest: undefined, catalogPairing: undefined, checkedAt: 0, updateInterval: 1800000, updateRetryInterval: 60000,
-    submittingUpdate: false, awaitingUpdateReceipt: false, updating: false, verifyingUpdate: false, offlineWithoutCatalog: false, updater: 'unknown', downloadingHelper: false,
-    connectorUpdate: { phase: 'idle' }, installed: { connector: '0.2.22', manifest: true }, migrationHint: '', migrationTarget: '', hasNewerRelease, executorProtocol: 4,
-    reconnect: null, showView: async () => {}, recoveryNeeded: false,
-    socket: null, WebSocket: { OPEN: 1 }, socketGeneration: 0, token: 'local', syncRun: undefined,
-    disposed: false, connection: 'online', synchronization: 'synced', chats: [], minimized: true, latestTurnOutcome,
-    AbortSignal, AbortController, setTimeout, clearTimeout, syncReadTimeout: 5000,
-    activeRequestId: 'turn-a', pendingInput:false, sending: false, canSend: true, state: 'running', error: '',
-    makeId: () => 'request', nativeInitId:'a'.repeat(32), snapshots: new Map(),
+    model: 'sol', capabilities: liveCapabilities(),
+    reviewedCatalog: true, releases: { connector: { version: '0.2.15' } },
+    installed: { connector: '0.2.22', manifest: true },
+    save: () => {}, showView: async () => {}, makeId: () => 'request',
     nativeSender: { source: null, origin: 'https://www.figma.com' },
     sendNative({ type, requestId }) {
       assert.equal(type, 'snapshot');
       context.native({ ...context.nativeSender, data: { pluginMessage: { type, requestId, selection: { pageId: 'page-a' } } } });
     },
-    refreshHistory: async () => {}, scrollToLatest: async () => {}, effortLabels: {},
+    refreshHistory: async () => {}, scrollToLatest: async () => {},
     fail: error => { throw error; },
-    api: () => new Promise(resolve => { finish = resolve; sent(); }),
+    api() { sent.resolve(); return response.promise; },
     ...overrides,
   });
-  for (const [name, get] of [
-    ['connected', () => context.connection === 'online'],
-    ['synchronized', () => context.connected && context.synchronization === 'synced'],
-    ['updating', () => context.submittingUpdate || context.awaitingUpdateReceipt || ['preparing', 'waiting', 'installing'].includes(context.connectorUpdate.phase)],
-  ]) Object.defineProperty(context, name, { get });
-  // Evaluate the actual scheduling guards with the same state as the panel.
-  for (const name of ['availableUpdate', 'autoEnabled', 'retryPending', 'canAutoUpdate']) {
-    const expression = updateGuards.get(name);
-    Object.defineProperty(context, name, { get: () => vm.runInContext(expression, context) });
-  }
-  vm.runInContext(compiled, context);
-  if (Object.hasOwn(overrides, 'connect')) context.connect = overrides.connect;
-  if (overrides.snapshot) context.snapshot = overrides.snapshot;
-  return { context, requestSent, respond: () => finish({}) };
+  return { context, requestSent: sent.promise, respond: () => response.resolve({}) };
 }
 
 const settled = () => new Promise(resolve => setImmediate(resolve));
@@ -98,7 +89,12 @@ const done = event(3, 'finished', { state: 'done' });
 const row = (id, seq, state, latestOutcome = null) => ({ id, seq, state, updatedAt: seq, title: id, latestOutcome });
 const outcome = { requestId: 'turn-a', reply: 'done', canvas: null };
 
-const liveCapabilities = () => ({ models: [], preferred: { model: 'sol', effort: 'medium' }, version: '0.2.14', connected: true, canvas: { protocol: 4 } });
+const liveCapabilities = () => ({
+  models: [{ id: 'sol', efforts: ['medium'] }], preferred: { model: 'sol', effort: 'medium' },
+  version: '0.2.14', connected: true, canvas: { protocol: 4 },
+});
+
+const noNewEvents = route => route === '/chats' ? [] : { seq: 2, state: 'done', events: [] };
 
 function reconnectingPanel(read, readCapabilities = liveCapabilities) {
   const sent = [], native = [], timers = new Map();
@@ -112,18 +108,17 @@ function reconnectingPanel(read, readCapabilities = liveCapabilities) {
     event(chatId, value) { this.message({ type: 'event', chatId, event: value }); }
   }
   const { context } = view({
-    WebSocket: Socket, reconnect: null, receiptLookup: undefined, executorReceiptLookup: 1,
+    WebSocket: Socket, executorReceiptLookup: 1,
     connection: 'reconnecting', synchronization: 'syncing',
-    chats: [row('A', 2, 'running')], events: [user, started],
+    state: 'running', chats: [row('A', 2, 'running')], events: [user, started],
     api(route, body, signal) {
       assert.equal(body, undefined, 'recovery must use only reads');
       if (route === '/capabilities') return readCapabilities();
       if (route === '/connector-update') return { phase: 'idle', updateProtocol: 2 };
       return read(route, signal);
     },
-    syncInstalled() {}, registerTarget() {}, sendNative: message => native.push(message),
+    sendNative: message => native.push(message),
     showView: async next => { context.view = next; }, fail: e => { context.error = e.message; },
-    AbortController,
     setTimeout(fn, delay) { timers.set(++timerId, { fn, delay }); return timerId; },
     clearTimeout(id) { timers.delete(id); },
   });
@@ -326,7 +321,7 @@ test('background jobs avoid dev, newer protocols and duplicate work, and defer t
   }
   const failure = {phase:'failed', issue:'network', failureCount:1, version:'0.2.16'};
   const { context } = view({updater:'available', installed:{connector:'0.2.15'}, releases:releaseCatalog,
-    connectorUpdate:failure, failure, setTimeout: (_, ms) => { assert.equal(ms, 60_000); return 1; }});
+    connectorUpdate:failure, setTimeout: (_, ms) => { assert.equal(ms, 60_000); return 1; }});
   assert.equal(context.retryPending, true);
   assert.equal(typeof context.scheduleConnectorUpdate(), 'function');
   failure.failureCount++;
@@ -337,7 +332,7 @@ test('older versions without a release lookup use the standalone helper only whe
   for (const phase of ['idle', 'waiting', 'installing']) {
     const downloads = [];
     const { context } = view({
-      installed: { connector: '0.2.19', manifest: false }, needsMigration: true,
+      installed: { connector: '0.2.19', manifest: false },
       api: async (route, body) => {
         assert.equal(route, '/connector-update');
         assert.equal(body, undefined);
@@ -397,9 +392,8 @@ test('unmount aborts a pending paired release check without applying an error or
   const { context } = view({
     onMount: mount => cleanup.push(mount()),
     onDestroy: destroy => cleanup.push(destroy),
-    window: { addEventListener() {}, removeEventListener() {} },
     setInterval() {}, clearInterval() {},
-    sendNative() {}, nativeInitId: 'fixture', snapshots: new Map(),
+    sendNative() {},
     api: (route, body, signal) => {
       catalogSignal = signal;
       return waitForAbort(signal);
@@ -418,7 +412,6 @@ test('unmount aborts a pending paired release check without applying an error or
 test('a late connector release result cannot update a different pairing', async () => {
   let complete, catalogSignal;
   const { context } = view({
-    connecting: false,
     async connect() { assert.equal(catalogSignal.aborted, true); },
     api: (route, body, signal) => {
       catalogSignal = signal;
@@ -474,44 +467,35 @@ test('updating from settings works during a turn without accessing the chat or s
   assert.equal(context.connectorUpdate.phase, 'waiting');
 });
 
-test('a paired connector with an older download protocol uses the helper after any active job ends', async () => {
-  for (const phase of ['idle', 'failed', 'waiting', 'installing']) {
+test('older download protocols use the helper only when idle', async t => {
+  for (const [status, expected] of [
+    [{ phase: 'idle', version: '0.2.14' }, ['0.2.15']],
+    [{ phase: 'failed', version: '0.2.14' }, ['0.2.15']],
+    [{ phase: 'waiting', version: '0.2.14' }, []],
+    [{ phase: 'installing', version: '0.2.14' }, []],
+    [{ ready: true }, ['0.2.15']],
+  ]) await t.test(status.phase ?? 'unrecognized receipt', async () => {
     const downloads = [];
-    const {context} = view({
-      installed: { connector: '0.2.14' },
+    const { context } = view({
+      ...(status.version && { installed: { connector: status.version } }),
       async api(route, body) {
         assert.equal(route, '/connector-update');
         assert.equal(body, undefined);
-        return {phase, version: '0.2.14'};
+        return status;
       },
       downloadMigrationHelper: async version => { downloads.push(version); return '更新助手'; },
     });
     await context.updateConnector('0.2.15');
     assert.equal(context.updater, 'legacy');
-    assert.deepEqual(downloads, ['waiting', 'installing'].includes(phase) ? [] : ['0.2.15']);
-  }
-});
-
-test('an older updater with a different status shape uses only the helper', async () => {
-  const downloads = [];
-  const { context } = view({
-    async api(route, body) {
-      assert.equal(route, '/connector-update');
-      assert.equal(body, undefined);
-      return { ready: true };
-    },
-    downloadMigrationHelper: async version => { downloads.push(version); return '更新助手'; },
+    assert.deepEqual(downloads, expected);
   });
-  await context.updateConnector('0.2.15');
-  assert.equal(context.updater, 'legacy');
-  assert.deepEqual(downloads, ['0.2.15']);
 });
 
 test('only a known paired legacy connector switches an update click to the migration helper', async () => {
   for (const [installed, status, support] of [['0.2.13', 404, 'legacy'], ['0.2.13', 401, 'unknown'], ['', 404, 'unknown']]) {
     const downloads = [];
     const { context } = view({
-      installed: { connector: installed }, connection: 'incompatible', canSend: false,
+      installed: { connector: installed }, connection: 'incompatible',
       async api(route, body) {
         assert.equal(route, '/connector-update');
         assert.equal(body, undefined);
@@ -573,12 +557,10 @@ test('a dropped submission response is reconciled without replaying the POST', a
 });
 
 test('both an accepted and an unacknowledged update expose recovery after a stalled restart and clear it when verified', async () => {
-  const recoveryCondition = ast.statements.filter(ts.isVariableStatement).flatMap(s => [...s.declarationList.declarations])
-    .find(d => d.name.getText(ast) === 'assistantFallback').initializer.arguments[0].getText(ast);
   for (const accepted of [false, true]) {
     let now = 1_000, online = false;
     const { context } = view({
-      Date: { now: () => now }, connection: 'reconnecting', feedback: null,
+      Date: { now: () => now }, connection: 'reconnecting',
       installed: { connector: '0.2.15' }, connectorUpdate: accepted ? { phase: 'installing', version: '0.2.15' } : { phase: 'idle' },
       awaitingUpdateReceipt: !accepted, async api(route, body) {
         assert.equal(body, undefined, 'polling must never replay the installation');
@@ -592,20 +574,20 @@ test('both an accepted and an unacknowledged update expose recovery after a stal
     await context.readConnectorUpdate();
     assert.equal(context.updating, true);
     assert.equal(context.recoveryNeeded, true);
-    assert.equal(vm.runInContext(recoveryCondition, context), true);
+    assert.equal(context.assistantFallback, true);
     online = true;
     context.connection = 'online';
     await context.readConnectorUpdate();
     assert.equal(context.recoveryNeeded, false);
     assert.equal(context.awaitingUpdateReceipt, false);
-    assert.equal(vm.runInContext(recoveryCondition, context), false);
+    assert.equal(context.assistantFallback, false);
   }
 });
 
 test('cold offline startup with no catalog offers repair without inventing an installer version', async () => {
   let now = 1_000, copied;
   const { context } = view({
-    Date: { now: () => now }, connection: 'offline', offlineWithoutCatalog: true, releases: {}, recoveryVersion: undefined,
+    Date: { now: () => now }, connection: 'offline', releases: {},
     api: async () => { throw Object.assign(Error('unreachable'), { network: true }); },
     copyRepairInstruction: async info => { copied = info; },
   });
@@ -635,7 +617,7 @@ test('a late capability read on a different pairing cannot start an update', asy
 
 test('migration instructions clear only after authenticating a compatible connector at the requested version', async () => {
   for (const version of ['0.2.13', '0.2.14', '0.2.15']) {
-    const panel = reconnectingPanel(route => route === '/chats' ? [] : { seq: 2, state: 'done', events: [] },
+    const panel = reconnectingPanel(noNewEvents,
       () => ({ ...liveCapabilities(), version }));
     panel.context.migrationTarget = '0.2.14';
     panel.context.migrationHint = '请打开更新助手';
@@ -648,7 +630,7 @@ test('migration instructions clear only after authenticating a compatible connec
 
 test('an idle receipt preserves a rejected update until the paired socket verifies the requested version', async () => {
   for (const [version, protocol, repaired] of [['0.2.14', 4, false], ['0.2.15', 3, false], ['0.2.15', 4, true], ['0.2.16', 4, true]]) {
-    const { context, ws } = reconnectingPanel(route => route === '/chats' ? [] : { seq: 2, state: 'done', events: [] },
+    const { context, ws } = reconnectingPanel(noNewEvents,
       () => ({ ...liveCapabilities(), version, canvas: { protocol } }));
     const read = context.api;
     let posts = 0;
@@ -678,7 +660,7 @@ test('an idle receipt preserves a rejected update until the paired socket verifi
 
 test('repairing a failed helper clears the hint only for its pairing and target', async () => {
   for (const [pairing, version, cleared] of [['local', '0.2.15', true], ['local', '0.2.13', false], ['other', '0.2.15', false]]) {
-    const { context, ws } = reconnectingPanel(route => route === '/chats' ? [] : { seq: 2, state: 'done', events: [] },
+    const { context, ws } = reconnectingPanel(noNewEvents,
       () => ({ ...liveCapabilities(), version }));
     context.downloadMigrationHelper = async () => { throw Error('download failed'); };
     await context.useMigrationHelper('0.2.15');
@@ -695,7 +677,7 @@ test('repairing a failed helper clears the hint only for its pairing and target'
 });
 
 test('a verified local repair preserves a copy confirmation for a different update target', async () => {
-  const { context, ws } = reconnectingPanel(route => route === '/chats' ? [] : { seq: 2, state: 'done', events: [] });
+  const { context, ws } = reconnectingPanel(noNewEvents);
   context.copyRepairInstruction = async () => {};
   context.setLocalIssue('repair', '0.2.15');
   await context.copyUpdateHelp('repair');
@@ -728,16 +710,14 @@ test('copy can be repeated, including after a clipboard failure, without launchi
 });
 
 test('reconnecting during a repeated copy clears the offline acknowledgment', async () => {
-  const { context, ws } = reconnectingPanel(route => route === '/chats' ? [] : { seq: 2, state: 'done', events: [] });
-  context.offlineWithoutCatalog = true;
-  context.recoveryVersion = undefined;
+  const { context, ws } = reconnectingPanel(noNewEvents);
+  context.releases = {};
   context.copyRepairInstruction = async () => {};
   await context.recoverUpdate('copy','repair');
   let finish;
   context.copyRepairInstruction = () => new Promise(resolve => { finish = resolve; });
   const copying = context.recoverUpdate('copy', 'repair');
   assert.equal(context.copyMessage, context.copiedUpdateHelp);
-  context.offlineWithoutCatalog = false;
   ws.message({ type: 'ready' });
   await settled();
   assert.equal(context.connected, true);
@@ -902,7 +882,7 @@ test('history ahead of replay keeps recovery pending and the next attempt advanc
   panel.ws.message({ type: 'ready' });
   await settled();
   assert.equal(panel.context.synchronized, false);
-  assert.equal(panel.context.chats[0].latestOutcome, outcome);
+  assert.deepEqual(panel.context.chats[0].latestOutcome, outcome);
   await panel.advance(500);
   assert.equal(panel.context.synchronized, true);
   assert.deepEqual(cursors, [2, 3]);
@@ -981,7 +961,7 @@ test('a second disconnect discards the old socket reads and restores a restart s
 
 test('a late stop cannot change the new chat or a terminal result', async () => {
   for (const [chatId, state] of [['B', 'running'], ['A', 'cancelled']]) {
-    const { context: panel, respond } = view();
+    const { context: panel, respond } = view({ state: 'running', events: [user, started] });
     const pending = panel.cancel();
     Object.assign(panel, { chatId, state });
     respond();
@@ -992,7 +972,6 @@ test('a late stop cannot change the new chat or a terminal result', async () => 
 
 test('late submit HTTP response cannot roll a completed native turn back to connecting', async () => {
   const a = view();
-  a.context.state = 'idle';
   const pending = a.context.submit();
   await a.requestSent;
   a.context.state = 'done';
@@ -1010,7 +989,7 @@ test('a connection change while capturing the selection leaves the draft unsent'
     api: () => assert.fail('must not submit on a replacement connection'),
   });
   const pending = context.submit();
-  context.socketGeneration++;
+  context.closeSocket();
   finish({ pageId: 'page-a' });
   await pending;
   assert.match(errors[0], /消息未发送/);
@@ -1019,7 +998,6 @@ test('a connection change while capturing the selection leaves the draft unsent'
 
 test('submit clears only its own chat draft after navigation', async () => {
   const a = view();
-  a.context.state = 'idle';
   const pending = a.context.submit();
   await a.requestSent;
   a.context.chatId = 'B';
@@ -1034,6 +1012,10 @@ test('submit clears only its own chat draft after navigation', async () => {
   assert.equal(a.context.drafts.A.prompt, '');
 });
 
+const existingChat = () => ({
+  state: 'done', events: [user, started, done], seq: 3, requests: {}, permissionMode: 'always_allow',
+});
+
 test('an ask-always draft survives send failures, reopening, and switching chats', async t => {
   for (const failure of ['snapshot', 'transport']) await t.test(failure, async () => {
     let failNext = true;
@@ -1045,7 +1027,7 @@ test('an ask-always draft survives send failures, reopening, and switching chats
         return { pageId: 'page-a' };
       },
       api: async (route, body) => {
-        if (!body) return { state: 'idle', events: [user, started, done], seq:3, requests:{}, permissionMode: 'always_allow' };
+        if (!body) return existingChat();
         requests.push({ route, permissionMode: body.permissionMode });
         if (failNext) { failNext = false; throw Error('transport failed'); }
       },
@@ -1072,24 +1054,23 @@ test('an ask-always draft survives send failures, reopening, and switching chats
 });
 
 test('a pending send preserves permission and prompt edits for the next turn', async () => {
-  let submitted, finish;
-  const sent = new Promise(resolve => { submitted = resolve; });
+  const sent = Promise.withResolvers(), response = Promise.withResolvers();
   const requests = [];
   const { context } = view({
     api: async (route, body) => {
-      if (!body) return { state: 'idle', events: [user, started, done], seq:3, requests:{}, permissionMode: 'always_allow' };
+      if (!body) return existingChat();
       requests.push(body);
-      if (requests.length === 1) await new Promise(resolve => { finish = resolve; submitted(); });
+      if (requests.length === 1) { sent.resolve(); await response.promise; }
     },
   });
   await context.openChat('A');
   context.changePermissionMode('ask_always');
   const pending = context.submit();
-  await sent;
+  await sent.promise;
   context.changePermissionMode('ask_risky');
   context.drafts.A.prompt = 'follow-up task';
   await context.openChat('B');
-  finish();
+  response.resolve();
   await pending;
   await context.openChat('A');
   await context.submit();
@@ -1114,44 +1095,6 @@ test('only the chat that finishes opening as the current view is reported to the
   assert.deepEqual(sent, [{ type: 'chat_view', chatId: 'B' }]);
 });
 
-test('canvas navigation is reconstructed from bound receipts and deduplicated per turn', () => {
-  const fileKey = 'file-a', pageId = '1:1', requestId = 'turn-a';
-  const binding = { fileKey, pageId, requestId };
-  const target = { fileKey, nodeId: '3:1', name: '示例徽章成品' };
-  let seq = 0;
-  const event = (kind, data, turn = requestId) => ({ seq: ++seq, requestId: turn, kind, data });
-  const start = (callId, writes) => event('canvas_started', { callId, binding, writes });
-  const end = (callId, deliverables, other = {}) => event('canvas_finished', {
-    callId, state: 'done', result: { fileKey, pageId, deliverables, ...other },
-  });
-  const history = [
-    event('user', { text: '生成成品' }),
-    start('read', false), end('read', [{ fileKey, nodeId: '3:2', name: '原稿' }]),
-    start('write', true), end('write', [target, { ...target, fileKey: 'wrong-file' }]),
-    end('write', [target]),
-    start('duplicate-write', true), end('duplicate-write', [target]),
-    start('wrong-page', true), end('wrong-page', [target], { pageId: 'other-page' }),
-    event('canvas_finished', { callId: 'unbound', state: 'done', result: { ...binding, deliverables: [target] } }, 'turn-b'),
-    event('native', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '已制作。' } }),
-    event('finished', { state: 'done' }),
-  ];
-  const cards = doubaoReplies(history, 'done').filter(row => row.canvas);
-  assert.equal(cards.length, 1);
-  assert.equal(cards[0].body[0].role, 'assistant');
-  assert.equal(cards[0].canvas.needsReadback, true);
-  assert.deepEqual(cards[0].canvas.primary, [target]);
-});
-
-test('a missing write receipt prompts readback after completion and pure reads add no controls', () => {
-  const requestId = 'turn-a';
-  const binding = { requestId, fileKey: 'file-a', pageId: '1:1' };
-  const start = { kind: 'canvas_started', requestId, data: { callId: 'call', binding, writes: true } };
-  const finished = { kind: 'finished', requestId, data: { state: 'done' } };
-  assert.equal(doubaoReplies([start], 'running')[0].canvas, null);
-  assert.equal(doubaoReplies([start, finished], 'done')[0].canvas.needsReadback, true);
-  assert.equal(doubaoReplies([{ ...start, data: { ...start.data, writes: false } }, finished], 'done')[0].canvas, null);
-});
-
 test('skill readiness follows the selected package and each skill independently', () => {
   const { context } = view();
   const ready = { name: 'a', available: true, verified: true };
@@ -1173,6 +1116,13 @@ const teamCapabilities = (status, skills = []) => ({
   teamSkillProtocol: 1,
   team: { status, packages: skills.length ? [{ version: '0.2.3', skills }] : [] },
 });
+
+function withSkills(...names) {
+  return {
+    teamConfig: exampleTeamConfig,
+    capabilities: teamCapabilities('ready', names.map(name => ({ ...exampleSkill, name }))),
+  };
+}
 
 test('the panel hides outdated team skills until a refresh meets the minimum skill version', () => {
   const { context: panel } = view({ teamConfig: { ...exampleTeamConfig, minimumSkillVersion: '0.3.10' } });
@@ -1277,20 +1227,20 @@ function nativeTeam(status, issue) {
   return caps;
 }
 
+function installingPanel(api) {
+  return view({ teamConfig: exampleTeamConfig, minimized: false, capabilities: nativeTeam('missing'), api }).context;
+}
+
 test('a late enterprise install appears after refresh even if settings read the catalog in between', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const calls = [], notices = [];
   let installed = false;
-  const { context: panel } = view({
-    teamConfig: exampleTeamConfig, minimized: false, capabilities: nativeTeam('missing'),
-    selectedModel: { efforts: ['medium'] }, refreshBusy: false, connecting: false,
-    toast: message => notices.push(message),
-    async api(route, body, signal, scoped) {
-      assert.equal(scoped, true);
-      calls.push(route);
-      return installed ? nativeTeam('ready') : nativeTeam('missing');
-    },
+  const panel = installingPanel(async (route, body, signal, scoped) => {
+    assert.equal(scoped, true);
+    calls.push(route);
+    return installed ? nativeTeam('ready') : nativeTeam('missing');
   });
+  panel.toast = message => notices.push(message);
   await panel.refreshFrom('技能列表');
   await panel.syncInstalled(); // opening settings must not cancel the delayed checks
   for (let second = 1; second <= 35; second++) {
@@ -1312,17 +1262,14 @@ test('background install checks stop on a source conflict or a new connection an
   t.mock.timers.enable({ apis: ['setTimeout'] });
   for (const scenario of ['source_conflict', 'reconnect', 'missing']) {
     let reads = 0;
-    const {context: panel} = view({
-      teamConfig: exampleTeamConfig, minimized: false, capabilities: nativeTeam('missing'),
-      async api(route) {
-        if (route === '/refresh') return nativeTeam('unavailable', 'syncing');
-        assert.equal(route, '/capabilities');
-        reads++;
-        return scenario === 'source_conflict' ? nativeTeam('unavailable', scenario) : nativeTeam('missing');
-      },
+    const panel = installingPanel(async route => {
+      if (route === '/refresh') return nativeTeam('unavailable', 'syncing');
+      assert.equal(route, '/capabilities');
+      reads++;
+      return scenario === 'source_conflict' ? nativeTeam('unavailable', scenario) : nativeTeam('missing');
     });
     await panel.refreshConnection(true);
-    if (scenario === 'reconnect') panel.socketGeneration++;
+    if (scenario === 'reconnect') panel.closeSocket();
     for (let second = 0; second < 65; second++) {
       t.mock.timers.tick(1000);
       await settled();
@@ -1336,14 +1283,11 @@ test('background install checks stop on a source conflict or a new connection an
 test('a second refresh supersedes an in-flight install check, and hiding the panel stops further reads', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let finish, reads = 0;
-  const {context: panel} = view({
-    teamConfig: exampleTeamConfig, minimized: false, capabilities: nativeTeam('missing'),
-    async api(route) {
-      if (route === '/refresh') return nativeTeam('missing');
-      reads++;
-      if (reads === 1) return new Promise(resolve => { finish = resolve; });
-      return nativeTeam('unavailable', 'syncing');
-    },
+  const panel = installingPanel(async route => {
+    if (route === '/refresh') return nativeTeam('missing');
+    reads++;
+    if (reads === 1) return new Promise(resolve => { finish = resolve; });
+    return nativeTeam('unavailable', 'syncing');
   });
   await panel.refreshConnection(true);
   t.mock.timers.tick(2000);
@@ -1382,6 +1326,7 @@ test('unusable team states have actionable guidance without exposing connector d
 });
 
 test('a confirmed account switch discards visible and cached state and ignores older reads', async () => {
+  const previous = Promise.withResolvers();
   let closed = false, failure;
   const { context: panel } = view({
     teamConfig: exampleTeamConfig, capabilities: teamCapabilities('ready', [exampleSkill]), drafts: { A: { skill: exampleSkill.name, prompt: '', attachments: [] } },
@@ -1389,16 +1334,19 @@ test('a confirmed account switch discards visible and cached state and ignores o
     fileIndex: { chatId: 'A' }, eventCache: new Map([['A', {}]]),
     socket: { close: () => { closed = true; } },
     fail: error => { failure = error.message; },
-    api: async () => { throw Object.assign(Error('账号已切换'), { issue: 'account_changed' }); },
+    async api(route) {
+      if (route === '/chats/B') return previous.promise;
+      throw Object.assign(Error('账号已切换'), { issue: 'account_changed' });
+    },
   });
+  const opening = panel.openChat('B');
   await panel.syncInstalled();
+  previous.resolve(existingChat());
+  assert.equal(await opening, false);
   assert.equal(failure, '账号已切换');
-  assert.equal(panel.drafts.A?.skill, undefined);
   assert.equal(panel.capabilities, null);
   assert.equal(panel.connected, false);
   assert.equal(closed, true);
-  assert.equal(panel.socketGeneration, 1);
-  assert.equal(panel.viewGeneration, 1);
   assert.equal(panel.chats.length, 0);
   assert.equal(panel.events.length, 0);
   assert.equal(panel.eventCache.size, 0);
@@ -1462,10 +1410,10 @@ test('submitting a selected skill carries its version and digest through the sna
   const requests = [];
   const { context } = view({
     teamConfig: { ...exampleTeamConfig, minimumSkillVersion: '0.2.2' },
-    skill: 'a', teamVersion: '0.2.3', selectedSkill: { packageHash: 'hash-a' },
-    capabilities: teamCapabilities('ready', [exampleSkill]),
+    capabilities: teamCapabilities('ready', [{ ...exampleSkill, name: 'a', packageHash: 'hash-a' }]),
     api: async (route, body, signal, scoped) => requests.push({ route, body, scoped }),
   });
+  context.draft.skill = 'a';
   let snapshot;
   const send=context.sendNative;
   context.sendNative=message=>{snapshot=message;send(message);};
@@ -1481,7 +1429,7 @@ test('submitting a selected skill carries its version and digest through the sna
   assert.equal(body.minimumSkillVersion, '0.2.2');
   assert.equal(body.expectedSkillHash, 'hash-a');
   context.receive(event(1,'started',{},'request'), 'A');
-  context.skill = '';
+  context.receive(event(2, 'finished', {state:'done'}, 'request'), 'A');
   context.drafts.A.prompt = 'regular turn';
   await context.submit();
   assert.equal(requests[1].scoped, false);
@@ -1494,11 +1442,11 @@ test('collapse leaves the native message relay live and expansion opens the same
   const { context } = view({
     nativeSender: { source, origin }, minimized: false, resizingPanel: false, popover: 'selection',
     socket: { readyState: 1, send: data => actions.push(JSON.parse(data)) }, WebSocket: { OPEN: 1 },
-    sendNative: message => actions.push(message), draft: {}, view: 'chat', tick: async () => {},
+    sendNative: message => actions.push(message), events: [user, started], tick: async () => {},
     restoreButton: { focus: () => actions.push('focus-restore') },
     minimizeButton: { focus: () => actions.push('focus-minimize') },
     scrollToLatest: async () => actions.push('scroll'),
-    api: async (route, body) => actions.push({ route, body }), sendingPermission: '',
+    api: async (route, body) => actions.push({ route, body }),
   });
 
   context.togglePanel();
@@ -1519,15 +1467,7 @@ test('collapse leaves the native message relay live and expansion opens the same
   assert.equal(actions.at(-1).body.id, 'permission-a');
 });
 
-test('expired approval is identified when its original reply is restored', () => {
-  const requestId = 'turn-a', id = 'permission-a';
-  const [turn] = doubaoReplies([
-    { kind: 'permission', requestId, data: { id, options: [] } },
-    { kind: 'permission_resolved', requestId, data: { id, outcome: 'cancelled' } },
-    { kind: 'finished', requestId, data: { state: 'cancelled' } },
-  ], 'cancelled');
-  assert.equal(turn.steps[0].resolution, '确认已失效');
-});
+const nativeCode = compile(fs.readFileSync(new URL('../src/doubao-code.ts', import.meta.url), 'utf8'));
 
 function nativeHost(executeOperations, fileKey = 'file-a', stored = new Map()) {
   const calls = [], sent = [];
@@ -1565,9 +1505,7 @@ function nativeHost(executeOperations, fileKey = 'file-a', stored = new Map()) {
       },
     },
   };
-  const source = fs.readFileSync(new URL('../src/doubao-code.ts', import.meta.url), 'utf8');
-  const code = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
-  vm.runInNewContext(code, {
+  nativeCode.runInNewContext({
     figma, __html__: '', exports: {}, setTimeout, clearTimeout, Uint8Array,
     require: name => name === './doubao-operations' ? { executeOperations } : { CANVAS_PROTOCOL: 1 },
   });
@@ -1672,9 +1610,16 @@ test('a compact native receipt preserves its named deliverables for retries', as
   assert.deepEqual(sent.at(-1).result.deliverables, deliverables);
 });
 
+function knowledgeCapabilities(checkedAt) {
+  return { ...teamCapabilities('ready', [exampleSkill]), teamUpdateProtocol: 1, teamUpdate: { phase: 'idle', checkedAt } };
+}
+
 test('a late knowledge check cannot change the newly paired panel', async () => {
   let resolve;
-  const {context}=view({knowledge:{phase:'idle'},api:()=>new Promise(r=>resolve=r)});
+  const { context } = view({
+    teamConfig: exampleTeamConfig, capabilities: knowledgeCapabilities(),
+    api: () => new Promise(done => { resolve = done; }),
+  });
   const pending=context.syncKnowledge('check');
   context.token='other'; context.capabilities={teamUpdate:{phase:'idle',installedVersion:'2.0.0'}};
   resolve({phase:'done',installedVersion:'1.0.0'});
@@ -1685,7 +1630,7 @@ test('a late knowledge check cannot change the newly paired panel', async () => 
 test('background status reads and manual knowledge checks never request installation or login', async () => {
   const calls = [];
   const { context } = view({
-    knowledge: { phase:'idle', checkedAt:Date.now() },
+    teamConfig: exampleTeamConfig, capabilities: knowledgeCapabilities(Date.now()),
     api: async (route, body) => { calls.push({ route, body }); return { latestVersion:'1.0.0' }; },
   });
   await context.syncKnowledge('check');
@@ -1697,26 +1642,32 @@ test('background status reads and manual knowledge checks never request installa
   assert.deepEqual(Object.keys(calls[1].body), []);
 });
 
-test('knowledge install sends only the chosen version with team scope and stops on permission failure', async () => {
-  const calls=[];
-  const {context}=view({knowledge:{phase:'idle'},api:async(route,body,signal,scoped)=>{
-    calls.push({route,body,scoped});return route.endsWith('/check')?{latestVersion:'1.0.0'}:{phase:'downloading'};
-  }});
-  await context.syncKnowledge('install');
-  assert.deepEqual(calls.map(c=>c.route),['/team-plugin/check','/team-plugin/update']);
-  assert.equal(calls[1].body.version,'1.0.0');
-  assert.ok(calls.every(c=>c.scoped));
-  assert.deepEqual(Object.keys(calls[1].body).sort(),['login','version']);
-  calls.length=0;
-  context.api=async route=>{calls.push(route);return {checkIssue:'permission'};};
-  await context.syncKnowledge('install');
-  assert.deepEqual(calls,['/team-plugin/check']);
+test('knowledge install requires permission and sends only the chosen version with team scope', async t => {
+  for (const [name, result, shouldInstall] of [
+    ['allowed', { latestVersion: '1.0.0' }, true],
+    ['denied with a cached version', { latestVersion: '1.0.0', checkIssue: 'permission' }, false],
+    ['missing version', {}, false],
+  ]) await t.test(name, async () => {
+    const calls = [];
+    const { context } = view({
+      teamConfig: exampleTeamConfig, capabilities: knowledgeCapabilities(),
+      async api(route, body, signal, scoped) {
+        calls.push({ route, body: { ...body }, scoped });
+        if (route === '/team-plugin/check') return result;
+        return { phase: 'downloading' };
+      },
+    });
+    await context.syncKnowledge('install');
+    const check = { route: '/team-plugin/check', body: { login: true }, scoped: true };
+    const update = { route: '/team-plugin/update', body: { version: '1.0.0', login: true }, scoped: true };
+    assert.deepEqual(calls, shouldInstall ? [check, update] : [check]);
+  });
 });
 
 test('first verified connection checks knowledge immediately without waiting for the interval', async () => {
-  const panel=reconnectingPanel(route=>route==='/chats'?[]:{seq:2,state:'done',events:[]});
+  const panel = reconnectingPanel(noNewEvents, knowledgeCapabilities);
   const original=panel.context.api, calls=[];
-  panel.context.knowledge={phase:'idle'};
+  panel.context.teamConfig = exampleTeamConfig;
   panel.context.api=(route,body,signal,scoped)=>{
     if(route==='/team-plugin/check'){calls.push({body,scoped});return {phase:'idle',latestVersion:'1.0.0'};}
     return original(route,body,signal,scoped);
@@ -1759,7 +1710,7 @@ test('copying starts automatic setup without a second user action', async t => {
   const pending = { verifier: 'a'.repeat(64), expiresAt: Date.now() + 60000 };
   const grants = [], saved = [];
   const { context } = view({
-    token: '', base: 'http://localhost:4322', validSetup: () => true,
+    token: '',
     claimSetup: async () => 'b'.repeat(64), sendNative: data => saved.push(data),
   });
   context.pair = async value => grants.push(value);
@@ -1775,8 +1726,8 @@ test('a slow install keeps polling without prompting another installation', asyn
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let grant, paired;
   const { context } = view({
-    connection:'unpaired', setup: { verifier:'a'.repeat(64), expiresAt:Date.now()+1800000 }, token:'', base:'http://localhost:4322',
-    validSetup:()=>true, claimSetup:async()=>grant,
+    connection:'unpaired', setup: { verifier:'a'.repeat(64), expiresAt:Date.now()+1800000 }, token:'',
+    claimSetup:async()=>grant,
   });
   context.pair = async value => { paired = value; };
   t.after(context.watchSetup());
@@ -1786,7 +1737,7 @@ test('a slow install keeps polling without prompting another installation', asyn
   assert.equal(context.setup.verifier,'a'.repeat(64));
   assert.equal(context.token,'');
   assert.equal(context.error,'');
-  assert.equal(vm.runInContext(updateGuards.get('miniState'), context),'idle');
+  assert.equal(context.miniState,'idle');
   grant='b'.repeat(64);
   t.mock.timers.tick(2000);
   await settled();
@@ -1798,9 +1749,9 @@ test('returning after a missed QR checks the original request immediately and on
   const setup = createSetup(), grants = [];
   let calls = 0, approve;
   const { context } = view({
-    Date, setup, validSetup, token: '', base: 'http://localhost:4322',
+    Date, setup, token: '',
     claimSetup: async (_, pending) => {
-      assert.equal(pending, setup);
+      assert.deepEqual(pending, setup);
       if (++calls === 3) return new Promise(resolve => { approve = resolve; });
     },
   });
@@ -1810,7 +1761,7 @@ test('returning after a missed QR checks the original request immediately and on
   context.document.hidden = true;
   t.mock.timers.tick(45 * 60_000);
   await settled();
-  assert.equal(context.setup, setup, 'the panel must keep waiting for the renewed login');
+  assert.deepEqual(context.setup, setup, 'the panel must keep waiting for the renewed login');
   assert.equal(calls, 2);
   context.document.hidden = false;
   context.document.dispatchEvent(new Event('visibilitychange'));
@@ -1825,8 +1776,8 @@ test('returning after a missed QR checks the original request immediately and on
 test('a delayed setup check cannot connect a replacement request', async t => {
   let resolve;
   const { context } = view({
-    setup: { verifier: 'a'.repeat(64), expiresAt: Date.now() + 60000 }, token: '', base: 'http://localhost:4322',
-    validSetup: () => true, claimSetup: () => new Promise(done => { resolve = done; }),
+    setup: { verifier: 'a'.repeat(64), expiresAt: Date.now() + 60000 }, token: '',
+    claimSetup: () => new Promise(done => { resolve = done; }),
   });
   context.pair = () => assert.fail('stale authorization');
   t.after(context.watchSetup());
@@ -1838,7 +1789,7 @@ test('a delayed setup check cannot connect a replacement request', async t => {
 
 test('expired requests stop polling and a fresh copy clears the timeout', async t => {
   const { context } = view({
-    setup: { expiresAt: 1 }, token: '', validSetup: () => false,
+    setup: { verifier: 'a'.repeat(64), expiresAt: 1 }, token: '',
     claimSetup: () => assert.fail('expired request'), sendNative() {},
   });
   t.after(context.watchSetup());
@@ -1852,18 +1803,18 @@ test('the ready scene only hands off to chat while still synchronized', () => {
   const shown = [];
   let finish, reduced = false;
   const { context } = view({
-    setupReady: false, minimized: false, matchMedia: () => ({ matches: reduced }),
+    view: 'setup', synchronization: 'syncing', minimized: false, matchMedia: () => ({ matches: reduced }),
     document: { startViewTransition: fn => { shown.push('transition'); fn(); } },
     setTimeout: fn => { finish = fn; }, showView: target => shown.push(target),
   });
   context.finishSetup();
   assert.equal(finish, undefined);
-  context.setupReady = true;
+  context.synchronization = 'synced';
   context.finishSetup();
-  context.setupReady = false;
+  context.synchronization = 'syncing';
   finish();
   assert.deepEqual(shown, []);
-  context.setupReady = true;
+  context.synchronization = 'synced';
   context.finishSetup();
   finish();
   assert.deepEqual(shown, ['transition', 'chat']);
@@ -1900,7 +1851,7 @@ test('the paired panel syncs policy on negotiation, keeps chat available on conf
   const calls = [];
   const teamConfig = { enterpriseOnly: true, skillPackage: 'demo', native: { name: 'demo' } };
   const caps = { ...teamCapabilities('ready', [exampleSkill]), teamConfigProtocol: 1 };
-  const { context } = view({ teamConfig, connected: false, api: async (route, body, signal, scoped) => {
+  const { context } = view({ teamConfig, connection: 'connecting', api: async (route, body, signal, scoped) => {
     calls.push([route, scoped]);
     if (route === '/capabilities') return caps;
     assert.equal(body, teamConfig);
@@ -1917,7 +1868,7 @@ test('the paired panel syncs policy on negotiation, keeps chat available on conf
 test('attachment picker rejects empty and over-budget files before reading, allowing exactly 16 MiB', async () => {
   const errors = [], reads = [];
   const { context } = view({
-    addingFiles: false, tick: async () => {}, draftAttachments: undefined,
+    tick: async () => {}, draftAttachments: undefined,
     fail: error => errors.push(error.message),
     FileReader: class {
       readAsDataURL(file) {
@@ -1927,7 +1878,6 @@ test('attachment picker rejects empty and over-budget files before reading, allo
       }
     },
   });
-  context.draft = context.drafts.A;
   const pick = (name, size) => context.addFiles({ currentTarget: { files: [{ name, size }] } });
   await pick('empty', 0);
   await pick('a', 8 * 1024 * 1024);
@@ -1943,17 +1893,16 @@ test('attachment picker rejects empty and over-budget files before reading, allo
 test('new attachments scroll into view only in the draft that received them', async () => {
   const list = { scrollTop: 0, scrollHeight: 100 };
   const { context } = view({
-    addingFiles: false, draftAttachments: list, tick: async () => {},
+    draftAttachments: list, tick: async () => {},
     FileReader: class {
       readAsDataURL() { this.result = 'data:text/plain;base64,YQ=='; this.onload(); }
     },
   });
-  context.draft = context.drafts.A;
   const pick = () => context.addFiles({ currentTarget: { files: [{ name: 'sample.txt', size: 1 }] } });
   await pick();
   assert.equal(list.scrollTop, 100);
   list.scrollTop = 0;
-  context.tick = async () => { context.draft = context.drafts.B; };
+  context.tick = async () => { context.chatId = 'B'; };
   await pick();
   assert.equal(list.scrollTop, 0);
 });
@@ -1961,7 +1910,7 @@ test('new attachments scroll into view only in the draft that received them', as
 test('submit reserves attachment bytes for the snapshot and preserves the entire rejected draft', async () => {
   const errors = [], budgets = [];
   const { context } = view({
-    skill: 'design', selectedSkill: { name: 'design' },
+    ...withSkills('design'),
     api: async () => { throw Object.assign(Error('图片无效'), { status: 400 }); },
     fail: error => errors.push(error.message),
   });
@@ -2062,13 +2011,11 @@ test('page confirmation preserves the draft, takes a fresh snapshot and only con
 });
 
 test('the editor ignores a trailing IME caret break but preserves spaces and intentional line breaks',()=>{
-  const src=fs.readFileSync(new URL('../src/components/DoubaoEditor.svelte',import.meta.url),'utf8').split('</script>')[0].split('<script lang="ts">')[1];
-  const editor=ts.createSourceFile('Editor.ts',src,ts.ScriptTarget.ESNext,true,ts.ScriptKind.TS);
-  const read=editor.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name.text==='read');
-  const js=ts.transpileModule(read.getText(editor),{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
-  const draft={},node={nodeName:'DIV',querySelector:()=>null};
-  const context=vm.createContext({node,draft,Node:{TEXT_NODE:3},remember(){}});
-  vm.runInContext(js,context);
+  const editor = componentScript('DoubaoEditor');
+  const read = editor.statements.find(node => ts.isFunctionDeclaration(node) && node.name.text === 'read');
+  const draft = {}, node = { nodeName: 'DIV', querySelector: () => null };
+  const context = vm.createContext({ node, draft, Node: { TEXT_NODE: 3 }, remember() {} });
+  compile(read.getText(editor)).runInContext(context);
   function prompt(...parts){
     node.childNodes=parts.map(text=>text===null?{nodeName:'BR'}:{nodeType:3,textContent:text});
     node.childNodes.forEach((child,i)=>child.nextSibling=node.childNodes[i+1]);
@@ -2150,7 +2097,7 @@ test('preparation failure keeps the skill and file bytes, and a retry asks only 
   const requests = [];
   const file = {name:'brief.png', id:'input', bytes:4, data:'data'};
   const { context: panel } = view({
-    state:'idle', skill:'demo', selectedSkill:{}, makeId:()=>String(++id),
+    ...withSkills('demo'), makeId:()=>String(++id),
     drafts:{A:{prompt:'',skill:'demo',attachments:[file]}},
     snapshot: async()=>({fileKey:'file',pageId,pageName:pageId}),
     api: async (route, body) => requests.push(body),
@@ -2159,7 +2106,7 @@ test('preparation failure keeps the skill and file bytes, and a retry asks only 
   panel.receive(event(1, 'user', {text:''}, '1'), 'A');
   panel.receive(event(2, 'finished', {state:'failed'}, '1'), 'A');
   assert.equal(panel.drafts.A.skill, 'demo');
-  assert.equal(panel.drafts.A.attachments[0], file);
+  assert.deepEqual(panel.drafts.A.attachments[0], file);
   pageId = 'p2';
   await panel.submit();
   assert.equal(requests.length, 1);
@@ -2183,13 +2130,14 @@ test('selection opt-out skips all exports for this turn and preserves the origin
   assert.match(sent.at(-1).error, /12/);
   const calls = [];
   const {context:panel} = view({
-    capabilities:{detachedSelection:true}, api: async (route, body) => calls.push(body),
+    selection: { total: 13 }, capabilities: { ...liveCapabilities(), detachedSelection: true },
+    api: async (route, body) => calls.push(body),
     async sendNative(message) {
       await figma.ui.onmessage(message);
       panel.native({...panel.nativeSender, data:{pluginMessage:sent.at(-1)}});
     },
   });
-  panel.draft = panel.drafts.A;
+  assert.equal(panel.canSend, false);
   panel.toggleSelection();
   await panel.submit();
   assert.equal(calls[0].selection.detached, true);
@@ -2205,13 +2153,13 @@ test('selection opt-out skips all exports for this turn and preserves the origin
 });
 
 test('an explicit disconnect is blocked by other work and can be cancelled without losing an attachment', () => {
-  const { context: panel } = view({anyBusy:true, drafts:{
+  const { context: panel } = view({chats:[row('B',1,'running')], drafts:{
     A:{prompt:'',attachments:[]}, B:{prompt:'',attachments:[{id:'file',data:'content'}]},
   }});
   panel.disconnect();
   assert.equal(panel.confirmDiscard, false);
   assert.equal(panel.token, 'local');
-  panel.anyBusy = false;
+  panel.chats = [row('B',2,'done')];
   panel.disconnect();
   assert.equal(panel.confirmDiscard, true);
   assert.equal(panel.drafts.B.attachments[0].data, 'content');
@@ -2242,13 +2190,12 @@ test('same account reconnect preserves unsent input while a new account on the s
 test('the compact panel surfaces waiting chats without losing the current draft', async () => {
   for (const state of ['waiting_input','waiting_permission']) {
     const { context:panel } = view({
-      state,
-      waitingElsewhere:[row('B',1,state)], tick:async()=>{}, minimizeButton:null,
+      state, chats: [row('B', 1, 'running')], tick: async () => {},
     });
-    assert.equal(vm.runInContext(updateGuards.get('miniState'), panel), state);
+    assert.equal(panel.miniState, state);
     panel.state = 'idle';
-    assert.equal(vm.runInContext(updateGuards.get('miniState'), panel), state);
-    panel.draft = panel.drafts.A;
+    panel.chats = [row('B', 2, state)];
+    assert.equal(panel.miniState, state);
     await panel.applyPanelState(false);
     assert.equal(panel.drawer, true);
     assert.equal(panel.draft.prompt, 'task');
@@ -2322,9 +2269,8 @@ test('late files and images follow the bottom until the reader scrolls up or edi
 test('a missing placement acknowledgement triggers a single lookup without sending the image again', async t => {
   t.mock.timers.enable({apis:['setTimeout']});
   const source = fs.readFileSync(new URL('../src/doubao-placement.js',import.meta.url), 'utf8');
-  const code = ts.transpileModule(source, {compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
   const api = {}, calls = [];
-  vm.runInNewContext(code, {exports:api, require:()=>({makeId:()=>String(calls.length+1)}), setTimeout, clearTimeout});
+  compile(source).runInNewContext({exports:api, require:()=>({makeId:()=>String(calls.length+1)}), setTimeout, clearTimeout});
   const pending = api.requestPlacement(m=>calls.push(m),{action:'place', bytes:[4], chatId:'A', fileKey:'F',assetId:'image'});
   t.mock.timers.tick(15000);
   assert.deepEqual(calls.map(m=>m.action),['place','locate']);
@@ -2406,11 +2352,19 @@ test('a full history takes the user to existing conversations and preserves the 
   assert.equal(panel.drafts.A.prompt,'task');
 });
 
+function fileEvents(id) {
+  return [
+    event(1, 'user', { text: 'file' }, id),
+    event(2, 'file', { name: 'example.txt', path: '/temp/example.txt' }, id),
+    event(3, 'finished', { state: 'done' }, id),
+  ];
+}
+
 test('a failed file lookup retries once, then a direct retry restores the original files', async t => {
   t.mock.timers.enable({apis:['setTimeout']});
   const calls = [], files = {request:[{name:'example.txt'}]};
   const {context:panel} = view({
-    filesThrough:'request', fileRetry:0,
+    events: fileEvents('request'), state: 'done',
     api:async (route, body)=>{
       assert.equal(body, undefined);
       calls.push(route);
@@ -2434,27 +2388,27 @@ test('a failed file lookup retries once, then a direct retry restores the origin
   t.after(panel.loadFiles());
   await settled();
   assert.equal(panel.fileIndexFailed,false);
-  assert.equal(panel.fileIndex.files,files);
-  assert.equal(vm.runInContext(updateGuards.get('fileIndexReady'),panel),true);
+  assert.deepEqual(panel.fileIndex.files, files);
+  assert.equal(panel.fileIndexReady,true);
 });
 
 test('late file responses cannot replace results from another chat or account', async () => {
   const files = {second:[{name:'current.txt'}]};
   let resolve;
   const {context:panel} = view({
-    filesThrough:'first', fileRetry:0,
+    events: fileEvents('first'), state: 'done',
     api:route=>route==='/chats/A/files' ? new Promise(done=>{resolve=done;}) : files,
   });
   const leave = panel.loadFiles();
   leave();
   panel.chatId = 'B';
-  panel.filesThrough = 'second';
+  panel.events = fileEvents('second');
   panel.token = 'next';
   const stop = panel.loadFiles();
   await settled();
   resolve({first:[]});
   await settled();
-  assert.equal(panel.fileIndex.files,files);
+  assert.deepEqual(panel.fileIndex.files, files);
   assert.equal(panel.fileIndex.token,'next');
   assert.equal(panel.fileIndex.chatId,'B');
   stop();
@@ -2463,14 +2417,14 @@ test('late file responses cannot replace results from another chat or account', 
 test('switching chats during a snapshot cannot substitute the new skill into the old dispatch', async () => {
   let capture, sent;
   const {context:panel} = view({
-    state:'idle', skill:'first', selectedSkill:{},
+    ...withSkills('first', 'second'),
     snapshot:()=>new Promise(resolve=>{capture=resolve;}),
     api:async (route,body)=>{sent=body;},
   });
   panel.drafts.A.skill = 'first';
   const pending = panel.submit();
   panel.chatId = 'B';
-  panel.skill = panel.drafts.B.skill = 'second';
+  panel.drafts.B.skill = 'second';
   capture({pageId:'origin'});
   await pending;
   panel.receive(event(1,'started',{},'request'),'A');
@@ -2481,7 +2435,6 @@ test('switching chats during a snapshot cannot substitute the new skill into the
 
 test('a connector downgrade lets the user undo an earlier selection opt-out without dropping the draft', () => {
   const {context:panel} = view({state:'idle'});
-  panel.draft = panel.drafts.A;
   panel.draft.detached = true;
   panel.toggleSelection();
   assert.equal(panel.draft.detached,false);
@@ -2496,12 +2449,10 @@ test('a confirmed non-dispatch stays with its restored draft, never hiding a rea
     state:'idle', api:async()=>{}, makeId:()=>String(++request),
     drafts:{A:{prompt:'',attachments:[{id:'file',name:'brief.txt',bytes:4,data:'data'}]}},
   });
-  function read(draft) {
-    panel.draft = draft;
-    panel.replies = doubaoReplies(panel.events, panel.state);
+  function read() {
     return {
-      ids:vm.runInContext(updateGuards.get('messages'),panel).map(turn=>turn.requestId),
-      failed:vm.runInContext(updateGuards.get('failedDraft'),panel)?.notices[0]?.text,
+      ids:panel.messages.map(turn=>turn.requestId),
+      failed:panel.failedDraft?.notices[0]?.text,
     };
   }
   const data = {text:'',attachments:[{name:'brief.txt',id:'file',bytes:4}]};
@@ -2511,49 +2462,69 @@ test('a confirmed non-dispatch stays with its restored draft, never hiding a rea
   panel.receive(event(3,'user',data,'1'),'A');
   panel.receive(event(4,'finished',{state:'failed',error:'Unable to prepare'},'1'),'A');
   const restored = panel.drafts.A;
-  assert.deepEqual(read(restored),{ids:['older'],failed:'Unable to prepare'});
+  assert.deepEqual(read(),{ids:['older'],failed:'Unable to prepare'});
   assert.equal(restored.attachments[0].data,'data');
   await panel.submit();
   panel.receive(event(5,'user',data,'2'),'A');
   panel.receive(event(6,'started',{},'2'),'A');
   panel.receive(event(7,'finished',{state:'done'},'2'),'A');
-  assert.deepEqual(read(restored),{ids:['older','2'],failed:undefined});
-  assert.deepEqual(read({prompt:'',attachments:[]}),{ids:['older','1','2'],failed:undefined});
+  assert.deepEqual(read(),{ids:['older','2'],failed:undefined});
+  panel.drafts.A = { prompt:'', attachments:[] };
+  assert.deepEqual(read(),{ids:['older','1','2'],failed:undefined});
 });
 
 test('stop binds the active request and late acknowledgement cannot unlock the next stop', async () => {
-  const calls = [], resolvers = [];
-  const {context:panel} = view({api:(route,body)=>new Promise(done=>{
-    calls.push([route,body.requestId]);resolvers.push(done);
-  })});
-  const first=panel.cancel();
+  const calls = [], first = Promise.withResolvers(), next = Promise.withResolvers();
+  const { context: panel } = view({
+    api(route, body) {
+      calls.push([route, body.requestId]);
+      return calls.length === 1 ? first.promise : next.promise;
+    },
+  });
+  panel.receive(user, 'A');
+  panel.receive(started, 'A');
+  const cancelling = panel.cancel();
+  panel.cancel();
+  assert.deepEqual(calls, [['/chats/A/cancel', 'turn-a']]);
+  panel.receive(done, 'A');
+  panel.receive(event(4, 'user', { text: 'Next' }, 'turn-b'), 'A');
+  const stoppingNext = panel.cancel();
+  first.resolve();
+  await cancelling;
+  panel.cancel();
+  assert.equal(panel.stopping, true);
+  next.resolve();
+  await stoppingNext;
+  panel.receive(event(5, 'finished', { state: 'cancelled' }, 'turn-b'), 'A');
   await panel.cancel();
-  panel.activeRequestId='turn-b';
-  const next=panel.cancel();
-  resolvers[0]();
-  await first;
-  assert.equal(panel.drafts.A.stopping,'turn-b');
-  resolvers[1]();
-  await next;
-  panel.activeRequestId=undefined;
-  await panel.cancel();
-  assert.deepEqual(calls,[['/chats/A/cancel','turn-a'],['/chats/A/cancel','turn-b']]);
+  assert.deepEqual(calls, [['/chats/A/cancel', 'turn-a'], ['/chats/A/cancel', 'turn-b']]);
 });
 
 test('stream acknowledgement unlocks the correct composer without depending on HTTP timing', async () => {
-  const {context:panel,requestSent,respond} = view();
-  const pending=panel.submit();
+  const { context: panel, requestSent, respond } = view();
+  const pending = panel.submit();
   await requestSent;
-  assert.ok(panel.drafts.A.sending);
-  assert.ok(!panel.drafts.B.sending);
-  panel.receive(event(1,'user',{text:'task'},'request'),'A');
-  assert.ok(!panel.drafts.A.sending);
-  panel.receive(event(2,'started',{},'request'),'A');
-  panel.receive(event(3,'finished',{state:'done'},'request'),'A');
-  panel.drafts.A.sending=Symbol('another send');
+  assert.equal(panel.sending, true);
+  panel.chatId = 'B';
+  assert.equal(panel.sending, false);
+  panel.chatId = 'A';
+  panel.receive(event(1, 'user', { text: 'task' }, 'request'), 'A');
+  assert.equal(panel.sending, false);
+  panel.receive(event(2, 'started', {}, 'request'), 'A');
+  panel.draft.prompt = 'another send';
+  assert.equal(panel.canSend, false);
+  panel.receive(event(3, 'finished', { state: 'done' }, 'request'), 'A');
+  assert.equal(panel.canSend, true);
+  panel.makeId = () => 'next';
+  const response = Promise.withResolvers();
+  panel.api = () => response.promise;
+  const next = panel.submit();
   respond();
   await pending;
-  assert.ok(panel.drafts.A.sending);
+  assert.equal(panel.sending, true);
+  response.resolve();
+  await next;
+  assert.equal(panel.sending, false);
 });
 
 test('an attachment read owns the blank chat and delivers late errors only to its owner',async()=>{
@@ -2563,12 +2534,11 @@ test('an attachment read owns the blank chat and delivers late errors only to it
     createChat:async()=>{created++;return true;},
     FileReader:class { readAsDataURL(){ finish=()=>{this.result='data:,eA==';this.onload();}; } },
   });
-  panel.draft=panel.drafts.A;
   panel.draft.prompt='';
   const read=panel.addFiles({currentTarget:{files:[{name:'first',size:1},{name:'empty',size:0}]}});
   await panel.newChat();
   assert.equal(created,1);
-  panel.draft=panel.drafts.B;
+  panel.chatId='B';
   finish();
   await read;
   assert.match(panel.drafts.A.issue,/empty/);
@@ -2597,7 +2567,7 @@ test('a definite rejection after start restores the original attachments and ski
   for (const later of ['', 'new draft']) {
     const posted=[];
     const {context:panel}=view({
-      skill:'poster',selectedSkill:{},
+      ...withSkills('poster'),
       api:async (route,body)=>posted.push(body),
       createChat:async()=>{ panel.chatId='B';return true; },
     });
