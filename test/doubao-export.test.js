@@ -79,6 +79,7 @@ test('cancel, invalid offsets and swapped identities remove partial files withou
   const total=2*pdfChunk.length;
   for(const [fault,change] of Object.entries({
     cancel:{},offset:{offset:0},node:{nodeId:'1:4'},format:{format:'SVG'},size:{total:total+1},
+    length:{data:pdfChunk.subarray(0,-1).toString('base64')},
   }))await t.test(fault,async t=>{
     const {chat,transfer,message,cancel}=await fixture(t);
     await transfer.receive(message(pdfChunk,0,total));
