@@ -59,6 +59,7 @@ test('V7 catalog preserves the first runtime decision for each command and norma
   assert.equal(rest.length, 0);
   assert.deepEqual([first.name, first.displayName, first.available, first.verified, first.reason, first.packageHash],
     ['check', 'Check', true, false, 'pending', 'pkg']);
+  assert.notEqual(first.seed, second.seed);
   assert.equal(first.seed, panelSkills([{ name: 'check', displayName: 'Renamed' }])[0].seed);
   assert.deepEqual([second.displayName, second.description, second.scope, second.order, second.visibility],
     ['other', 'Long', 'other', 9999, 'normal']);
@@ -76,14 +77,15 @@ test('both sources deliver the same metadata and packaged art, with live verific
   const manager = teamPackageManager({ paths, release: async () => ({version}), download: async () => bytes });
   const local = () => discoverTeamPackage('123', commands, root, 'demo');
   const managed = () => discoverManagedTeam(paths, commands);
-  let previous;
+  const previousHashes = new Map();
   for (const [v, color] of [['0.3.1', '#ccf'], ['0.3.2', '#bbb']]) {
+    const icon = svg.replace('#ccf', color);
     const zip = new JSZip();
     version = v;
     for (const [name, content] of Object.entries({
       'plugin.json': JSON.stringify({ name: 'demo', version }),
       'skills/check/SKILL.md': header,
-      'skills/check/vd/icon.svg': svg.replace('#ccf', color),
+      'skills/check/vd/icon.svg': icon,
       'skills/check/vd/artwork.png': png,
     })) {
       zip.file(name, content);
@@ -97,7 +99,6 @@ test('both sources deliver the same metadata and packaged art, with live verific
     assert.equal((await local()).status, 'version_mismatch');
     assert.equal((await discoverManagedTeam(paths, [])).status, 'unavailable');
     await fs.cp(path.join(source,'skills/check'), runtime, { recursive: true });
-    const rows = [];
     for (const fetch of [local, managed]) {
       const result = await fetch();
       assert.equal(result.status, 'ready');
@@ -106,16 +107,11 @@ test('both sources deliver the same metadata and packaged art, with live verific
       const [item] = panelSkills([record]);
       assert.deepEqual([item.displayName, item.description, item.visibility, item.order, item.author, item.verified],
         ['Show: test', 'short', 'featured', 123, 'sample@example.com', true]);
-      assert.ok(item.icon.startsWith('data:image/svg+xml;base64,'));
+      assert.equal(item.icon, 'data:image/svg+xml;base64,' + Buffer.from(icon).toString('base64'));
       assert.equal(item.artwork, 'data:image/png;base64,' + png.toString('base64'));
-      rows.push(item);
+      if (previousHashes.has(fetch)) assert.notEqual(item.packageHash, previousHashes.get(fetch));
+      previousHashes.set(fetch, item.packageHash);
     }
-    assert.equal(rows[0].icon, rows[1].icon);
-    if (previous) for (const i of [0,1]) {
-      assert.notEqual(rows[i].icon, previous[i].icon);
-      assert.notEqual(rows[i].packageHash, previous[i].packageHash);
-    }
-    previous = rows;
   }
 });
 
