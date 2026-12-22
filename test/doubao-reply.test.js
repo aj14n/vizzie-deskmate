@@ -190,6 +190,18 @@ test('readonly receipts, including lost receipts, do not imply or verify a canva
   assert.deepEqual(latestTurnOutcome(t.history, 'done'), turn.outcome);
 });
 
+test('a missing receipt prompts readback only for a completed write', () => {
+  for (const writes of [true, false]) {
+    const t = transcript();
+    t.start('pending', writes);
+    assert.equal(t.view()[0].canvas, null);
+    t.finish('done');
+    const [turn] = t.view('done');
+    if (writes) assert.equal(turn.canvas.needsReadback, true);
+    else assert.equal(turn.canvas, null);
+  }
+});
+
 test('late receipts update only the original write without replacing reply text or terminal status', () => {
   const t = transcript();
   const verified = { fileKey, nodeId: '2:1', name: 'Already verified' };
@@ -351,6 +363,8 @@ test('standalone canvas links prioritize and deduplicate confirmed outputs witho
   t.end('read', { deliverables: [unrelated] });
   t.start('write', true);
   t.end('write', { deliverables: [child, overview, { ...overview, fileKey: 'wrong-file' }] });
+  t.start('repeat', true);
+  t.end('repeat', { deliverables: [child] });
   t.start('missing', true);
   t.end('missing', { pageId: 'wrong-page', deliverables: [unrelated] });
   t.answer('[Overview](' + overviewUrl + ')', 'overview');
@@ -359,9 +373,12 @@ test('standalone canvas links prioritize and deduplicate confirmed outputs witho
   t.answer('See the [component](' + childUrl + ') and [brief](https://example.test/brief).', 'reply');
   t.finish('done');
 
-  const result = t.view('done')[0];
+  t.next('turn-b');
+  t.end('write', { deliverables: [overview] }); // Same call ID, no matching write in this turn.
+  const [result, other] = t.view('done');
+  assert.equal(other.canvas, null);
   assert.deepEqual(result.canvas, { primary: [{ ...overview, name: 'Overview' }], more: [child], needsReadback: true });
-  assert.equal(result.body.length, 2);
+  assert.deepEqual(result.body.map(row => row.role), ['assistant', 'assistant']);
   assert.match(result.body[0].text, /Unconfirmed/);
   assert.match(result.body[1].text, /\[component\].*\[brief\]/);
   assert.deepEqual(figmaNodeTarget(childUrl), { fileKey, nodeId: '2:2' });
@@ -462,6 +479,7 @@ test('closing pending questions and permissions preserves the final reply and ca
   t.end('write',{deliverables:[]});
   t.answer('Four instances saved.','answer');
   t.append('permission_resolved',{id:'access',outcome:'cancelled'});
+  assert.deepEqual(t.view()[0].permissions, []);
   t.append('question_resolved',{id:'input',action:'cancel'});
   t.append('finished',{state:'done',stopReason:'end_turn'});
   const [turn]=t.view('done');
@@ -520,6 +538,15 @@ test('the transcript preserves skill position and collapses only linked, success
   assert.deepEqual(restored.map(row=>row.requestId),['independent','third']);
   assert.equal(restored[1].headers[0].skillOffset,2);
   assert.equal(restored[1].headers[0].retryOf,'second');
+});
+
+test('stopping does not publish an apparent file path from a progress message', () => {
+  const t = transcript();
+  t.user('Show the draft');
+  t.answer('draft.txt\n\nPath: /sample/draft.txt');
+  t.start('other', false);
+  t.finish('cancelled');
+  assert.deepEqual(t.view('cancelled')[0].fileReferences, []);
 });
 
 test('an unconfirmed delivery cannot be hidden by a later successful request', () => {

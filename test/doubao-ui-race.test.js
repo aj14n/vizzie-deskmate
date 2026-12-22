@@ -1095,44 +1095,6 @@ test('only the chat that finishes opening as the current view is reported to the
   assert.deepEqual(sent, [{ type: 'chat_view', chatId: 'B' }]);
 });
 
-test('canvas navigation is reconstructed from bound receipts and deduplicated per turn', () => {
-  const fileKey = 'file-a', pageId = '1:1', requestId = 'turn-a';
-  const binding = { fileKey, pageId, requestId };
-  const target = { fileKey, nodeId: '3:1', name: '示例徽章成品' };
-  let seq = 0;
-  const event = (kind, data, turn = requestId) => ({ seq: ++seq, requestId: turn, kind, data });
-  const start = (callId, writes) => event('canvas_started', { callId, binding, writes });
-  const end = (callId, deliverables, other = {}) => event('canvas_finished', {
-    callId, state: 'done', result: { fileKey, pageId, deliverables, ...other },
-  });
-  const history = [
-    event('user', { text: '生成成品' }),
-    start('read', false), end('read', [{ fileKey, nodeId: '3:2', name: '原稿' }]),
-    start('write', true), end('write', [target, { ...target, fileKey: 'wrong-file' }]),
-    end('write', [target]),
-    start('duplicate-write', true), end('duplicate-write', [target]),
-    start('wrong-page', true), end('wrong-page', [target], { pageId: 'other-page' }),
-    event('canvas_finished', { callId: 'unbound', state: 'done', result: { ...binding, deliverables: [target] } }, 'turn-b'),
-    event('native', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '已制作。' } }),
-    event('finished', { state: 'done' }),
-  ];
-  const cards = doubaoReplies(history, 'done').filter(row => row.canvas);
-  assert.equal(cards.length, 1);
-  assert.equal(cards[0].body[0].role, 'assistant');
-  assert.equal(cards[0].canvas.needsReadback, true);
-  assert.deepEqual(cards[0].canvas.primary, [target]);
-});
-
-test('a missing write receipt prompts readback after completion and pure reads add no controls', () => {
-  const requestId = 'turn-a';
-  const binding = { requestId, fileKey: 'file-a', pageId: '1:1' };
-  const start = { kind: 'canvas_started', requestId, data: { callId: 'call', binding, writes: true } };
-  const finished = { kind: 'finished', requestId, data: { state: 'done' } };
-  assert.equal(doubaoReplies([start], 'running')[0].canvas, null);
-  assert.equal(doubaoReplies([start, finished], 'done')[0].canvas.needsReadback, true);
-  assert.equal(doubaoReplies([{ ...start, data: { ...start.data, writes: false } }, finished], 'done')[0].canvas, null);
-});
-
 test('skill readiness follows the selected package and each skill independently', () => {
   const { context } = view();
   const ready = { name: 'a', available: true, verified: true };
@@ -1503,16 +1465,6 @@ test('collapse leaves the native message relay live and expansion opens the same
   await context.permission('permission-a', 'allow-a');
   assert.equal(actions.at(-1).route, '/chats/A/permission');
   assert.equal(actions.at(-1).body.id, 'permission-a');
-});
-
-test('expired approval is identified when its original reply is restored', () => {
-  const requestId = 'turn-a', id = 'permission-a';
-  const [turn] = doubaoReplies([
-    { kind: 'permission', requestId, data: { id, options: [] } },
-    { kind: 'permission_resolved', requestId, data: { id, outcome: 'cancelled' } },
-    { kind: 'finished', requestId, data: { state: 'cancelled' } },
-  ], 'cancelled');
-  assert.equal(turn.steps[0].resolution, '确认已失效');
 });
 
 const nativeCode = compile(fs.readFileSync(new URL('../src/doubao-code.ts', import.meta.url), 'utf8'));
