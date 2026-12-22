@@ -86,13 +86,13 @@ test('ACP sends exact user text with only the provided attachment blocks',async(
   const first=client.prompt('native-session',text);
   const second=client.prompt('native-session',text,[attachment]);
   const third=client.prompt('native-session','',[attachment]);
-  const skill={type:'resource_link',uri:'file:///verified/check/SKILL.md',name:'check/SKILL.md',mimeType:'text/markdown'};
-  const fourth=client.prompt('native-session','  ',[skill,attachment]);
+  const notes={type:'resource_link',uri:'file:///workspace/notes.md',name:'notes.md',mimeType:'text/markdown'};
+  const fourth=client.prompt('native-session','  ',[notes,attachment]);
   assert.deepEqual(sent.map(({params})=>params.prompt),[
     [{type:'text',text}],
     [{type:'text',text},attachment],
     [attachment],
-    [{type:'text',text:'  '},skill,attachment],
+    [{type:'text',text:'  '},notes,attachment],
   ]);
   client.consume(Buffer.from(sent.map(({id})=>JSON.stringify({id,result:{stopReason:'end_turn'}})).join('\n')+'\n'));
   await Promise.all([first,second,third,fourth]);

@@ -33,7 +33,6 @@ test('the SDK discovers the shared native tool catalog before any turn credentia
   const { tools } = await client.listTools();
   assert.equal(await fs.readFile(marker, 'utf8'), 'ready');
   assert.deepEqual(await fs.readdir(dir), [path.basename(marker)]);
-  assert.deepEqual(tools.map(tool => tool.name), canvasTools.map(tool => tool.name));
   assert.deepEqual(tools, canvasTools);
   const missing = await client.callTool({ name: 'figma_context', arguments: {} });
   assert.equal(missing.isError, true);
