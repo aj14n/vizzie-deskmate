@@ -15,17 +15,26 @@
     resolution?: { action: Action; answers?: string[]; answerPairs?: { title: string; answer: string }[]; closedByUser?: boolean };
   };
 
-  let { question, available, expired, onanswer }: {
+  type Answer = {values: Record<string,string>; customFields: Record<string,boolean>; submitting?: Action};
+  let { question, answers, requestId, available, expired, onanswer }: {
+    answers?: Map<string,Answer>; requestId?: string;
     question: Question; available: boolean; expired: boolean;
     onanswer: (id: string, action: Action, content?: Record<string, string>) => Promise<void>;
   } = $props();
 
-  // The parent keys this component by request ID. Do not overwrite edits on streamed updates.
-  let values = $state<Record<string, string>>(untrack(() => Object.fromEntries(
-    question.fields.filter(field => field.default !== undefined).map(field => [field.key, field.default!])
-  )));
-  let customFields = $state<Record<string, boolean>>({});
-  let submitting = $state<Action>();
+  // One form belongs to one conversation and one actual question, even when
+  // chat navigation unmounts this card while a response is in flight.
+  const key = untrack(() => JSON.stringify([requestId, question.id]));
+  const answer: Answer = $state(untrack(() => answers?.get(key) ?? {
+    values: Object.fromEntries(question.fields.filter(field => field.default !== undefined).map(field => [field.key, field.default!])),
+    customFields: {},
+  }));
+  const { values, customFields } = answer;
+  const submitting = $derived(answer.submitting);
+  $effect(() => {
+    if (closed) answers?.delete(key);
+    else answers?.set(key, answer);
+  });
   let error = $state('');
   const resolution = $derived(question.resolution);
   const result = $derived(resolution?.action === 'accept' ? '已提交回答'
@@ -75,11 +84,11 @@
       attempted = true;
       if (invalid) return;
     }
-    submitting = action;
+    answer.submitting = action;
     try {
       await onanswer(question.id, action, action === 'accept' ? { ...values } : undefined);
     } catch (cause) {
-      submitting = undefined;
+      delete answer.submitting;
       error = cause instanceof Error ? cause.message : '回答未发送，请重试。';
     }
   }

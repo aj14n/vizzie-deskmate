@@ -496,3 +496,40 @@ test('native transport errors do not expose endpoints or suggest repeating write
     assert.doesNotMatch(notices[0],/example.test|MCP|Internal error|Network unavailable|重新发送/);
   }
 });
+
+test('the transcript preserves skill position and collapses only linked, successfully retried non-dispatches', () => {
+  const t = transcript();
+  const draft = {text:'a  b',skill:'example',skillOffset:2};
+  t.append('user', draft);
+  t.append('started', {});
+  t.append('finished', {state:'failed', rejected:true});
+  assert.equal(t.view()[0].outcome.reply,'not_sent');
+  t.next('independent');
+  t.append('user', draft);
+  t.append('started', {});
+  t.finish('done');
+  t.next('second');
+  t.append('user', {...draft,retryOf:'turn-a'});
+  t.finish('failed');
+  t.next('third');
+  t.append('user', {...draft,retryOf:'second'});
+  t.append('started', {});
+  assert.equal(t.view().length,4);
+  t.finish('done');
+  const restored = doubaoReplies(JSON.parse(JSON.stringify(t.history)), 'done');
+  assert.deepEqual(restored.map(row=>row.requestId),['independent','third']);
+  assert.equal(restored[1].headers[0].skillOffset,2);
+  assert.equal(restored[1].headers[0].retryOf,'second');
+});
+
+test('an unconfirmed delivery cannot be hidden by a later successful request', () => {
+  const t = transcript();
+  t.user('same');
+  t.append('started',{});
+  t.finish('interrupted');
+  t.next('retry');
+  t.append('user',{text:'same',retryOf:'turn-a'});
+  t.append('started',{});
+  t.finish('done');
+  assert.deepEqual(t.view().map(row=>row.outcome.reply),['missing_reply','done']);
+});

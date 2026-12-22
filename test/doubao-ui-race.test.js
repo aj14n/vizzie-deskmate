@@ -14,7 +14,7 @@ import { doubaoReplies, latestTurnOutcome } from '../bridge/doubao-reply.js';
 const source = fs.readFileSync(new URL('../src/components/DoubaoApp.svelte', import.meta.url), 'utf8').match(/<script lang="ts">([\s\S]*?)<\/script>/)[1];
 const ast = ts.createSourceFile('DoubaoApp.ts', source, ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS);
 const tested = [
-  'cancel', 'stopTurn', 'loadFiles', 'retryFiles', 'submit', 'snapshot', 'addFiles', 'remainingInputBytes', 'initialPermission', 'openChat', 'registerChatView', 'changePermissionMode', 'teamSkills', 'skillReady', 'canCheckReleases', 'checkReleases', 'pair', 'watchSetup', 'saveSetup', 'finishSetup',
+  'cancel', 'loadFiles', 'retryFiles', 'submit', 'snapshot', 'addFiles', 'remainingInputBytes', 'initialPermission', 'openChat', 'registerChatView', 'changePermissionMode', 'teamSkills', 'skillReady', 'canCheckReleases', 'checkReleases', 'pair', 'watchSetup', 'saveSetup', 'finishSetup',
   'hasInput', 'settleDraft', 'matchesDraft', 'findSubmission', 'disconnect', 'newChat', 'toggleSelection', 'watchMessages', 'trackScroll', 'permissionOptionLabel', 'togglePanel', 'applyPanelState', 'native', 'permission', 'connectEvents', 'receive', 'rememberEvents',
   'boundRecovery', 'recoverUpdate', 'copyUpdateHelp',
   'setLocalIssue', 'reachedVersion', 'clearVerifiedRecovery', 'decodeUpdate', 'noteUpdateDelay', 'readConnectorUpdate', 'scheduleConnectorUpdate', 'updateConnector', 'migrateLegacy', 'useMigrationHelper', 'validateCapabilities', 'recordInstalled',
@@ -61,7 +61,7 @@ function view(overrides = {}) {
     socket: null, WebSocket: { OPEN: 1 }, socketGeneration: 0, token: 'local', syncRun: undefined,
     disposed: false, connection: 'online', synchronization: 'synced', chats: [], minimized: true, latestTurnOutcome,
     AbortSignal, AbortController, setTimeout, clearTimeout, syncReadTimeout: 5000,
-    sending: false, canSend: true, state: 'running', error: '',
+    activeRequestId: 'turn-a', pendingInput:false, sending: false, canSend: true, state: 'running', error: '',
     makeId: () => 'request', nativeInitId:'a'.repeat(32), snapshots: new Map(),
     nativeSender: { source: null, origin: 'https://www.figma.com' },
     sendNative({ type, requestId }) {
@@ -2244,7 +2244,7 @@ test('waiting for a question or permission always keeps stop available and surfa
       waitingElsewhere:[row('B',1,state)], tick:async()=>{}, minimizeButton:null,
     });
     assert.equal(vm.runInContext(updateGuards.get('miniState'), panel), state);
-    await panel.stopTurn();
+    await panel.cancel();
     assert.deepEqual(calls, ['/chats/A/cancel']);
     panel.state = 'idle';
     assert.equal(vm.runInContext(updateGuards.get('miniState'), panel), state);
@@ -2517,4 +2517,60 @@ test('a confirmed non-dispatch stays with its restored draft, never hiding a rea
   panel.receive(event(7,'finished',{state:'done'},'2'),'A');
   assert.deepEqual(read(restored),{ids:['older','2'],failed:undefined});
   assert.deepEqual(read({prompt:'',attachments:[]}),{ids:['older','1','2'],failed:undefined});
+});
+
+test('stop binds the active request and late acknowledgement cannot unlock the next stop', async () => {
+  const calls = [], resolvers = [];
+  const {context:panel} = view({api:(route,body)=>new Promise(done=>{
+    calls.push([route,body.requestId]);resolvers.push(done);
+  })});
+  const first=panel.cancel();
+  await panel.cancel();
+  panel.activeRequestId='turn-b';
+  const next=panel.cancel();
+  resolvers[0]();
+  await first;
+  assert.equal(panel.drafts.A.stopping,'turn-b');
+  resolvers[1]();
+  await next;
+  panel.activeRequestId=undefined;
+  await panel.cancel();
+  assert.deepEqual(calls,[['/chats/A/cancel','turn-a'],['/chats/A/cancel','turn-b']]);
+});
+
+test('stream acknowledgement unlocks the correct composer without depending on HTTP timing', async () => {
+  const {context:panel,requestSent,respond} = view();
+  const pending=panel.submit();
+  await requestSent;
+  assert.ok(panel.drafts.A.sending);
+  assert.ok(!panel.drafts.B.sending);
+  panel.receive(event(1,'user',{text:'task'},'request'),'A');
+  assert.ok(!panel.drafts.A.sending);
+  panel.receive(event(2,'started',{},'request'),'A');
+  panel.receive(event(3,'finished',{state:'done'},'request'),'A');
+  panel.drafts.A.sending=Symbol('another send');
+  respond();
+  await pending;
+  assert.ok(panel.drafts.A.sending);
+});
+
+test('an attachment read owns the blank chat and delivers late errors only to its owner',async()=>{
+  let finish,created=0;
+  const {context:panel}=view({
+    tick:async()=>{},events:[],draftAttachments:undefined,
+    createChat:async()=>{created++;return true;},
+    FileReader:class { readAsDataURL(){ finish=()=>{this.result='data:,eA==';this.onload();}; } },
+  });
+  panel.draft=panel.drafts.A;
+  panel.draft.prompt='';
+  const read=panel.addFiles({currentTarget:{files:[{name:'first',size:1},{name:'empty',size:0}]}});
+  await panel.newChat();
+  assert.equal(created,1);
+  panel.draft=panel.drafts.B;
+  finish();
+  await read;
+  assert.match(panel.drafts.A.issue,/empty/);
+  assert.equal(panel.drafts.A.attachments[0].name,'first');
+  assert.equal(panel.drafts.B.attachments.length,0);
+  assert.equal(panel.error,'');
 });

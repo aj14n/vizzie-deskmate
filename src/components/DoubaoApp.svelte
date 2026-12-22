@@ -39,6 +39,8 @@
   };
   type Draft = {
     prompt: string; skill?: string; skillOffset?: number; attachments: Attachment[]; permissionMode?: string;
+    sending?: symbol; addingFiles?: boolean; stopping?: string; permission?: string; issue?: string;
+    answers?: Map<string, any>;
     detached?: boolean; selectionFailed?: boolean; restored?: string[]; attempt?: Attempt; retry?: Attempt; targetWarning?: {message:string; token:string};
   };
   type TeamSkill = { name: string; displayName?: string; available: boolean; verified: boolean; packageHash?: string };
@@ -162,8 +164,8 @@
   const hasUpdate = $derived(needsHelper || recoveryNeeded || !!feedback || !!updateNotice || connectorAhead);
   const switching = $derived(connectorUpdate.phase === 'installing' || verifyingUpdate);
   let minimized = $state(false), resizingPanel = $state(false);
-  let addingFiles = $state(false), sending = $state(false), openingChat = $state(''), creatingChat = $state(false);
-  let sendingPermission = $state(''), stopping = $state(false), awayFromLatest = $state(false);
+  let openingChat = $state(''), creatingChat = $state(false);
+  let awayFromLatest = $state(false);
   let attachmentInput = $state<HTMLInputElement>();
   let draftAttachments = $state<HTMLDivElement>();
   let promptInput = $state<ReturnType<typeof DoubaoEditor>>();
@@ -219,6 +221,12 @@
   const anyBusy = $derived(busy || chats.some(chat => activeStates.includes(chat.state)));
   const chatTitle = $derived(chats.find(c => c.id === chatId)?.title || '新对话');
   const draft = $derived(drafts[chatId]);
+  const activeRequestId = $derived(busy ? events.findLast(event => event.kind === 'user')?.requestId : undefined);
+  const addingFiles = $derived(!!draft?.addingFiles);
+  const sending = $derived(!!draft?.sending);
+  const pendingInput = $derived(Object.values(drafts).some(value => value.sending || value.addingFiles));
+  const stopping = $derived(!!activeRequestId && draft?.stopping === activeRequestId);
+  const sendingPermission = $derived(draft?.permission || '');
   // The user bubble already shows this message during preparation. Keep the
   // original draft off screen until dispatch succeeds or preparation fails.
   const inputDraft = $derived(state === 'connecting' && draft?.attempt ? undefined : draft);
@@ -611,6 +619,11 @@
       chatId = id;
       registerChatView();
       drafts[id] ??= { prompt: '', attachments: [] };
+      drafts[id].answers ??= new Map();
+      if (drafts[id].issue) {
+        error = drafts[id].issue!;
+        delete drafts[id].issue;
+      }
       showEvents(stream);
       if (stream.pending.size || stream.events.length < Math.max(chat.seq ?? 0, chats.find(row => row.id === id)?.seq ?? 0)) {
         synchronization = 'syncing';
@@ -659,7 +672,7 @@
     try {
       const reuse = chatId && !busy && !events.length && !hasInput(drafts[chatId]) && !chats.find(c => c.id === chatId)?.renamed;
       if (reuse) {
-        drafts[chatId] = { prompt:'', attachments:[] };
+        drafts[chatId] = { prompt:'', attachments:[], answers:new Map() };
         savedPermissionMode = initialPermission();
       }
       if (reuse || await createChat()) {
@@ -1546,7 +1559,7 @@
   }
 
   function hasInput(value?: Draft) {
-    return !!(value?.prompt || value?.skill || value?.attachments.length);
+    return !!(value?.prompt || value?.skill || value?.attachments.length || value?.addingFiles || value?.sending);
   }
 
   function toggleSelection() {
@@ -1573,6 +1586,8 @@
     if (!attempt) return;
     for (const event of changes) {
       if (event.requestId !== attempt.requestId) continue;
+      // The event stream may have confirmed the send before HTTP returns.
+      delete value.sending;
       if (event.kind === 'started') {
         if (matchesDraft(value, attempt)) {
           value.prompt = '';
@@ -1584,9 +1599,9 @@
         return;
       }
       if (event.kind === 'finished') {
-        if (matchesDraft(value, attempt)) {
+        if (event.data?.state === 'failed' && matchesDraft(value, attempt)) {
           value.retry = attempt;
-          if (event.data?.state === 'failed') value.restored = [...(value.restored || []), attempt.requestId];
+          value.restored = [...(value.restored || []), attempt.requestId];
         }
         delete value.attempt;
         return;
@@ -1625,7 +1640,7 @@
       expectedSkillSource: skill && capabilities?.team?.nativeUpdates ? capabilities.team.packages[0]?.source : undefined,
       expectedTeamVersion: skill ? teamVersion : undefined,
       expectedSkillHash: skill ? selectedSkill?.packageHash : undefined };
-    sending = true;
+    const submission = currentDraft.sending = Symbol();
     error = '';
     try {
       const previous = currentDraft.attempt;
@@ -1645,14 +1660,17 @@
       if (retry && !detached && matchesDraft(currentDraft, retry) && confirmTarget !== target &&
           (retry.pageId !== captured.pageId || retry.fileKey !== captured.fileKey)) {
         currentDraft.targetWarning = { message: '发送位置已切换到「' + captured.pageName + '」。', token: target };
-        error = currentDraft.targetWarning.message;
+        if (chatId === targetId) error = currentDraft.targetWarning.message;
+        else currentDraft.issue = currentDraft.targetWarning.message;
         return;
       }
       currentDraft.attempt = { requestId, prompt:text, skill:choice.skill, skillOffset:choice.skillOffset, files:files.map(file => file.id),
         pageId:captured.pageId, fileKey:captured.fileKey, detached };
       delete currentDraft.retry;
       try {
-        await api(`/chats/${targetId}/turn`, { requestId, panelId: nativeInitId, prompt: text, selection: captured, attachments: files,
+        await api(`/chats/${targetId}/turn`, { requestId,
+          ...(retry && retry.requestId !== requestId && matchesDraft(currentDraft, retry) ? { retryOf:retry.requestId } : {}),
+          panelId: nativeInitId, prompt: text, selection: captured, attachments: files,
           ...(typeof confirmTarget==='string' && confirmTarget !== target ? {confirmTarget}:{}), ...choice },
           AbortSignal.timeout(60_000), !!choice.skill && capabilities?.teamSkillProtocol === 1);
       } catch (e: any) {
@@ -1677,18 +1695,23 @@
         fail(e);
         if (socket && connected && !syncRun) synchronizeEvents(socket);
       }
-    } finally { sending = false; }
+      else if (drafts[targetId] === currentDraft && pairing === token) currentDraft.issue = e.message;
+    } finally {
+      if (currentDraft.sending === submission) delete currentDraft.sending;
+    }
   }
 
   async function addFiles(event: Event) {
     const input = event.currentTarget as HTMLInputElement;
     const target = draft;
-    if (!target || addingFiles) return;
+    if (!target || target.addingFiles || target.sending) return;
+    const files = Array.from(input.files || []);
+    input.value = '';
     const previousCount = target.attachments.length;
-    addingFiles = true;
+    target.addingFiles = true;
     error = '';
     try {
-      for (const file of Array.from(input.files || [])) {
+      for (const file of files) {
         if (target.attachments.length >= 8) throw Error('一条消息最多添加 8 个附件。请先移除一个。');
         if (!file.size) throw Error(`「${file.name}」是空文件，请选择其他文件。`);
         if (file.size > MAX_ASSET_BYTES) throw Error(`「${file.name}」超过 8 MB，请换个小一点的文件。`);
@@ -1701,8 +1724,10 @@
         });
         target.attachments = [...target.attachments, { id: makeId(), name: file.name, mimeType: file.type || 'application/octet-stream', bytes: file.size, data }];
       }
-    } catch (e) { fail(e); }
-    finally { input.value = ''; addingFiles = false; }
+    } catch (e: any) {
+      if (draft === target) fail(e);
+      else target.issue = e.message;
+    } finally { delete target.addingFiles; }
     if (target.attachments.length > previousCount) {
       await tick();
       if (draft === target && draftAttachments) draftAttachments.scrollTop = draftAttachments.scrollHeight;
@@ -1710,25 +1735,26 @@
   }
 
   async function cancel() {
-    const targetId = chatId;
-    try { await api(`/chats/${targetId}/cancel`, {}); }
-    catch (e) { if (chatId === targetId) fail(e); }
-  }
-
-  async function stopTurn() {
-    if (stopping) return;
-    stopping = true;
-    try { await cancel(); }
-    finally { stopping = false; }
+    const targetId = chatId, requestId = activeRequestId, owner = drafts[targetId];
+    if (!requestId || !owner || owner.stopping === requestId) return;
+    owner.stopping = requestId;
+    try { await api(`/chats/${targetId}/cancel`, { requestId }); }
+    catch (e) {
+      if (drafts[chatId] === owner && activeRequestId === requestId) fail(e);
+    } finally {
+      if (owner.stopping === requestId) delete owner.stopping;
+    }
   }
 
   async function permission(id: string, optionId: string) {
-    if (sendingPermission) return;
-    const targetId = chatId;
-    sendingPermission = id;
+    const targetId = chatId, owner = drafts[targetId], requestId = activeRequestId;
+    if (!owner || owner.permission) return;
+    owner.permission = id;
     try { await api(`/chats/${targetId}/permission`, { id, optionId }); return true; }
-    catch (e) { if (chatId === targetId) fail(e); return false; }
-    finally { sendingPermission = ''; }
+    catch (e) {
+      if (drafts[chatId] === owner && requestId === activeRequestId) fail(e);
+      return false;
+    } finally { if (owner.permission === id) delete owner.permission; }
   }
 
   async function answerQuestion(id: string, action: 'accept' | 'decline' | 'cancel', content?: Record<string, string>) {
@@ -2002,7 +2028,7 @@
   }
 
   function disconnect() {
-    if (anyBusy || updating || sending || creatingChat || openingChat || addingFiles) return;
+    if (anyBusy || updating || pendingInput || creatingChat || openingChat) return;
     if (!confirmDiscard && Object.values(drafts).some(hasInput)) {
       confirmDiscard = true;
       return;
@@ -2198,7 +2224,7 @@
 {/snippet}
 
 {#snippet setupAction()}
-  <button type="button" class="vd-action is-compact" disabled={connecting || anyBusy || sending || updating || confirmDiscard}
+  <button type="button" class="vd-action is-compact" disabled={connecting || anyBusy || pendingInput || updating || confirmDiscard}
     onclick={() => token ? disconnect() : showView('setup')}>{token ? '重新准备' : '返回引导'}</button>
 {/snippet}
 
@@ -2302,7 +2328,7 @@
         showSkills={!!teamConfig} suggest={(text: string) => promptInput?.suggest(text)} disabled={!draft || sending} />
       {#if !welcome}
         <div class="vd-turns" use:watchMessages>
-          <DoubaoMessages {messages} {chatId} {token} {state} {executionOpen} {interactionTurnActive} {stopping} {synchronized}
+          <DoubaoMessages {messages} answers={draft?.answers} {chatId} {token} {state} {executionOpen} {interactionTurnActive} {stopping} {synchronized}
           {sendingPermission} {permission} {answerQuestion} {openNode} {replyStatusLabel} {toast} {skills} {permissionOptionLabel}
           {sendNative} fileKey={selection?.fileKey || ''} pageId={selection?.pageId || ''} {fileIndexReady} {fileIndexFailed} {retryFiles} />
         </div>
@@ -2364,7 +2390,7 @@
             <span id="run-model-label" class="vd-model-label">{permissionMode === 'always_allow' ? '全部允许 · ' + (selectedModel?.name || model) : modelTitle}</span>{@html icon('model-chev')}
           </button>
           {#if busy}
-            <button id="stop-btn" type="button" class="vd-stop-btn" title="停止任务" disabled={stopping || state==='cancelling' || !connected} onclick={stopTurn}>
+            <button id="stop-btn" type="button" class="vd-stop-btn" title="停止任务" disabled={!activeRequestId || stopping || state==='cancelling' || !connected} onclick={cancel}>
               <span class="vd-stop-ring" aria-hidden="true"></span>{@html icon('stop')}<span class="sr-only">停止</span>
             </button>
           {:else}
@@ -2499,7 +2525,7 @@
           connectorVersion={installed.connector || detectedVersion}
           updating={updating || verifyingUpdate} {disconnect} {setupAction} {recovery}
           latest={!!releases.connector && !availableUpdate && !hasUpdate && !releaseError} phase={connectorUpdate.phase}
-          disconnectDisabled={anyBusy || sending || addingFiles || updating || !!openingChat || creatingChat || confirmDiscard} />
+          disconnectDisabled={anyBusy || pendingInput || updating || !!openingChat || creatingChat || confirmDiscard} />
       </div>
     </section>
   {/if}
