@@ -988,7 +988,10 @@ test('native turns send only the user text and opted-in attachments, with frozen
   for(const [i,block] of blocks.entries()){
     const attachment=input.attachments[i];
     assert.equal(block.mimeType,attachment.mimeType);
-    assert.deepEqual(await fs.readFile(fileURLToPath(block.uri)),Buffer.from(attachment.data,'base64'));
+    if(i<2)assert.match(block.uri,/^file:/);
+    else assert.match(block.uri,/^attachment:assets\/[a-f0-9]{64}\.\w+$/);
+    const file=i<2?fileURLToPath(block.uri):path.join(b.store.get(chat.id).cwd,block.uri.slice('attachment:'.length));
+    assert.deepEqual(await fs.readFile(file),Buffer.from(attachment.data,'base64'));
   }
   const briefPath=fileURLToPath(blocks[0].uri);
   const read=(id,path)=>client.emit('request',{method:'fs/read_text_file',id,params:{sessionId,path}});
@@ -3522,4 +3525,54 @@ test('an incomplete or conflicting replay expires without guessing a successful 
   assert.deepEqual(turn.body, []);
   assert.equal(reads, 2);
   assert.equal(fake.prompts.length, 1);
+});
+
+test('all explicit inputs arrive once, with one text budget and owned links for binary and overflow',async t=>{
+  const {b,fake,request}=await fixture(t);
+  const chat=b.store.create();
+  const file=(name,bytes,mimeType='text/plain')=>({name,data:Buffer.from(bytes).toString('base64'),mimeType});
+  const image=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII=','base64');
+  const attachments=[
+    file('same.png',image,'image/png'), file('same.png',Buffer.concat([image,Buffer.from('2')]),'image/png'),
+    file('a.txt',Buffer.alloc(65533,65)),file('b.txt','鸟'),
+    file('../fake](file:///outside)\u202e\n.txt','!'),file('zero.txt','x\0'),file('invalid.txt',[255]),
+  ];
+  fake.onPrompt=()=>({stopReason:'end_turn'});
+  for(const batch of [attachments.slice(0,1),attachments.slice(-2),attachments]){
+    await request('/chats/'+chat.id+'/turn',{...body(),prompt:'',attachments:batch});
+    await until(()=>chat.state==='done');
+    const prompt=fake.prompts.at(-1);
+    assert.equal(prompt.text,'');
+    const blocks=promptResources(prompt);
+    assert.equal(blocks.length,batch.length);
+    for(const [i,input] of batch.entries()){
+      const bytes=Buffer.from(input.data,'base64');
+      const id=createHash('sha256').update(bytes).digest('hex');
+      const block=blocks[i];
+      assert.doesNotMatch(block.name,/[:/()[\]\n\u202e]|\.\./);
+      if([2,3].includes(i))assert.match(block.uri,/^file:/);
+      else assert.equal(block.uri,'attachment:assets/'+id+path.extname(input.name));
+      assert.deepEqual(await fs.readFile(chat.assets[id].path),bytes);
+    }
+  }
+});
+
+test('an unreadable or non-owned attachment stops the entire turn before prompt',async t=>{
+  for(const mode of ['legacy','symlink','missing'])await t.test(mode,async t=>{
+    const {b,fake,request}=await fixture(t);
+    const chat=b.store.create();
+    const workspace=path.join(b.store.root,'workspaces',chat.id);
+    const shared=path.join(b.store.root,'workspace');
+    if(mode==='legacy')chat.sessionId=randomUUID();
+    if(mode==='symlink'){
+      await fs.mkdir(workspace,{recursive:true});
+      await fs.symlink(shared,path.join(workspace,'assets'),'junction');
+    }
+    if(mode==='missing')fake.onConfigure=async()=>fs.rm(path.join(workspace,'assets'),{recursive:true,force:true});
+    await request('/chats/'+chat.id+'/turn',{...body(),attachments:[{name:'input.bin',data:'YQ=='}]});
+    await until(()=>chat.state==='failed');
+    assert.equal(fake.prompts.length,0);
+    assert.ok(!chat.events.some(e=>e.kind==='started'));
+    assert.ok(!(await fs.readdir(shared)).some(name=>name==='assets'||name.endsWith('.bin')));
+  });
 });

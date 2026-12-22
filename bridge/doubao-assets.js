@@ -1,6 +1,8 @@
 import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
+import { isUtf8 } from 'node:buffer';
+import { pathToFileURL } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { MAX_ASSET_BYTES, MAX_INPUT_BYTES, MAX_EXPORT_BYTES } from './doubao-operation-contract.js';
 
@@ -50,14 +52,23 @@ function checkCapacity(chat, files) {
   }
 }
 
+async function assetFolder(chat, create = false) {
+  const folder = path.join(chat.cwd, 'assets');
+  if (create) await fs.mkdir(folder, { recursive: true, mode: 0o700 });
+  if ((await fs.realpath(folder)) !== path.join(await fs.realpath(chat.cwd), 'assets')) {
+    throw Error('附件目录不可用。');
+  }
+  return folder;
+}
+
 async function storeAsset(chat, { id, name, mimeType, bytes }) {
   if (chat.assets?.[id]) {
     try { return (await assetBytes(chat, id)).asset; }
     catch { /* Restore missing or changed content from this upload. */ }
   }
-  const ext = imageExtensions[mimeType] || path.extname(name).replace(/[^a-zA-Z0-9.]/g, '').slice(0, 12) || '.bin';
-  const folder = path.join(chat.cwd, 'assets');
-  await fs.mkdir(folder, { recursive: true, mode: 0o700 });
+  const extension = path.extname(name);
+  const ext = imageExtensions[mimeType] || (/^\.[a-zA-Z0-9]{1,12}$/.test(extension) ? extension : '.bin');
+  const folder = await assetFolder(chat, true);
   const file = path.join(folder, id + ext);
   // Replace the directory entry atomically without following a stale symlink.
   const temporary = path.join(folder, '.' + randomUUID());
@@ -91,6 +102,10 @@ export async function publishImage(chat,file){
 }
 export async function assetBytes(chat,id){
   const asset=chat.assets?.[id];if(!asset||!(/^[a-f0-9]{64}$/.test(id)))throw Error('此会话中未找到图片。');
+  const folder=await assetFolder(chat);
+  const filename=path.basename(asset.path);
+  if(asset.path!==path.join(folder,filename)||!filename.startsWith(id)||
+      !/^(?:-[a-f0-9-]{36})?\.[a-zA-Z0-9]{1,12}$/.test(filename.slice(id.length)))throw Error('本地附件已变化，请重新上传。');
   const bytes=await readAssetPath(asset.path,asset.exported?MAX_EXPORT_BYTES:MAX_ASSET_BYTES);
   if(!bytes||createHash('sha256').update(bytes).digest('hex')!==id)throw Error('本地附件已变化，请重新上传。');
   return{asset,bytes};
@@ -112,7 +127,7 @@ export function prepareInputs(chat, body) {
     total += bytes.length;
     if (total > MAX_INPUT_BYTES) throw Error('本轮附件总量超过 16 MB。');
     const name = typeof attachment.name === 'string' && attachment.name
-      ? attachment.name.replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 160) : 'attachment';
+      ? attachment.name.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').slice(0, 160) : 'attachment';
     let mimeType = assetMimeType(attachment.mimeType);
     if (imageExtensions[mimeType]) mimeType = imageType(bytes);
     else try { mimeType = imageType(bytes); } catch { /* Other file formats remain ordinary attachments. */ }
@@ -141,4 +156,27 @@ export async function saveInputs(chat, files) {
   }
   if (files.length) Object.assign(chat.assets ??= {}, saved);
   return { attachments, selectionImages };
+}
+
+// Native file references are decoded as UTF-8 in one shared 64 KiB budget.
+// Other formats are links to the actual bytes in this session, never prompt text.
+export async function attachmentBlocks(chat, attachments, resources) {
+  const blocks = [];
+  let remaining = 65536;
+  for (const { id, name, mimeType } of attachments) {
+    const { asset, bytes } = await assetBytes(chat, id);
+    const textual = mimeType.startsWith('text/') || mimeType === 'application/json' ||
+      mimeType === 'application/octet-stream' && /\.(?:txt|md|csv|tsv|json)$/i.test(name);
+    let uri = 'attachment:assets/' + path.basename(asset.path);
+    if (textual && bytes.length <= remaining && !bytes.includes(0) && isUtf8(bytes)) {
+      remaining -= bytes.length;
+      resources.set(asset.path, id);
+      resources.set(await fs.realpath(asset.path), id);
+      uri = pathToFileURL(asset.path).href;
+    }
+    // Some hosts render names as Markdown link labels. Keep the original in history.
+    const label = name.replace(/[^\p{L}\p{M}\p{N} ._-]/gu, ' ').replace(/\.{2,}/g, ' ').trim();
+    blocks.push({ type: 'resource_link', uri, name: label || 'attachment', mimeType });
+  }
+  return blocks;
 }
