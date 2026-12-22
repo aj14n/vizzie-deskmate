@@ -525,7 +525,10 @@ function presentTurn(turn, files) {
   for (const row of answerRows) {
     if (workInProgress || row.updated <= boundary) {
       const { text } = replyText(row.text, { imagePaths, imageNames });
-      if (text) steps.push({ ...row, role: 'progress', text });
+      // A stop can arrive after an answer and before the next tool finishes.
+      // Keep the original message copyable without turning it into file authorization.
+      if (text && outcome.reply === 'cancelled') body.push({ ...row, text });
+      else if (text) steps.push({ ...row, role: 'progress', text });
       continue;
     }
     const shiftedFiles = files.filter(file => file.reference > filesToCheck.length)
