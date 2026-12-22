@@ -10,7 +10,7 @@
     | { type: 'file'; path: string; label: string; raw: string }
     | { type: 'link'; text: string; href: string; target: Layer | null };
 
-  function tokenize(value: string, imageLinks?: Set<number>): Part[] {
+  function tokenize(value: string, linked?: Set<string>, imageLinks?: Set<number>): Part[] {
     const parts: Part[] = [];
     const expression = /\x60{3}[^\n]*\n[\s\S]*?\x60{3}|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|<(https?:\/\/[^\s>]+)>|\*\*([^*\n]+)\*\*|\x60([^\x60\n]+)\x60|(https?:\/\/(?:www\.)?figma\.com\/[A-Za-z0-9%_~.?&=+:/;,#@-]+)|\[([^\]\n]+)\]\(((?:\/(?!\/)|[A-Za-z]:[\\/])[^)\r\n]+)\)/gi;
     let start = 0;
@@ -29,10 +29,11 @@
       if (token.startsWith('```')) {
         parts.push({ type: 'block', text: token.replace(/^\x60{3}[^\n]*\n/, '').slice(0, -3) });
       } else if (bold) {
-        parts.push({ type: 'bold', children: tokenize(bold) });
+        parts.push({ type: 'bold', children: tokenize(bold, linked) });
       } else if (code) {
         parts.push({ type: 'code', text: code });
       } else if (path) {
+        linked?.add(path);
         parts.push({ type: 'file', path, label: fileLabel, raw: token });
       } else if (image) {
         parts.push({ type: 'images', hrefs: [markdownHref] });
@@ -40,6 +41,7 @@
         const href = markdownHref || autolink || bareHref.replace(/[.,;:]+$/, '');
         const target = figmaNodeTarget(href);
         if (target || !bareHref && !isFigmaNodeLink(href)) {
+          if (target) linked?.add(target.fileKey + '/' + target.nodeId);
           parts.push({ type: 'link', text: label || href, href, target });
           if (bareHref && href.length < bareHref.length) parts.push({ type: 'text', text: bareHref.slice(href.length) });
         } else {
@@ -55,16 +57,16 @@
     | { type: 'table'; headers: Part[][]; rows: Part[][][] };
 
   // Preserve fenced content and signed image URLs. Parse only the structured text the panel renders.
-  function parseBlocks(text: string, rich: boolean, previewGeneratedImages: boolean): Block[] {
+  function parseBlocks(text: string, rich: boolean, previewGeneratedImages: boolean, linked?: Set<string>): Block[] {
     const value = (text || '').trim();
     const images = previewGeneratedImages ? doubaoGeneratedImageLinks(value) : undefined;
     const result: Block[] = [];
     if (!rich || value.includes('```') || images?.size) {
-      return [{ type: 'paragraph' as const, parts: tokenize(value, images) }];
+      return [{ type: 'paragraph' as const, parts: tokenize(value, linked, images) }];
     }
     const lines = value.split(/\r?\n/);
     const bullet = /^\s*[-*+]\s+/;
-    const cells = (line: string) => line.trim().slice(1, -1).split('|').map(cell => tokenize(cell.trim()));
+    const cells = (line: string) => line.trim().slice(1, -1).split('|').map(cell => tokenize(cell.trim(), linked));
     const row = (line: string) => /^\s*\|.+\|\s*$/.test(line);
     const table = (i: number) => row(lines[i]) && /^\s*\|(?:\s*:?-{3,}:?\s*\|)+\s*$/.test(lines[i + 1]);
     let i = 0;
@@ -72,7 +74,7 @@
       if (!lines[i].trim()) { i++; continue; }
       if (bullet.test(lines[i])) {
         const rows = [];
-        while (i < lines.length && bullet.test(lines[i])) rows.push(tokenize(lines[i++].replace(bullet, '')));
+        while (i < lines.length && bullet.test(lines[i])) rows.push(tokenize(lines[i++].replace(bullet, ''), linked));
         result.push({ type: 'list', rows });
       } else if (table(i)) {
         const headers = cells(lines[i]);
@@ -83,34 +85,19 @@
       } else {
         const start = i++;
         while (i < lines.length && lines[i].trim() && !bullet.test(lines[i]) && !table(i)) i++;
-        result.push({ type: 'paragraph', parts: tokenize(lines.slice(start, i).join('\n')) });
+        result.push({ type: 'paragraph', parts: tokenize(lines.slice(start, i).join('\n'), linked) });
       }
     }
     return result;
   }
 
-  export function linkedTargets(body: { text: string }[], previewGeneratedImages: boolean) {
+  // Only parse messages early when their inline links can replace an output card.
+  // Reuse the same tokens for rendering, including links inside tables and bold text.
+  export function parseLinkedBody(body: { text: string }[], previewGeneratedImages: boolean) {
     const linked = new Set<string>();
-    const key = (layer: Layer) => layer.fileKey + '/' + layer.nodeId;
-    function collect(parts: Part[]) {
-      for (const part of parts) {
-        if (part.type === 'link' && part.target) linked.add(key(part.target));
-        if (part.type === 'file') linked.add(part.path);
-        if (part.type === 'bold') collect(part.children);
-      }
-    }
-    for (const { text } of body) {
-      if (!/figma\.com\//i.test(text) && !text.includes('](')) continue;
-      for (const block of parseBlocks(text, true, previewGeneratedImages)) {
-        if (block.type === 'paragraph') collect(block.parts);
-        else if (block.type === 'list') block.rows.forEach(collect);
-        else {
-          block.headers.forEach(collect);
-          for (const row of block.rows) row.forEach(collect);
-        }
-      }
-    }
-    return linked;
+    const blocks = body.map(({ text }) => /figma\.com\//i.test(text) || text.includes('](')
+      ? parseBlocks(text, true, previewGeneratedImages, linked) : undefined);
+    return { linked, blocks };
   }
 </script>
 
@@ -119,13 +106,13 @@
   import { SvelteSet } from 'svelte/reactivity';
   import DoubaoNodeLink from './DoubaoNodeLink.svelte';
 
-  let { text, openNode, previewGeneratedImages = false, rich = false, currentFile, localFile }: {
+  let { text, parsed, openNode, previewGeneratedImages = false, rich = false, currentFile, localFile }: {
     localFile?: Snippet<[string, string, string]>;
-    text: string; openNode: (fileKey: string, nodeId: string) => void; previewGeneratedImages?: boolean; rich?: boolean; currentFile?: string;
+    text: string; parsed?: Block[]; openNode: (fileKey: string, nodeId: string) => void; previewGeneratedImages?: boolean; rich?: boolean; currentFile?: string;
   } = $props();
   const failedPreviews = new SvelteSet<string>();
 
-  const blocks = $derived(parseBlocks(text, rich, previewGeneratedImages));
+  const blocks = $derived(parsed ?? parseBlocks(text, rich, previewGeneratedImages));
 </script>
 
 {#snippet content(tokens: Part[])}

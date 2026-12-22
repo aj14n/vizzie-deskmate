@@ -7,7 +7,7 @@
   import DoubaoNodeLink from './DoubaoNodeLink.svelte';
   import DoubaoQuestion from './DoubaoQuestion.svelte';
   import DoubaoPermission from './DoubaoPermission.svelte';
-  import DoubaoText, { linkedTargets } from './DoubaoText.svelte';
+  import DoubaoText, { parseLinkedBody } from './DoubaoText.svelte';
 
   let { messages, answers, rejected, recoverDraft, skills, chatId, token, state: chatState, executionOpen, interactionTurnActive,
     stopping, synchronized, sendingPermission, permission, answerQuestion,
@@ -31,7 +31,7 @@
   const latest = $derived(messages.findLast(reply => reply.done && (reply.body.length || reply.links.length))?.requestId);
   const lastFiles = $derived(messages.findLast(reply => reply.fileReferences.length)?.requestId);
 
-  function downloads(reply: any, linked: Set<string> | null) {
+  function downloads(reply: any, linked?: Set<string>) {
     const inline = new Map<string, { id: string; name: string } | null>();
     for (const ref of reply.fileReferences) {
       if (ref.published && linked?.has(ref.path)) inline.set(ref.path, null);
@@ -80,9 +80,9 @@
   {@const permissions = stopped ? [] : reply.permissions}
   {@const questions = reply.questions.filter(({ resolution }: any) => !stopped || resolution && (resolution.action !== 'cancel' || resolution.closedByUser))}
   {@const previewGeneratedImages = !reply.images.some((asset: any) => asset.source === 'published')}
-  {@const linked = reply.canvas || reply.fileReferences.length ? linkedTargets(reply.body, previewGeneratedImages) : null}
-  {@const layers = reply.canvas ? [...reply.canvas.primary, ...reply.canvas.more].filter(item => !linked?.has(item.fileKey + '/' + item.nodeId)) : []}
-  {@const { inline: inlineFiles, cards: files } = downloads(reply, linked)}
+  {@const parsed = reply.canvas || reply.fileReferences.length ? parseLinkedBody(reply.body, previewGeneratedImages) : null}
+  {@const layers = reply.canvas ? [...reply.canvas.primary, ...reply.canvas.more].filter(item => !parsed?.linked.has(item.fileKey + '/' + item.nodeId)) : []}
+  {@const { inline: inlineFiles, cards: files } = downloads(reply, parsed?.linked)}
   {@const unavailable = reply.unavailable}
   {@const failedIndex = fileIndexFailed && reply.requestId === lastFiles}
   {@const hasOutput = layers.length || reply.images.length || files.length || reply.exports.length || unavailable.length}
@@ -153,10 +153,11 @@
         {#if model}<span class="vd-author-model" title={model}>{model}</span>{/if}
       </div>
       <div class="vd-msg-assistant-text">
-        {#if steps.length && !reply.done}
+        {#snippet execution()}
           <DoubaoExecution {steps} current={reply.current} done={reply.done} expanded={!!executionOpen[executionKey]}
             toggle={() => executionOpen[executionKey] = !executionOpen[executionKey]} {chatId} {token} {openNode} />
-        {/if}
+        {/snippet}
+        {#if steps.length && !reply.done}{@render execution()}{/if}
         {#each permissions as message (message.id)}
           <DoubaoPermission {message} selection={origin} expired={reply.done || chatState === 'cancelling'}
             available={synchronized && interactionTurnActive && !stopping && !sendingPermission}
@@ -182,8 +183,8 @@
             {raw}
           {/if}
         {/snippet}
-        {#each reply.body as message (message.id)}
-          <DoubaoText text={message.text} {openNode} currentFile={fileKey} rich
+        {#each reply.body as message, i (message.id)}
+          <DoubaoText text={message.text} parsed={parsed?.blocks[i]} {openNode} currentFile={fileKey} rich
             {previewGeneratedImages} {localFile} />
         {/each}
         {#if reply.canvas?.needsReadback}
@@ -230,10 +231,7 @@
         {#if failedIndex && retryFiles}
           <button type="button" class="vd-mini-btn" onclick={retryFiles}>重新加载文件</button>
         {/if}
-        {#if steps.length && reply.done}
-          <DoubaoExecution {steps} current={reply.current} done expanded={!!executionOpen[executionKey]}
-            toggle={() => executionOpen[executionKey] = !executionOpen[executionKey]} {chatId} {token} {openNode} />
-        {/if}
+        {#if steps.length && reply.done}{@render execution()}{/if}
         {#if reply.done && (reply.body.length || reply.links.length || interruptedText)}
           <div class="vd-reply-footer" class:is-earlier={reply.requestId !== latest} class:is-latest={reply.requestId === latest}>
             <button type="button" class="vd-copy-btn" title="复制回复内容" aria-label="复制回复内容" onclick={() => copy(reply, interruptedText)}>
