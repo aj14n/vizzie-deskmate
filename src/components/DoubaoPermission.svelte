@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { doubaoToolLabel } from '../../bridge/doubao-reply.js';
+  import { permissionSummary } from '../../bridge/doubao-reply.js';
   import DoubaoInteractionCard from './DoubaoInteractionCard.svelte';
 
   type Option = { optionId: string; kind?: string; name?: string };
-  let { message, available, choose, permissionOptionLabel, expired = false }: {
+  let { message, available, choose, permissionOptionLabel, expired = false, selection }: {
+    selection?: {fileName?: string; pageName?: string};
     message: { id: string; options: Option[]; tool?: any; resolution?: string };
     available: boolean;
     choose: (id: string, option: string) => void | Promise<boolean | undefined>;
@@ -11,9 +12,8 @@
     expired?: boolean;
   } = $props();
   let submitting = $state(false);
-  const operation = $derived(doubaoToolLabel(message.tool, '豆包未提供操作说明'));
+  const operation = $derived(permissionSummary(message.tool, selection));
   const input = $derived(message.tool?.rawInput);
-  const detail = $derived(typeof input?.command === 'string' ? input.command : operation.detail || message.tool?.description);
   const result = $derived(message.resolution || (expired ? '确认已失效' : ''));
   const options = $derived([...message.options].sort((a, b) =>
     Number(a.kind === 'allow_once') - Number(b.kind === 'allow_once')));
@@ -28,8 +28,10 @@
 
 <DoubaoInteractionCard permission {result}>
   <strong>{operation.text}</strong>
-  {#if detail}<span class="vd-interact-detail">{detail}</span>{/if}
-  {#if input != null && (typeof input !== 'object' || Object.keys(input).length)}
+  {#if operation.detail}<span class="vd-interact-detail">{operation.detail}</span>{/if}
+  {#if operation.command && !result}
+    <pre class="vd-exec-code">{operation.command}</pre>
+  {:else if input != null && (typeof input !== 'object' || Object.keys(input).length)}
     <details>
       <summary>操作详情</summary>
       <pre class="vd-exec-code">{typeof input === 'string' ? input : JSON.stringify(input, null, 2)}</pre>

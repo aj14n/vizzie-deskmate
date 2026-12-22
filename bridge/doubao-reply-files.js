@@ -6,7 +6,8 @@ import { MAX_EXPORT_BYTES } from './doubao-operation-contract.js';
 import { doubaoReplies } from './doubao-reply.js';
 import { validId } from './doubao-store.js';
 
-const fileLimit = 8;
+// Keep the bound on paths inferred from model prose. Explicitly published files have already been checked.
+const legacyPathLimit = 8;
 const privateName = /^(?:[.$~]|assets$|node_modules$)|(?:^|[._ -])(?:auth|credentials?|secrets?|pairing|tokens?|passwd|passwords?|keychain|cookies?|id_rsa|id_dsa|id_ecdsa|id_ed25519|(?:api|private)[-_ ]?keys?)(?=$|[._ -])|\.(?:pem|key|p12|pfx|kdbx)$/i;
 const digest = value => createHash('sha256').update(value).digest('hex');
 const pathKey = value => process.platform === 'win32' ? value.toLowerCase() : value;
@@ -27,11 +28,13 @@ function latestReferences(turns) {
 function* referencesFor(chat, turn, latest) {
   const paths = new Set();
   const saved = chat.replyFiles?.[turn.requestId];
-  for (const [index, reference] of turn.fileReferences.slice(0, fileLimit).entries()) {
+  const records = new Map(saved?.map(file => [file.reference, file]));
+  for (const [index, reference] of turn.fileReferences.entries()) {
+    if (index >= legacyPathLimit && !reference.published) continue;
     const key = pathKey(reference.path);
     if (paths.has(key)) continue;
     paths.add(key);
-    const recorded = saved?.find(file => file.reference === index + 1);
+    const recorded = records.get(index + 1);
     if (saved && !recorded || !saved && latest && latest.get(key) !== turn.requestId) continue;
     yield { index, reference, recorded };
   }
@@ -134,6 +137,7 @@ export async function readReplyFile(root, chat, requestId, id) {
   const directory = turn && await replyWorkspace(root, chat);
   if (!directory) return null;
   for (const candidate of referencesFor(chat, turn, latestReferences(turns))) {
+    if (candidate.recorded && candidate.recorded.id !== id) continue;
     const opened = await openReplyFile(chat, directory, requestId, candidate);
     if (!opened) continue;
     const { file, handle, info } = opened;

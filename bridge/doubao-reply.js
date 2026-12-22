@@ -26,6 +26,30 @@ export function doubaoToolLabel(tool, fallback = '工具操作') {
   return { text: title.trim() ? title : toolKinds.get(tool?.kind) || fallback };
 }
 
+const canvasActions = new Map(Object.entries({
+  inspect: '查看图层', find: '查找图层', text_ranges: '读取文字', fonts: '查看字体',
+  main_component: '查看主组件', export: '导出设计', export_image_fill: '读取图片',
+  create: '创建图层', set: '修改图层', image: '放入图片', clone: '复制图层',
+  text_edit: '修改文字', reparent: '移动图层', remove: '删除图层', replace_image_fill: '替换图片',
+  instance: '创建实例', instance_properties: '修改实例', component_from_node: '创建组件',
+}));
+
+// Describe known requests from the actual arguments. A command's title cannot attest to its effects.
+export function permissionSummary(tool, selection) {
+  const { text, detail } = doubaoToolLabel(tool, '豆包未提供操作说明');
+  const input = tool?.rawInput;
+  if (typeof input?.command === 'string' || text === '运行命令') {
+    return { text: '在本机运行命令', detail: tool?.description || input?.description || detail, command: input?.command };
+  }
+  if (text === '操作 Figma 画布' && Array.isArray(input?.operations) && input.operations.length) {
+    const actions = new Set(input.operations.map(op => canvasActions.get(op?.op) || '操作画布'));
+    const scope = [selection?.fileName, selection?.pageName].filter(Boolean).join(' / ');
+    return { text: [...actions].join('、'), detail: [scope, input.description || detail].filter(Boolean).join(' · ') };
+  }
+  const path = input?.path || input?.file_path;
+  return { text, detail: typeof path === 'string' ? path.split(/[\\/]/).at(-1) : detail || tool?.description };
+}
+
 const noticeLabels = new Map([
   ['此对话已达事件保存上限，已请求终止本轮。请核对已有结果后新建对话。', '对话已达到长度上限，请新建对话。'],
   ['本地连接已重启。请核对豆包原会话后继续，不会自动重发任务。', '本地连接已重启。'],
@@ -77,7 +101,7 @@ function standaloneFigmaLink(text) {
   if (!/^https?:\/\//i.test(href) || /\s/.test(href)) return null;
   const target = figmaNodeTarget(href);
   if (!target) return null;
-  return { ...target, name: markdown?.[1] };
+  return { ...target, name: markdown?.[1], href };
 }
 
 // A native reply can declare a file on its own or as a separate paragraph.
@@ -216,7 +240,8 @@ function collectTurns(history, currentState) {
       latest = turn;
       turn.hasUser = true;
       turn.sentAt = event.at;
-      turn.headers.push({ id: 'user:' + seq, role: 'user', text: data.text, selection: data.selection, skill: data.skill });
+      turn.headers.push({ id: 'user:' + seq, role: 'user', text: data.text, selection: data.selection, skill: data.skill,
+        ...(data.attachments?.length ? { attachments: data.attachments } : {}) });
     } else if (kind === 'started') {
       turn.started = true;
       const user = turn.headers.find(header => header.role === 'user');
@@ -326,7 +351,9 @@ function turnOutcome(turn) {
   else if (terminalState === 'done' && stopReason === 'end_turn') {
     const answers = [...turn.answers.values()];
     const boundary = replyBoundary(turn, answers);
-    reply = answers.some(row => row.updated > boundary && row.text.trim()) ? 'done' : 'missing_reply';
+    const output = turn.publishedFiles.length || turn.exports.size
+      || turn.images.some(({ asset }) => asset.source === 'published' || asset.exported);
+    reply = output || answers.some(row => row.updated > boundary && row.text.trim()) ? 'done' : 'missing_reply';
   } else if (terminalState === 'done' && !stopReason) reply = 'done'; // Older history lacked the native stop reason.
   else if (started || promptActivity) reply = 'missing_reply';
   // The connector records `started` before dispatch. A restart snapshot alone
@@ -382,7 +409,12 @@ function presentTurn(turn, files) {
     const call = asset.source === 'canvas' ? calls.get(asset.canvasCallId)
       : asset.source === 'published' ? undefined
       : byAsset.get(asset.id)?.find(item => item.seq < seq && item.finished > seq);
-    if (call) {
+    const exported = call?.result?.results?.find?.(result => result?.asset?.id === asset.id && result.fillIndex === undefined);
+    const owner = exported && deliverables.get(nodeKey({ fileKey: call.fileKey, nodeId: exported.nodeId }));
+    if (owner || asset.exported && !deliverables.size) {
+      // Only promote previews attributable to a deliverable, or standalone exports.
+      if (!images.has(asset.id)) images.set(asset.id, owner ? { ...asset, name: owner.name } : asset);
+    } else if (call) {
       call.step.images ||= [];
       if (!call.step.images.some(image => image.id === asset.id)) call.step.images.push(asset);
     } else {
@@ -408,8 +440,15 @@ function presentTurn(turn, files) {
     if (parsed.text) body.push({ ...row, text: parsed.text });
   }
   if (done) {
+    const refs = new Map(filesToCheck.map(file => [file.path, file]));
     for (const file of turn.publishedFiles) {
-      if (!filesToCheck.some(({ path }) => path === file.path)) filesToCheck.push(file);
+      const ref = refs.get(file.path);
+      if (ref) ref.published = true;
+      else {
+        const item = { name: file.name, path: file.path, published: true };
+        refs.set(item.path, item);
+        filesToCheck.push(item);
+      }
     }
   }
   steps.sort((a, b) => a.seq - b.seq);
@@ -418,12 +457,13 @@ function presentTurn(turn, files) {
   const current = done ? undefined : history.filter(step =>
     step.role === 'tool' && runningToolStates.has(step.status) || step.role === 'progress' && step.updated > lastWork
   ).sort((a, b) => b.updated - a.updated)[0];
-  const primary = new Map();
+  const primary = new Map(), links = [];
   for (const target of inlineTargets) {
     const key = nodeKey(target);
     const verified = deliverables.get(key);
     if (!verified) continue;
     primary.set(key, { ...verified, name: target.name || verified.name });
+    links.push(target.href);
     deliverables.delete(key);
   }
   if (!primary.size && deliverables.size) {
@@ -431,6 +471,9 @@ function presentTurn(turn, files) {
     primary.set(key, item);
     deliverables.delete(key);
   }
+  const listed = new Set(files.map(file => file.reference));
+  const unavailable = filesToCheck.flatMap((file, index) => file.published && !listed.has(index + 1)
+    ? [{ name: file.name, reference: index + 1 }] : []);
   return {
     requestId, done, outcome, headers, notices, body, steps: history, current, permissions,
     delivery:turn.delivery,
@@ -439,7 +482,8 @@ function presentTurn(turn, files) {
     canvas: outcome.canvas ? {
       primary: [...primary.values()], more: [...deliverables.values()], needsReadback: outcome.canvas !== 'verified',
     } : null,
-    images: done ? [...images.values()] : [],
+    links, unavailable,
+    images: [...images.values()].filter(asset => done || asset.source === 'published'),
     files: done ? files : [],
     exports: done ? [...turn.exports.values()] : [],
     fileReferences: filesToCheck,

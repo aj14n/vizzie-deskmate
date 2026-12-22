@@ -1,0 +1,199 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { mkdir, mkdtemp, rm, unlink, writeFile } from 'node:fs/promises';
+import { registerHooks } from 'node:module';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { compile } from 'svelte/compiler';
+import { render } from 'svelte/server';
+import { readElicitation, validateElicitationAnswer } from '../bridge/doubao-elicitation.js';
+import { doubaoReplies, permissionSummary } from '../bridge/doubao-reply.js';
+import { listReplyFiles, readReplyFile, recordReplyFiles, verifyReplyFile } from '../bridge/doubao-reply-files.js';
+
+const components = registerHooks({
+  resolve(id, context, next) {
+    return next(id === './utils' && context.parentURL?.endsWith('/src/doubao-placement.js') ? './utils.ts' : id, context);
+  },
+  load(url, context, next) {
+    if (!url.endsWith('.svelte')) return next(url, context);
+    const source = readFileSync(new URL(url), 'utf8');
+    const { js } = compile(source, { generate: 'server', filename: new URL(url).pathname });
+    return { format: 'module', shortCircuit: true, source: js.code };
+  },
+});
+const { default: Messages } = await import('../src/components/DoubaoMessages.svelte');
+components.deregister();
+
+const page = { fileKey: 'designA', pageId: '1:1', fileName: 'Campaign', pageName: 'Launch' };
+const layer = { fileKey: page.fileKey, nodeId: '2:3', name: 'Poster' };
+function transcript(user = { text: 'Design', selection: page }) {
+  const events = [], requestId = randomUUID();
+  const add = (kind, data) => events.push({ kind, data, seq: events.length + 1, requestId });
+  const start = (callId, writes = true) => add('canvas_started', { callId, writes, binding: { requestId, ...page } });
+  const finish = (callId, output) => add('canvas_finished', { callId, state: output ? 'done' : 'unknown',
+    result: output && { ...page, ...output } });
+  const end = (state = 'done') => add('finished', { state, stopReason: state === 'done' ? 'end_turn' : state });
+  const text = value => add('native', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: value } });
+  const view = (props = {}, files) => {
+    const state = events.at(-1).data.state || 'running';
+    const messages = doubaoReplies(events, state, files);
+    const { body } = render(Messages, { props: { messages, skills: [], chatId: 'demo', executionOpen: {}, state, ...page,
+      replyStatusLabel: ({ reply }) => reply, retryFiles: () => {}, fileIndexReady: true, ...props } });
+    return body.replace(/<!--[\s\S]*?-->/g, '');
+  };
+  add('user', user);
+  return { events, requestId, add, start, finish, text, end, view };
+}
+
+test('a question presents only the reply, never checklist totals or tool counts', () => {
+  const t = transcript({ text: '哪三张' });
+  t.add('delivery', { verified: 0, review: 6, remaining: 2, total: 8 });
+  t.add('native', { sessionUpdate: 'tool_call', title: 'local_runtime', toolCallId: 'file', status: 'in_progress' });
+  assert.doesNotMatch(t.view(), /工作目录|核验|\d+ 步/);
+  t.add('native', { sessionUpdate: 'tool_call_update', toolCallId: 'file', status: 'completed' });
+  t.text('甲、乙、丙');
+  t.end();
+  const html = t.view();
+  assert.match(html, /甲、乙、丙/);
+  assert.doesNotMatch(html, /核验|核对|\d+ 步|已完成|任务完成|已写入|Campaign/);
+});
+
+test('lost writes remain visible alongside confirmed links or cancellation, without fabricated counts', () => {
+  const t = transcript();
+  t.start('write');
+  t.finish('write', { deliverables: [layer] });
+  t.start('lost');
+  t.finish('lost');
+  t.end();
+  const html = t.view({ fileKey: 'another' });
+  assert.match(html, /Campaign \/ Launch/);
+  assert.match(html, /www.figma.com\/design\/designA\/\?node-id=2%3A3/);
+  assert.match(html, /Poster/);
+  assert.match(html, /改动暂时无法确认/);
+  assert.doesNotMatch(html, /已写入|完成|missing_reply/);
+  const stop = transcript();
+  stop.start('write');
+  stop.finish('write');
+  stop.end('cancelled');
+  assert.match(stop.view(), /暂时无法确认画布/);
+  assert.match(stop.view(), /cancelled/);
+  const edit = transcript();
+  edit.start('edit');
+  edit.finish('edit', { deliverables: [] });
+  edit.text('已改标题');
+  edit.end();
+  assert.doesNotMatch(edit.view(), /0 个图层|已写入/);
+});
+
+test('a standalone link remains copyable and its actual export preview is visible outside the tool log', () => {
+  const t = transcript();
+  t.start('write');
+  t.finish('write', { deliverables: [layer] });
+  t.start('read', false);
+  const asset = { id: 'img', name: 'preview.png', source: 'canvas', canvasCallId: 'read', exported: true };
+  t.add('image', asset);
+  t.finish('read', { results: [{ asset, nodeId: layer.nodeId }] });
+  const href = 'https://www.figma.com/design/designA/demo?node-id=2-3';
+  t.text('[Poster A](' + href + ')');
+  t.end();
+  const html = t.view();
+  assert.match(html, /Poster A/);
+  assert.match(html, /复制回复内容/);
+  assert.match(html, /<figure/);
+  assert.doesNotMatch(html, /<details|missing_reply|放入并定位/);
+  assert.deepEqual(doubaoReplies(t.events, 'done')[0].links, [href]);
+});
+
+test('published images appear on arrival exactly once, without requiring a closing message', () => {
+  const t = transcript();
+  const asset = { id: 'out', name: 'first.png', source: 'published', mimeType: 'image/png' };
+  t.add('image', asset);
+  assert.match(t.view(), /first.png/);
+  t.add('image', asset);
+  t.end();
+  assert.equal(t.view().match(/放入并定位/g)?.length, 1);
+  assert.doesNotMatch(t.view(), /missing_reply/);
+});
+
+test('prior assistant text remains readable if a trailing read fails', () => {
+  const t = transcript();
+  t.text('第二版更适合。');
+  t.start('read', false);
+  t.finish('read');
+  t.end();
+  assert.match(t.view(), /第二版更适合/);
+  assert.deepEqual(doubaoReplies(t.events, 'done')[0].body, []);
+});
+
+test('all published files can be retrieved, missing historical artifacts retain names only', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'vd-reply-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const turn = transcript();
+  const { events, requestId } = turn;
+  const id = randomUUID();
+  const chat = { id, cwd: path.join(root, 'workspaces', id), events, state: 'done', replyFiles: {} };
+  await mkdir(chat.cwd, { recursive: true });
+  for (let i = 1; i <= 9; i++) {
+    const name = 'poster-' + i + '.txt';
+    await writeFile(path.join(chat.cwd, name), 'Version ' + i);
+    turn.add('file', await verifyReplyFile(root, chat, requestId, name));
+  }
+  turn.end();
+  chat.replyFiles[requestId] = await recordReplyFiles(root, chat, requestId, chat.state);
+  const index = await listReplyFiles(root, chat);
+  const files = index[requestId];
+  assert.equal(files.length, 9);
+  for (const file of files) {
+    const bytes = await readReplyFile(root, chat, requestId, file.id);
+    assert.equal(bytes.toString(), 'Version ' + file.reference);
+  }
+  assert.doesNotMatch(turn.view({}, index), /missing_reply|重新查找/);
+  await unlink(path.join(chat.cwd, files[8].name));
+  assert.equal(await readReplyFile(root, chat, requestId, files[8].id), null);
+  const missing = turn.view({}, await listReplyFiles(root, chat));
+  assert.match(missing, /poster-9.txt/);
+  assert.match(missing, /重新查找/);
+  assert.ok(!missing.includes(root));
+  assert.match(turn.view({ fileIndexFailed: true }), /重新加载文件/);
+});
+
+test('history pairs only submitted fields and never assigns old flattened answers to guessed questions', () => {
+  const form = readElicitation('Choose', { type: 'object', properties: {
+    style: { type: 'string', title: 'Style' },
+    color: { type: 'string', title: 'Color', minLength: 3 },
+  }, required: ['color'] });
+  assert.throws(() => validateElicitationAnswer(form, {}), /Color/);
+  assert.throws(() => validateElicitationAnswer(form, { color: 'a' }), /Color.*3/);
+  const answer = validateElicitationAnswer(form, { color: 'Blue' });
+  assert.deepEqual(answer.answerPairs, [{ title: 'Color', answer: 'Blue' }]);
+  function history(resolution) {
+    const t = transcript();
+    t.add('question', { id: 'q', ...form });
+    t.add('question_resolved', { id: 'q', ...resolution });
+    t.end();
+    return t.view().replace(/<[^>]+>/g, ' ');
+  }
+  const accepted = history({ action: 'accept', ...answer });
+  assert.match(accepted, /Color.*Blue/s);
+  assert.doesNotMatch(accepted, /Style/);
+  const legacy = history({ action: 'accept', answers: ['Blue'] });
+  assert.match(legacy, /Blue/);
+  assert.doesNotMatch(legacy, /Style|Color/);
+  assert.match(history({ action: 'cancel', closedByUser: true }), /已关闭/);
+  assert.match(history({ action: 'cancel' }), /已失效/);
+});
+
+test('permissions distinguish reads from removals and preserve commands without inferring safety', () => {
+  const summary = operations => permissionSummary({ title: 'figma_operations', rawInput: { operations } }, page);
+  assert.deepEqual(summary([{ op: 'inspect' }, { op: 'remove' }]), { text: '查看图层、删除图层', detail: 'Campaign / Launch' });
+  const command = 'example-tool --input demo.txt';
+  assert.equal(permissionSummary({ title: 'Bash', rawInput: { command } }).command, command);
+});
+
+test('attachment-only requests keep the original file name on setup failure', () => {
+  const t = transcript({ text: '', attachments: [{ name: 'brief.md', mimeType: 'text/plain', bytes: 10, unsaved: true }] });
+  t.end('failed');
+  assert.match(t.view(), /brief.md/);
+});

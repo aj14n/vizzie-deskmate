@@ -11,8 +11,8 @@
     | { type: 'status'; warning: boolean; text: string }
     | { type: 'link'; text: string; href: string; target: { fileKey: string; nodeId: string } | null };
 
-  let { text, openNode, previewGeneratedImages = false, rich = false }: {
-    text: string; openNode: (fileKey: string, nodeId: string) => void; previewGeneratedImages?: boolean; rich?: boolean;
+  let { text, openNode, previewGeneratedImages = false, rich = false, currentFile }: {
+    text: string; openNode: (fileKey: string, nodeId: string) => void; previewGeneratedImages?: boolean; rich?: boolean; currentFile?: string;
   } = $props();
   const failedPreviews = new SvelteSet<string>();
 
@@ -117,7 +117,7 @@
     {:else if part.type === 'status'}
       <span class="vd-tag" class:is-ok={!part.warning} class:is-warn={part.warning}>{part.text}</span>
     {:else if part.type === 'link'}
-      {#if part.target}
+      {#if part.target && (!currentFile || part.target.fileKey === currentFile)}
         <DoubaoNodeLink name={part.text} fileKey={part.target.fileKey} nodeId={part.target.nodeId} {openNode} inline />
       {:else}
         <a href={part.href} target="_blank" rel="noreferrer">{part.text}</a>

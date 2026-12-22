@@ -12,7 +12,7 @@
   };
   type Question = {
     id: string; canSkip?: boolean; message?: string; fields: Field[];
-    resolution?: { action: Action; answers?: string[] };
+    resolution?: { action: Action; answers?: string[]; answerPairs?: { title: string; answer: string }[]; closedByUser?: boolean };
   };
 
   let { question, available, expired, onanswer }: {
@@ -29,16 +29,25 @@
   let error = $state('');
   const resolution = $derived(question.resolution);
   const result = $derived(resolution?.action === 'accept' ? '已提交回答'
-    : resolution?.action === 'decline' ? '已跳过' : resolution || expired ? '已失效' : '');
+    : resolution?.action === 'decline' ? '已跳过' : resolution?.closedByUser ? '已关闭' : resolution || expired ? '已失效' : '');
   const closed = $derived(!!resolution || expired);
   const disabled = $derived(!available || !!submitting);
   const heading = $derived(question.fields[0].title);
   const defaultCustomLabel = /^自定义描述[.…\s]*$/;
   const introduction = $derived(question.message && !/^input requested[.!]?$/i.test(question.message)
     && question.message !== heading ? question.message : '');
-  const canSubmit = $derived.by(() => {
-    try { return !!validateElicitationAnswer(question, { ...values }); }
-    catch { return false; }
+  let attempted = $state(false);
+  const invalid = $derived.by(() => {
+    if (!attempted) return '';
+    try {
+      for (const field of question.fields) {
+        if (field.custom && customFields[field.key] && !values[field.custom.key]) return '请填写「' + field.title + '」。';
+      }
+      validateElicitationAnswer(question, { ...values });
+      return '';
+    } catch (cause) {
+      return cause instanceof Error ? cause.message : '请检查回答。';
+    }
   });
 
   function select(field: Field, value: string) {
@@ -60,8 +69,12 @@
   }
 
   async function respond(action: Action) {
-    if (closed || disabled || action === 'accept' && !canSubmit) return;
+    if (closed || disabled) return;
     error = '';
+    if (action === 'accept') {
+      attempted = true;
+      if (invalid) return;
+    }
     submitting = action;
     try {
       await onanswer(question.id, action, action === 'accept' ? { ...values } : undefined);
@@ -81,14 +94,20 @@
     {#snippet children()}
       {#if introduction}<span class="vd-interact-detail">{introduction}</span>{/if}
       {#if closed}
-        <span>{heading}</span>
-        {#if resolution?.action === 'accept' && resolution.answers?.length}
+        {#if resolution?.answerPairs?.length}
+          {#each resolution.answerPairs as pair}
+            <div class="answer"><span>{pair.title}</span><strong>{pair.answer}</strong></div>
+          {/each}
+        {:else if resolution?.action === 'accept' && resolution.answers?.length}
+          {#if question.fields.length === 1}<span>{heading}</span>{/if}
           <strong>{resolution.answers.join(' · ')}</strong>
+        {:else}
+          {#each question.fields as field}<span>{field.title}</span>{/each}
         {/if}
       {:else}
         {#each question.fields as field (field.key)}
           <fieldset {disabled}>
-            <legend>{field.title}</legend>
+            <legend>{field.title}{#if field.required}<span class="required" aria-label="必填">*</span>{/if}</legend>
             {#if field.description}<span class="vd-interact-detail">{field.description}</span>{/if}
             {#if field.options}
               <div class="vd-interact-options">
@@ -122,14 +141,14 @@
             {/if}
           </fieldset>
         {/each}
-        {#if error}<span class="vd-copy-error" role="alert">{error}</span>{/if}
+        {#if invalid || error}<span class="vd-copy-error" role="alert">{invalid || error}</span>{/if}
       {/if}
     {/snippet}
     {#snippet actions()}
       {#if question.canSkip !== false}
         <button class="vd-action" type="button" {disabled} onclick={() => respond('decline')}>跳过</button>
       {/if}
-      <button class="vd-action is-primary" type="submit" disabled={disabled || !canSubmit}>
+      <button class="vd-action is-primary" type="submit" {disabled}>
         {submitting ? '正在提交' : '提交回答'}
       </button>
     {/snippet}
@@ -137,8 +156,11 @@
 </form>
 
 <style>
-  .dismiss { position: absolute; right: 28px; opacity: 0; }
-  .dismiss:hover, .dismiss:focus-visible { opacity: 1; }
+  .dismiss { position: absolute; right: 24px; }
+  .required { margin-left: 3px; color: var(--vd-danger); }
+  .answer { display: grid; gap: 2px; }
+  .answer span { color: var(--vd-muted); }
+  .answer strong { white-space: pre-wrap; }
   fieldset { margin: 0; min-width: 0; padding: 0; border: 0; }
   legend { padding: 0; }
   .vd-interact-options { margin-top: 10px; }

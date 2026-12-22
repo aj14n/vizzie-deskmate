@@ -11,7 +11,9 @@
 
   let { messages, skills, chatId, token, state: chatState, executionOpen, interactionTurnActive,
     stopping, synchronized, sendingPermission, permission, permissionOptionLabel, answerQuestion,
-    openNode, replyStatusLabel, toast, sendNative, fileKey }: {
+    openNode, replyStatusLabel, toast, sendNative, fileKey, pageId,
+    fileIndexReady = false, fileIndexFailed = false, retryFiles }: {
+    pageId?: string; fileIndexReady?: boolean; fileIndexFailed?: boolean; retryFiles?: () => void;
     messages: any[]; skills: { name: string; displayName: string }[]; chatId: string; token: string;
     state: string; executionOpen: Record<string, boolean>; interactionTurnActive: boolean;
     stopping: boolean; synchronized: boolean; sendingPermission: string; fileKey: string;
@@ -26,7 +28,8 @@
 
   const sources = new SvelteSet<string>();
   const copyErrors = new SvelteSet<string>();
-  const latest = $derived(messages.findLast(reply => reply.done && reply.body.length)?.requestId);
+  const latest = $derived(messages.findLast(reply => reply.done && (reply.body.length || reply.links.length))?.requestId);
+  const lastFiles = $derived(messages.findLast(reply => reply.fileReferences.length)?.requestId);
 
   function completedMeta(reply: any) {
     const { sentAt, finishedAt } = reply;
@@ -40,7 +43,7 @@
   }
 
   async function copy(reply: any) {
-    const text = reply.body.map((item: any) => item.text).join('\n\n').replace(/\n{3,}/g, '\n\n').trim();
+    const text = [...reply.body.map((item: any) => item.text), ...reply.links].join('\n\n').replace(/\n{3,}/g, '\n\n').trim();
     try {
       await navigator.clipboard.writeText(text);
       copyErrors.delete(reply.requestId);
@@ -53,18 +56,39 @@
 
 {#each messages as reply, index (chatId + '/' + reply.requestId)}
   {@const executionKey = chatId + '/' + reply.requestId + '/' + (reply.done ? 'done' : 'active')}
-  {@const replyLabel = reply.outcome.reply && reply.outcome.reply !== 'done' && replyStatusLabel(reply.outcome)}
+  {@const origin = reply.headers.find((item: any) => item.role === 'user')?.selection}
+  {@const offFile = origin?.fileKey && fileKey && fileKey !== origin.fileKey}
+  {@const offPage = origin?.pageId && pageId && pageId !== origin.pageId}
+  {@const source = offFile ? [origin.fileName, origin.pageName].filter(Boolean).join(' / ') || '打开原文件' : offPage && origin.pageName}
   {@const model = reply.headers.find((item: any) => item.role === 'status')?.model}
   {@const steps = reply.steps.filter((step: any) => step.role !== 'permission')}
   {@const permissions = [...reply.steps.filter((step: any) => step.role === 'permission'), ...reply.permissions]}
-  {@const written = ['verified', 'mixed'].includes(reply.outcome.canvas)}
-  {@const layers = written ? [...reply.canvas.primary, ...reply.canvas.more] : []}
+  {@const layers = reply.canvas ? [...reply.canvas.primary, ...reply.canvas.more] : []}
+  {@const unavailable = fileIndexReady || fileIndexFailed ? reply.unavailable : []}
+  {@const failedIndex = fileIndexFailed && reply.requestId === lastFiles}
+  {@const hasOutput = layers.length || reply.images.length || reply.files.length || reply.exports.length || unavailable.length}
+  {@const missing = reply.outcome.reply === 'missing_reply'}
+  {@const previous = missing && !reply.body.length && !hasOutput && steps.findLast((step: any) => step.role === 'progress')}
+  {@const replyLabel = reply.outcome.reply && reply.outcome.reply !== 'done'
+    && !(missing && (hasOutput || reply.notices.length || reply.canvas?.needsReadback)) && replyStatusLabel(reply.outcome)}
   {@const live = !reply.done && chatState === 'running'}
   {#each reply.headers.filter((item: any) => item.role === 'user') as message (message.id)}
     {@const nodes = message.selection?.nodes}
     {@const sourceId = chatId + '/' + message.id}
     <div class="vd-msg-user-wrap is-entering" style:--enter-i={Math.min(index * 2, 5)}>
       <div class="vd-msg-user" aria-label="你的消息">
+        {#if source && (nodes?.length || reply.canvas || reply.permissions.length)}
+          {#if offFile}
+            <a class="source" target="_blank" rel="noreferrer"
+              href={'https://www.figma.com/design/' + encodeURIComponent(origin.fileKey) + '/?node-id=' + encodeURIComponent(origin.pageId || '')}>
+              {@html icon('page')}<span>{source}</span>
+            </a>
+          {:else}
+            <button type="button" class="source" onclick={() => openNode(origin.fileKey, origin.pageId)}>
+              {@html icon('page')}<span>{source}</span>
+            </button>
+          {/if}
+        {/if}
         {#if nodes?.length}
           <div class="vd-msg-source-wrap">
             <button type="button" class="vd-layer-ref vd-msg-source-btn" aria-expanded={sources.has(sourceId)}
@@ -98,7 +122,7 @@
     </div>
   {/each}
 
-  {#if model || steps.length || permissions.length || reply.questions.length || reply.body.length || replyLabel || reply.notices.length || written || reply.delivery || reply.images.length || reply.files.length || reply.exports.length}
+  {#if model || steps.length || permissions.length || reply.questions.length || reply.body.length || replyLabel || reply.notices.length || hasOutput || reply.canvas?.needsReadback || failedIndex}
     <div class="vd-msg-assistant is-entering" style:--enter-i={Math.min(index * 2 + 1, 5)}>
       <div class="vd-msg-author">
         <span class="vd-avatar" class:is-live={live}>{@html mark(20)}</span>
@@ -106,12 +130,12 @@
         {#if model}<span class="vd-author-model" title={model}>{model}</span>{/if}
       </div>
       <div class="vd-msg-assistant-text">
-        {#if steps.length}
+        {#if steps.length && !reply.done}
           <DoubaoExecution {steps} current={reply.current} done={reply.done} expanded={!!executionOpen[executionKey]}
             toggle={() => executionOpen[executionKey] = !executionOpen[executionKey]} {chatId} {token} {openNode} />
         {/if}
         {#each permissions as message (message.id)}
-          <DoubaoPermission {message} expired={reply.done || chatState === 'cancelling'}
+          <DoubaoPermission {message} selection={origin} expired={reply.done || chatState === 'cancelling'}
             available={synchronized && interactionTurnActive && !stopping && !sendingPermission}
             choose={permission} {permissionOptionLabel} />
         {/each}
@@ -122,16 +146,15 @@
         {#if live && !reply.body.length && !steps.length && !permissions.length && !reply.questions.length}
           <div class="vd-thinking">正在处理…</div>
         {/if}
+        {#if previous}
+          <div class="previous"><DoubaoText text={previous.text} {openNode} currentFile={fileKey} /></div>
+        {/if}
         {#each reply.body as message (message.id)}
-          <DoubaoText text={message.text} {openNode} rich
+          <DoubaoText text={message.text} {openNode} currentFile={fileKey} rich
             previewGeneratedImages={reply.done && !reply.images.some((asset: any) => asset.source === 'published')} />
         {/each}
-        {#if reply.delivery}
-          {@const progress = reply.delivery}
-          <div class="vd-delivery" role="status">
-            <progress max={progress.total} value={progress.verified} aria-label="已核验成品"></progress>
-            <span>{reply.done && progress.verified && progress.verified < progress.total ? '部分完成 · ' : ''}已核验 {progress.verified}/{progress.total} 件{progress.review ? ' · ' + progress.review + ' 件待核对' : ''}{progress.remaining ? ' · ' + progress.remaining + ' 件待完成' : ''}</span>
-          </div>
+        {#if reply.canvas?.needsReadback}
+          <div class="attention" role="alert">{reply.outcome.canvas === 'mixed' ? '其余画布改动暂时无法确认。' : '暂时无法确认画布是否已修改。'}</div>
         {/if}
         {#if replyLabel}
           <strong class:attention={reply.outcome.reply !== 'cancelled'}>{replyLabel}</strong>
@@ -139,23 +162,17 @@
         {#each reply.notices as notice (notice.id)}
           <div class="attention"><DoubaoText text={notice.text} {openNode} /></div>
         {/each}
-        {#if written || reply.images.length || reply.files.length || reply.exports.length}
+        {#if hasOutput}
           <div class="vd-results vd-media-list vd-scroll">
-            {#if written}
-              <details class="vd-canvas-results">
-                <summary>
-                  {@html icon('layer')}已写入画布
-                  <span class="vd-canvas-count">{layers.length} 个图层</span>{@html icon('chev-right')}
-                </summary>
-                <div class="vd-node-links">
-                  {#each layers as item (item.fileKey + '/' + item.nodeId)}
-                    <DoubaoNodeLink name={item.name} fileKey={item.fileKey} nodeId={item.nodeId} {openNode} />
-                  {/each}
-                </div>
-              </details>
+            {#if layers.length}
+              <div class="vd-node-links" class:single={layers.length === 1}>
+                {#each layers as item (item.fileKey + '/' + item.nodeId)}
+                  <DoubaoNodeLink name={item.name} fileKey={item.fileKey} nodeId={item.nodeId} currentFile={fileKey} {openNode} />
+                {/each}
+              </div>
             {/if}
             {#each reply.images as asset (asset.id)}
-              <DoubaoImage {asset} {chatId} {token} {fileKey} {toast} {sendNative} output />
+              <DoubaoImage {asset} {chatId} {token} {fileKey} {toast} {sendNative} output={asset.source !== 'canvas'} />
             {/each}
             {#each reply.exports as file (file.id)}
               <DoubaoReplyFile {file} {chatId} requestId={reply.requestId} {token} exported />
@@ -163,9 +180,24 @@
             {#each reply.files as file (file.id)}
               <DoubaoReplyFile {file} {chatId} requestId={reply.requestId} {token} />
             {/each}
+            {#each unavailable as file (file.reference)}
+              <div class="vd-msg-att-cell unavailable">
+                <span class="vd-msg-att-name" title={file.name}>{file.name}</span>
+                {#if retryFiles && !fileIndexFailed}
+                  <button class="vd-mini-btn" type="button" onclick={retryFiles}>重新查找</button>
+                {/if}
+              </div>
+            {/each}
           </div>
         {/if}
-        {#if reply.done && reply.body.length}
+        {#if failedIndex && retryFiles}
+          <button type="button" class="vd-mini-btn" onclick={retryFiles}>重新加载文件</button>
+        {/if}
+        {#if steps.length && reply.done}
+          <DoubaoExecution {steps} current={reply.current} done expanded={!!executionOpen[executionKey]}
+            toggle={() => executionOpen[executionKey] = !executionOpen[executionKey]} {chatId} {token} {openNode} />
+        {/if}
+        {#if reply.done && (reply.body.length || reply.links.length)}
           <div class="vd-reply-footer" class:is-earlier={reply.requestId !== latest} class:is-latest={reply.requestId === latest}>
             <button type="button" class="vd-copy-btn" title="复制回复内容" aria-label="复制回复内容" onclick={() => copy(reply)}>
               {@html icon('copy')}
@@ -183,6 +215,11 @@
   .vd-msg-user-wrap, .vd-msg-assistant { flex: none; min-width: 0; }
   .user-text { white-space: pre-wrap; }
   .attention { color: var(--vd-danger); }
-  .vd-delivery { display:grid; gap:5px; font-size:12px; margin:8px 0; }
-  .vd-delivery progress { width:100%; height:5px; accent-color:var(--vd-signal-strong); }
+  .previous, .source, .unavailable .vd-msg-att-name { color: var(--vd-muted); }
+  .source { display: flex; align-items: center; max-width: 100%; gap: 5px; font: inherit; font-size: 11px; }
+  .source span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .source:hover { color: var(--vd-ink); }
+  .vd-node-links.single { grid-template-columns: minmax(0, 1fr); }
+  .unavailable { justify-content: space-between; }
+  .unavailable button { flex: none; }
 </style>

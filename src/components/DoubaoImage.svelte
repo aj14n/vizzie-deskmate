@@ -11,7 +11,7 @@
 
   let { asset, chatId, token, compact = false, output = false, attachment = false,
     sendNative, fileKey = '', toast }: {
-    asset: { id: string; name?: string; mimeType?: string; bytes?: number; width?: number; height?: number };
+    asset: { id: string; name?: string; mimeType?: string; bytes?: number; width?: number; height?: number; unsaved?: boolean };
     chatId: string; token: string; compact?: boolean; output?: boolean; attachment?: boolean;
     fileKey?: string; sendNative?: (message: any) => void; toast?: (text: string) => void;
   } = $props();
@@ -34,7 +34,7 @@
   }
 
   $effect(() => {
-    if (!shouldPreview) return;
+    if (!shouldPreview || asset.unsaved) return;
     retry;
     const abort = new AbortController();
     let objectUrl: string;
@@ -84,7 +84,7 @@
       });
       if (ack.missing) {
         placed.delete(resource);
-        error = '原图层已删除，可重新放入画布。';
+        error = '未找到图层，可重新放入画布。';
       } else {
         placed.add(resource);
         toast?.(ack.existing ? '已定位「' + imageName + '」' : '已放入画布并定位');
