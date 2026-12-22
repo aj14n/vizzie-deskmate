@@ -98,6 +98,10 @@ const noticeLabels = new Map([
 
 function noticeLabel(text) {
   if (typeof text !== 'string') return '';
+  if (text.startsWith('Network unavailable:')) return '豆包连接中断。';
+  if (text === 'Internal error: Execution could not be confirmed stopped. This session is history-only.')
+    return '豆包连接中断。此对话只能查看历史记录。';
+  if (text === 'Internal error: MCP server startup failed.') return 'Figma 工具暂不可用，请稍后重试。';
   if (/^豆包 ACP 连接已结束 \([^)]+\)。$/.test(text)) return '豆包连接中断。';
   if (/^豆包 (?:initialize|session\/(?:new|load|set_config_option)) 超时；不会自动重发任务。$/.test(text)) {
     return '连接豆包超时，请稍后重试。';

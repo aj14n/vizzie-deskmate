@@ -1,4 +1,3 @@
-import { doubaoDataRoot } from '../bridge/doubao-discovery.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -15,7 +14,7 @@ import net from 'node:net';
 import { WebSocket } from 'ws';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { createDoubaoBridge, workspaceInstructions, validateTurn } from '../bridge/doubao-server.js';
+import { createDoubaoBridge, validateTurn } from '../bridge/doubao-server.js';
 import { discoverTeamPackage } from '../bridge/doubao-discovery.js';
 import { canvasInstructions } from '../bridge/doubao-mcp.js';
 import { CANVAS_PROTOCOL, EXPORT_CHUNK_BYTES } from '../bridge/doubao-operation-contract.js';
@@ -120,11 +119,29 @@ function promptResources(prompt) {
 function turnConfig(bridge,chatId,requestId){return mcpConfigFile(path.join(bridge.store.root,'mcp'),chatId,requestId);}
 const warmRegistration = fake => fake.registrations.findLast(r=>r.mcpServers[0]?.args[4].startsWith('warm-'));
 const startedRegistration = chat => chat.events.findLast(e=>e.kind==='started').data.mcpRegistration;
+function toolEvent(prompt,toolCallId,status,title,rawInput) {
+  const sessionUpdate=['pending','in_progress'].includes(status)?'tool_call':'tool_call_update';
+  prompt.process.emit('notification',{method:'session/update',params:{sessionId:prompt.id,
+    update:{sessionUpdate,toolCallId,status,title,rawInput}}});
+}
+function nativeOperation(prompt, args) {
+  const id=randomUUID();
+  toolEvent(prompt,id,'pending','vizzie-figma / figma_operations',args);
+  toolEvent(prompt,id,'in_progress');
+  return ()=>toolEvent(prompt,id,'completed');
+}
 async function nativeClient(t, fake, chatId) {
   const server = fake.registrations.flatMap(r => r.mcpServers).findLast(s => s.args[1] === chatId);
   const client = new Client({ name: 'test', version: '1' });
   t.after(() => client.close());
   await client.connect(new StdioClientTransport({ command: server.command, args: server.args, stderr: 'pipe' }));
+  const call=client.callTool.bind(client);
+  client.callTool=async (request,...rest)=>{
+    const prompt=fake.prompts.findLast(p=>p.process===fake.registrations.find(r=>r.mcpServers.includes(server)).process);
+    const done=prompt && request.name==='figma_operations' && nativeOperation(prompt,request.arguments);
+    try{return await call(request,...rest);}
+    finally{if(done)done();}
+  };
   return client;
 }
 async function nativeWire(t, registration) {
@@ -373,14 +390,14 @@ test('unselected design requests get the current-page delivery contract through 
   assert.match(instructions, /默认在当前 Figma 页交付.*原生可编辑部分。.*有无选区均按此默认/);
   assert.match(instructions, /无选区时.*检查 page 和子层.*空白空间与周围元素/);
   assert.match(instructions, /创作技能只返回图片或短链.*候选或素材.*继续完成.*可编辑成品/);
-  assert.ok((await fs.readFile(path.join(b.store.get(id).cwd, 'AGENTS.md'), 'utf8')).includes(instructions));
+  await assert.rejects(fs.access(path.join(b.store.get(id).cwd, 'AGENTS.md')), {code:'ENOENT'});
   const result = await client.callTool({ name:'figma_context', arguments:{} });
   assert.deepEqual(JSON.parse(result.content[0].text), {...selection,liveCanvas:'offline'});
   assert.equal(fake.prompts[0].text, input.prompt);
   assert.deepEqual(promptResources(fake.prompts[0]), []);
 });
 
-test('resuming a chat upgrades managed instructions and preserves user edits and prompt text', async t => {
+test('resuming a chat removes managed instructions and preserves user edits and prompt text', async t => {
   const original = [
     '# Vizzie Deskmate',
     '用户提到选中的图层、这个标题或当前画布时，调用 vizzie-figma 的 figma_context 查看发送时的选区。读取或修改当前画布用 figma_operations。',
@@ -409,7 +426,7 @@ test('resuming a chat upgrades managed instructions and preserves user edits and
     ].join('\n'),
     '团队图像脚本所需 Python 可用 local_runtime 查询。', '',
   ].join('\n\n');
-  const managed = workspaceInstructions;
+  const managed = undefined;
   const custom = firstDeskmate.replace('Python', 'python');
   for (const [version, previous, expected] of [
     ['original managed file', original, managed],
@@ -429,7 +446,8 @@ test('resuming a chat upgrades managed instructions and preserves user edits and
     fake.onRegister = async registration => {
       assert.equal(registration.method, 'load');
       assert.equal(registration.sessionId, sessionId);
-      assert.equal(await fs.readFile(file, 'utf8'), expected);
+      if(expected===undefined)await assert.rejects(fs.access(file),{code:'ENOENT'});
+      else assert.equal(await fs.readFile(file, 'utf8'), expected);
     };
     const input = { ...body(), prompt: ' 把图里的天空调亮一些\n', selection: {
       ...selection, nodes: [{ id: '4:21', name: '活动页', type: 'FRAME' }],
@@ -461,99 +479,19 @@ test('a preparation cancellation stops fallback even after an explicit startup f
   await assert.rejects(fs.access(turnConfig(b, chat.id, input.requestId)), { code: 'ENOENT' });
 });
 
-test('fallback is turn-local and restart restores the original ID', async t => {
-  const first = await fixture(t);
-  const { b, fake, request } = first;
-  fake.onRegister = ({ mcpServers }) => { if (mcpServers.length) throw startupError(); };
-  const chat = await (await request('/chats', {})).json();
-  const input = body();
-  await request(`/chats/${chat.id}/turn`, input);
-  await until(() => fake.prompts.length === 1);
-  const { sessionId, cwd } = b.store.get(chat.id);
-  const started = () => b.store.get(chat.id).events.filter(e => e.kind === 'started').at(-1).data;
-  assert.deepEqual(fake.registrations.map(r => r.mcpServers.length), [0, 1, 0]);
-  assert.equal(started().mcpRegistration.transport, 'bash');
-  assert.equal(started().mcpRegistration.fallbackReason, 'startup-failed');
-  assert.ok(Number.isSafeInteger(started().mcpRegistration.durationMs));
-  const prompt = fake.prompts[0];
-  assert.equal(prompt.text, input.prompt);
-  assert.deepEqual(promptResources(prompt), []);
-  const launchers=(await fs.readdir(path.join(b.store.root,'mcp'))).filter(name=>name.startsWith('bash-'));
-  assert.equal(launchers.length,1);
-  const launcher=path.join(b.store.root,'mcp',launchers[0],'vizzie-figma.mjs');
-  const read = (id, pathname, owner = sessionId) => prompt.process.emit('request', {
-    method: 'fs/read_text_file', id, params: { sessionId: owner, path: pathname },
-  });
-  assert.equal(prompt.process.options.recoveryLauncher, launcher);
-  read(1, launcher);
-  assert.ok(fake.responses.at(-1).error);
-  read(2, path.join(cwd, 'unrelated'));
-  assert.ok(fake.responses.at(-1).error);
-  read(3, launcher, 'wrong-session');
-  assert.ok(fake.responses.at(-1).error);
-  const bash = exec(process.execPath, [launcher, 'call', 'figma_context'], { cwd });
-  bash.child.stdin.end('{}');
-  const { stdout } = await bash;
-  assert.equal(JSON.parse(JSON.parse(stdout).content[0].text).pageId, selection.pageId);
-  fake.pending.get(sessionId)({ stopReason: 'end_turn' });
-  await until(() => b.store.get(chat.id).state === 'done');
-  await assert.rejects(exec(process.execPath, [launcher, 'list'], { cwd }));
-  await assert.rejects(fs.access(launcher),{code:'ENOENT'});
-
-  const second = body();
-  await request(`/chats/${chat.id}/turn`, second);
-  await until(() => fake.prompts.length === 2);
-  assert.equal(fake.prompts[1].id, sessionId);
-  assert.notEqual(fake.prompts[1].process, prompt.process);
-  assert.equal(fake.prompts[1].text, second.prompt);
-  assert.notEqual(fake.prompts[1].process.options.recoveryLauncher, launcher);
-  assert.deepEqual(promptResources(fake.prompts[1]), []);
-  assert.deepEqual(fake.registrations.slice(-2).map(r => [r.method, r.mcpServers.length]), [['load', 1], ['load', 0]]);
-  assert.equal(started().mcpRegistration.transport, 'bash');
-  read(4, launcher);
-  assert.ok(fake.responses.at(-1).error);
-  fake.pending.get(sessionId)({ stopReason: 'end_turn' });
-  await until(() => b.store.get(chat.id).state === 'done');
-  await first.close();
-
-  const restarted = await fixture(t, { root: first.root });
-  restarted.fake.onRegister = ({ method, mcpServers }) => {
-    if (method === 'load' && mcpServers.length) {
-      assert.equal(mcpServers[0].command, process.execPath);
-      assert.ok(path.isAbsolute(mcpServers[0].args[0]));
-      assert.equal(mcpServers[0].args[1], chat.id);
-    }
-  };
-  const third = { ...body(), prompt: '  follow-up with explicit spacing  ' };
-  await restarted.request(`/chats/${chat.id}/turn`, third);
-  await until(() => restarted.fake.prompts.length === 1);
-  assert.deepEqual(restarted.fake.registrations.slice(1).map(r => [r.method, r.sessionId, r.mcpServers.length]), [['load', sessionId, 1]]);
-  const saved = restarted.b.store.get(chat.id);
-  assert.equal(saved.sessionId, sessionId);
-  assert.equal(saved.cwd, cwd);
-  assert.equal(saved.events.filter(e => e.kind === 'started').at(-1).data.mcpRegistration.transport, 'native');
-  assert.ok(!saved.events.some(e => e.data?.content?.text === 'history must not duplicate'));
-  assert.equal(restarted.fake.prompts[0].text, third.prompt);
-  assert.deepEqual(promptResources(restarted.fake.prompts[0]), []);
-  restarted.fake.pending.get(sessionId)({ stopReason: 'end_turn' });
-  await until(() => saved.state === 'done');
-});
-
-test('a restore startup failure falls back once using the saved session ID', async t => {
-  const { b, fake, request } = await fixture(t);
-  const chat = b.store.create();
-  chat.sessionId = 'existing-native-session';
-  b.store.save(chat);
-  fake.onRegister = ({ mcpServers }) => { if (mcpServers.length) throw startupError(); };
-  await request(`/chats/${chat.id}/turn`, body());
-  await until(() => fake.prompts.length === 1);
-  assert.deepEqual(fake.registrations.slice(1).map(r => [r.method, r.sessionId, r.mcpServers.length]), [
-    ['load', chat.sessionId, 1], ['load', chat.sessionId, 0],
-  ]);
-  assert.equal(fake.prompts[0].id, chat.sessionId);
-  assert.equal(chat.events.find(e => e.kind === 'started').data.mcpRegistration.transport, 'bash');
-  fake.pending.get(chat.sessionId)({ stopReason: 'end_turn' });
-  await until(() => chat.state === 'done');
+for (const restore of [false,true]) test('native startup failure never opens a second transport, restore='+restore,async t=>{
+  const {b,fake,request}=await fixture(t);
+  const chat=b.store.create();
+  if(restore)chat.sessionId=randomUUID();
+  const session=chat.sessionId;
+  fake.onRegister=()=>{throw startupError();};
+  await request('/chats/'+chat.id+'/turn',body());
+  await until(()=>chat.state==='failed');
+  assert.equal(chat.events.at(-1).data.mcpRegistration.reason,'startup-failed');
+  assert.equal(chat.sessionId,session);
+  assert.equal(fake.prompts.length,0);
+  assert.deepEqual(fake.registrations.map(r=>r.mcpServers.length),[0,1]);
+  assert.equal(fake.registrations.at(-1).process.options.recoveryLauncher,undefined);
 });
 
 test('a new ACP session ID survives unconfirmed registration and is the only ID used on retry', async t => {
@@ -687,7 +625,7 @@ test('native scope, permissions and replay stay bound to their original process 
   await until(()=>fake.prompts.length===1);
   const firstClient=await nativeClient(t,fake,chat.id);
   const instructions=path.join(b.store.get(chat.id).cwd,'AGENTS.md');
-  assert.ok((await fs.readFile(instructions,'utf8')).includes(canvasInstructions));
+  await assert.rejects(fs.access(instructions),{code:'ENOENT'});
   assert.equal(firstClient.getInstructions(),canvasInstructions);
   await fs.writeFile(instructions,'User-owned workspace instructions');
   const firstProcess=fake.prompts[0].process;
@@ -901,13 +839,11 @@ test('speculative registration and configuration failures preserve the ordinary 
   fake.onConfigure=({process})=>{if(process===warmed.process)throw Error('Warm configuration unavailable');};
   fake.onRegister=({mcpServers})=>{if(mcpServers.length)throw startupError();};
   await request(route+'/turn',body());
-  await until(()=>fake.prompts.length===3);
+  await until(()=>chat.state==='failed');
   assert.equal(warmed.process.closed,true);
-  assert.equal(startedRegistration(chat).transport,'bash');
-  assert.equal(startedRegistration(chat).fallbackReason,'startup-failed');
-  assert.equal(startedRegistration(chat).prewarmHit,false);
-  assert.equal(fake.prompts[2].id,chat.sessionId);
-  assert.equal(chat.events.filter(e=>e.kind==='started').length,3);
+  assert.equal(fake.prompts.length,2);
+  assert.equal(chat.events.at(-1).data.mcpRegistration.reason,'startup-failed');
+  assert.equal(chat.events.filter(e=>e.kind==='started').length,2);
 });
 
 test('cancelling while configuring a claimed standby sends no prompt and does not retry',async t=>{
@@ -1567,21 +1503,6 @@ test('canvas batch identities distinguish STDIO delivery, separate tool calls, a
   assert.deepEqual(await wire.call('pending',waiting),completed);
   assert.equal(batches.length,5);
 
-  const bashScript=fileURLToPath(new URL('../bridge/doubao-mcp-client.js',import.meta.url));
-  const bashBase=[bashScript,chat.id,configRoot,input.requestId];
-  async function bash(args){
-    const task=exec(process.execPath,[...bashBase,'call','figma_operations']);
-    task.child.stdin.end(JSON.stringify(args));
-    return JSON.parse((await task).stdout);
-  }
-  const bashList=JSON.parse((await exec(process.execPath,[...bashBase,'list'])).stdout);
-  assert.equal(bashList.instructions,canvasInstructions);
-  assert.deepEqual(bashList.tools.find(tool=>tool.name==='figma_operations').inputSchema.required,['operations','description']);
-  const bothBash=await Promise.all([bash(args),bash(args)]);
-  assert.ok(bothBash.every(result=>!result.isError));
-  assert.equal(batches.length,7);
-  assert.notEqual(batches[5].callId,batches[6].callId);
-
   const post=async(method,params)=>{
     const response=await fetch(config.url,{
       method:'POST',
@@ -1602,32 +1523,33 @@ test('canvas batch identities distinguish STDIO delivery, separate tool calls, a
     ['operations','description','callId']);
   const unbound=await Promise.all([direct(args),direct(args)]);
   assert.ok(unbound.every(result=>result.isError&&/缺少画布桥接调用标识/.test(result.content[0].text)));
-  assert.equal(batches.length,7);
+  assert.equal(batches.length,5);
   const legacy={...args,callId:randomUUID()};
   const legacyResult=await direct(legacy);
   assert.deepEqual(await direct(legacy),legacyResult);
-  assert.deepEqual(await bash(legacy),legacyResult);
-  assert.equal(batches.length,8);
+  assert.equal(batches.length,6);
   assert.equal(batches.at(-1).callId,legacy.callId);
   const invalid=await direct(args,{[CANVAS_CALL_ID_META]:null});
   assert.equal(invalid.isError,true);
   const disagreement=await direct(legacy,{[CANVAS_CALL_ID_META]:randomUUID()});
   assert.match(disagreement.content[0].text,/ID 冲突/);
-  assert.equal(batches.length,8);
+  assert.equal(batches.length,6);
 
   const unknown={...args,operations:[{op:'create',type:'FRAME'}]};
+  const finish=nativeOperation(fake.prompts[0],unknown);
   assert.equal((await wire.call('unknown',unknown)).isError,true);
+  finish();
   const unknownId=batches.at(-1).callId;
   assert.equal(b.store.get(chat.id).toolReceipts[batches.at(-1).operationKey].state,'unknown');
   const replay=await wire.call('unknown',unknown);
   assert.match(replay.content[0].text,/尚未确认/);
-  assert.equal(batches.length,9);
+  assert.equal(batches.length,7);
   assert.ok(b.store.get(chat.id).events.some(event=>event.kind==='canvas_finished'&&event.data.callId===unknownId));
 
   await request(`/chats/${chat.id}/cancel`,{});
   await until(()=>b.store.get(chat.id).state==='cancelled');
   assert.equal((await wire.call(10,args)).isError,true);
-  assert.equal(batches.length,9);
+  assert.equal(batches.length,7);
   assert.ok(b.store.get(chat.id).events.filter(event=>event.kind==='mcp'&&event.data.name==='figma_operations')
     .some(event=>JSON.stringify(event.data.arguments)===JSON.stringify(args)&&!Object.hasOwn(event.data,'_meta')));
 });
@@ -1739,20 +1661,12 @@ test('pairing scopes the installed skill catalog to each panel and the current u
   assert.equal((await request('/chats/'+id+'/turn',input,teamHeader(teamA))).status,202);
   await until(()=>fake.prompts.length===1);
   const prompt=fake.prompts[0];
-  assert.equal(prompt.text,input.prompt);
-  assert.deepEqual(promptResources(prompt).map(r=>r.name),['check/SKILL.md','brief.txt']);
-  const file=fileURLToPath(prompt.blocks[0].uri);
-  assert.equal(file,path.join(root,'doubao','agent_mode','1234','workspace','plugins',teamA,'skills','check','SKILL.md'));
-  const read=async(id,requestedPath=file)=>{
-    prompt.process.emit('request',{method:'fs/read_text_file',id,params:{sessionId:prompt.id,path:requestedPath}});
-    await until(()=>fake.responses.some(r=>r.id===id));
-    return fake.responses.find(r=>r.id===id);
-  };
-  assert.equal((await read(101)).result.content,'# Example skill\n');
-  assert.ok((await read(102,path.join(path.dirname(file),'other.md'))).error);
-  await fs.writeFile(file,'changed after selection');
-  assert.ok((await read(103)).error);
-
+  assert.equal(prompt.text,'/check 原文');
+  assert.deepEqual(promptResources(prompt).map(r=>r.name),['brief.txt']);
+  const file=path.join(root,'doubao','agent_mode','1234','workspace','plugins',teamA,'skills','check','SKILL.md');
+  prompt.process.emit('request',{method:'fs/read_text_file',id:101,params:{sessionId:prompt.id,path:file}});
+  await until(()=>fake.responses.some(r=>r.id===101));
+  assert.ok(fake.responses.find(r=>r.id===101).error);
 });
 
 test('native account verification rejects changed accounts and keeps probe diagnostics local', async t => {
@@ -1851,8 +1765,8 @@ test('retries bind the selected skill to its package without disclosing the pack
   assert.equal((await request(route + '/turn', input)).status, 400);
   assert.equal((await request(route + '/turn', input, teamHeader(teamA))).status, 202);
   await until(() => fake.prompts.length === 1);
-  assert.equal(fake.prompts[0].text, input.prompt);
-  assert.deepEqual(promptResources(fake.prompts[0]).map(r=>r.name), ['check/SKILL.md']);
+  assert.equal(fake.prompts[0].text, '/check '+input.prompt);
+  assert.deepEqual(promptResources(fake.prompts[0]), []);
   assert.equal((await request(route + '/turn', input, teamHeader(teamA))).status, 200);
   assert.equal((await request(route + '/turn', input, teamHeader(teamB))).status, 409);
   assert.equal((await request(route + '/turn', input)).status, 409);
@@ -1886,8 +1800,8 @@ test('a partial team package validates the selected skill again before each nati
       assert.equal(fake.prompts.length,previous);
     }else{
       await until(()=>fake.prompts.length===previous+1);
-      assert.equal(fake.prompts.at(-1).text,body().prompt);
-      assert.equal(promptResources(fake.prompts.at(-1))[0].name,skill+'/SKILL.md');
+      assert.equal(fake.prompts.at(-1).text,'/'+skill+' '+body().prompt);
+      assert.deepEqual(promptResources(fake.prompts.at(-1)),[]);
       fake.pending.get(b.store.get(chat.id).sessionId)({stopReason:'end_turn'});
       await until(()=>b.store.get(chat.id).state==='done');
     }
@@ -1924,7 +1838,7 @@ test('skill turns enforce the minimum skill version independently of the selecte
     fake.pending.get(chat.sessionId)({ stopReason: 'end_turn' });
     await until(() => chat.state === 'done');
   }
-  assert.deepEqual(fake.prompts.map(p => promptResources(p).some(r=>r.name==='check/SKILL.md')), [false, true, true]);
+  assert.deepEqual(fake.prompts.map(p=>p.text.startsWith('/check ')), [false, true, true]);
 });
 
 test('fresh VD chats start without permission escalation and preserve subsequent user choices and legacy history', async t => {
@@ -2375,8 +2289,8 @@ test('skill-only and attachment-only turns work without effort options and still
     }
     await until(() => chat.state === state);
   }
-  assert.deepEqual(fake.prompts.map(p => p.text), ['', '']);
-  assert.equal(promptResources(fake.prompts[0])[0].name,'check/SKILL.md');
+  assert.deepEqual(fake.prompts.map(p => p.text), ['/check', '']);
+  assert.deepEqual(promptResources(fake.prompts[0]),[]);
   assert.equal(fake.prompts[1].blocks[0].name, 'brief.txt');
 });
 
@@ -2433,19 +2347,18 @@ test('Agent setup requires installer approval and the original plugin verifier, 
 });
 
 
-test('a verified flat skill resolves by native entry point even when a personal copy shares its slash command', async t => {
+test('a verified skill is sent at the selected position without a hidden skill attachment', async t => {
   const { b, fake, request } = await fixture(t, {
     discoverTeam: async () => ({ status: 'ready', packages: [{ source:'native', version:'0.3.4',
       skills:[{ name:'check', available:true, verified:true, packageHash:'abc' }] }] }),
   });
   const { id } = await (await request('/chats', {})).json();
-  const input = { ...body(), prompt: 'Inspect the page', skill: 'check', expectedSkillHash:'abc' };
+  const input = { ...body(), prompt: 'Inspect the page', skillOffset:8, skill: 'check', expectedSkillHash:'abc' };
   assert.equal((await request('/chats/' + id + '/turn', input, teamHeader('demo'))).status, 202);
   await until(() => fake.prompts.length === 1);
   const prompt = fake.prompts[0];
-  assert.equal(prompt.text, input.prompt);
-  assert.equal(promptResources(prompt).length, 1);
-  assert.equal(fileURLToPath(prompt.blocks[0].uri),path.join(doubaoDataRoot(), 'agent_mode', '1234', 'workspace', '.skills', 'check', 'SKILL.md'));
+  assert.equal(prompt.text,'Inspect /check the page');
+  assert.deepEqual(promptResources(prompt),[]);
   fake.pending.get(b.store.get(id).sessionId)({ stopReason:'end_turn' });
   await until(() => b.store.get(id).state === 'done');
 });
@@ -2806,38 +2719,25 @@ test('reconnect recovers an unsent read and cancelling a waiting write never dis
   assert.equal(chat.events.filter(e=>e.kind==='canvas_started').length,1);
 });
 
-test('native transport recovery launcher uses the same MCP and expires with the turn',async t=>{
+test('a completed outer call cannot start a late write, even with a new call of the same name',async t=>{
   const bridge=await fixture(t),{b,request,fake}=bridge,chat=b.store.create();
   await request('/chats/'+chat.id+'/turn',body());
   await until(()=>fake.prompts.length===1);
-  const prompt=fake.prompts[0];
-  const folder=path.join(b.store.root,'mcp');
-  const launcher=path.join(folder,(await fs.readdir(folder)).find(n=>n.startsWith('bash-')),'vizzie-figma.mjs');
-  assert.deepEqual(promptResources(prompt),[]);
-  assert.equal(prompt.process.options.recoveryLauncher,launcher);
-  const call=exec(process.execPath,[launcher,'call','figma_context']);
-  call.child.stdin.end('{}');
-  const result=JSON.parse((await call).stdout);
-  assert.equal(JSON.parse(result.content[0].text).pageId,selection.pageId);
-  assert.equal(chat.events.filter(e=>e.kind==='mcp' && e.data.name==='figma_context').length,1);
-  const peer=await canvasPeer(t,bridge,selection);
+  const prompt=fake.prompts[0], peer=await canvasPeer(t,bridge,selection);
   const native=await nativeClient(t,fake,chat.id);
-  const create={description:'Create sample',operations:[{op:'create',type:'FRAME'}]};
-  const first=native.callTool({name:'figma_operations',arguments:create});
-  await until(()=>peer.calls().length===1);
-  const duplicate=exec(process.execPath,[launcher,'call','figma_operations']);
-  duplicate.child.stdin.end(JSON.stringify(create));
-  await assert.rejects(duplicate,error=>error.code===1 && /不要重复提交/.test(error.stdout));
-  assert.equal(peer.calls().length,1);
-  const {operationKey,digest,callId,binding}=peer.calls()[0];
-  peer.send({type:'canvas_result',operationKey,digest,callId,chatId:chat.id,requestId:binding.requestId,
-    result:{fileKey:selection.fileKey,pageId:selection.pageId,results:[{id:'1:3',type:'FRAME'}]}});
-  assert.equal((await first).isError,undefined);
-  fake.pending.get(prompt.id)({stopReason:'end_turn'});
-  await until(()=>chat.state==='done');
-  await assert.rejects(fs.access(launcher),{code:'ENOENT'});
+  const name='mcp__acp_123__figma_operations',create={description:'Create',operations:[{op:'create',type:'FRAME'}]};
+  toolEvent(prompt,'first','in_progress',name);
+  toolEvent(prompt,'first','completed');
+  toolEvent(prompt,'second','in_progress',name);
+  prompt.process.emit('request',{method:'session/request_permission',id:123,params:{sessionId:prompt.id,
+    toolCall:{title:'vizzie-figma / figma_operations',rawInput:create},options:[]}});
+  assert.equal(fake.responses.at(-1).result.outcome.outcome,'cancelled');
+  const result=await native.callTool({name:'figma_operations',arguments:create});
+  assert.match(result.content[0].text,/已失效/);
+  assert.equal(peer.calls().length,0);
+  assert.equal(chat.events.some(e=>e.kind==='permission'),false);
+  assert.equal((await fs.readdir(path.join(b.store.root,'mcp'))).some(n=>n.startsWith('bash-')),false);
 });
-
 test('heartbeat clears a half-open panel without timing out a responding panel',async t=>{
   const bridge=await fixture(t,{heartbeatMs:50});
   const idle=new WebSocket(bridge.url.replace('http:','ws:')+'/events',{autoPong:false});
@@ -3297,4 +3197,93 @@ test('MCP checks pagination support on the dispatching panel before a mixed batc
   peer.send({type:'canvas_result',operationKey,digest,callId,chatId:chat.id,requestId:binding.requestId,
     result:{fileKey:selection.fileKey,pageId:selection.pageId,results:[{total:200,next:null,nodes:[]}]}});
   assert.deepEqual(JSON.parse((await read).content[0].text).results,[{total:200,next:null,nodes:[]}]);
+});
+
+test('a completed tool revokes an outstanding grant before the turn finishes',async t=>{
+  const bridge=await fixture(t),{b,request,fake}=bridge,chat=b.store.create();
+  const route='/chats/'+chat.id;
+  await request(route+'/turn',body());
+  await until(()=>fake.prompts.length===1);
+  const prompt=fake.prompts[0],args={description:'Create',operations:[{op:'create',type:'FRAME'}]};
+  toolEvent(prompt,'outer','in_progress','mcp__acp_1__figma_operations');
+  prompt.process.emit('request',{method:'session/request_permission',id:24,params:{sessionId:prompt.id,
+    toolCall:{title:'vizzie-figma / figma_operations',rawInput:args},options:[{optionId:'allow_once'}]}});
+  const pending=chat.events.findLast(e=>e.kind==='permission').data;
+  toolEvent(prompt,'outer','completed');
+  assert.equal(fake.responses.at(-1).result.outcome.outcome,'cancelled');
+  assert.equal(chat.state,'running');
+  assert.equal((await request(route+'/permission',{id:pending.id,optionId:'allow_once'})).status,409);
+  assert.equal(chat.events.filter(e=>e.kind==='permission_resolved').length,1);
+});
+
+test('an operation that expires waiting for Figma cannot write after reconnection',async t=>{
+  const bridge=await fixture(t),{b,request,fake}=bridge,chat=b.store.create();
+  await request('/chats/'+chat.id+'/turn',body());
+  await until(()=>fake.prompts.length===1);
+  const client=await nativeClient(t,fake,chat.id), prompt=fake.prompts[0];
+  toolEvent(prompt,'outer','in_progress','mcp__acp_1__figma_operations');
+  const first=client.callTool({name:'figma_operations',arguments:{description:'Add',operations:[{op:'create',type:'FRAME'}]}});
+  await until(()=>chat.events.some(e=>e.kind==='mcp'&&e.data.name==='figma_operations'));
+  toolEvent(prompt,'outer','failed');
+  const peer=await canvasPeer(t,bridge,selection);
+  assert.equal((await first).isError,true);
+  assert.equal(peer.calls().length,0);
+  const read=inspectPage(client);
+  await until(()=>peer.calls().length===1);
+  finishInspect(peer,peer.calls()[0]);
+  assert.equal((await read).isError,undefined);
+});
+
+test('native writes match a single local call and tolerate only floating point serialization noise',async t=>{
+  const bridge=await fixture(t),{b,request,fake}=bridge,chat=b.store.create();
+  await request('/chats/'+chat.id+'/turn',body());
+  await until(()=>fake.prompts.length===1);
+  const prompt=fake.prompts[0],peer=await canvasPeer(t,bridge,selection);
+  const wire=await nativeWire(t,fake.registrations.at(-1).mcpServers[0]);
+  const args=(g,nodeId='1:3')=>({description:'Tint',operations:[{op:'set',nodeId,props:{fills:[{type:'SOLID',color:{r:0,g,b:0}}]}}]});
+  assert.equal((await wire.call(1,args(0.47))).isError,true);
+  const finish=nativeOperation(prompt,args(0.47843137254901963));
+  assert.equal((await wire.call(2,args(0.478431))).isError,true);
+  assert.equal((await wire.call(3,args(0.4784313725490196,'1:4'))).isError,true);
+  assert.equal(peer.calls().length,0);
+  const write=wire.call(4,args(0.4784313725490196));
+  await until(()=>peer.calls().length===1);
+  finishInspect(peer,peer.calls()[0]);
+  const result=await write;
+  assert.equal(result.isError,undefined);
+  finish();
+  assert.deepEqual(await wire.call(4,args(0.4784313725490196)),result);
+  assert.equal((await wire.call(5,args(0.4784313725490196))).isError,true);
+  nativeOperation(prompt,args(0.5));
+  nativeOperation(prompt,args(0.5));
+  assert.equal((await wire.call(6,args(0.5))).isError,true);
+  assert.equal(peer.calls().length,1);
+});
+
+test('pasted team commands retain every character and cannot bypass enterprise verification',async t=>{
+  let verified=false, discoveries=0;
+  const {b,root,fake,request}=await fixture(t,{discoverTeam:async()=>{
+    discoveries++;
+    return {status:verified?'ready':'partial',packages:[{source:'native',version:'0.3.4',
+      skills:[{name:'card',available:true,verified,packageHash:'abc'}]}]};
+  }});
+  await fs.writeFile(path.join(root,'native-skills.json'),JSON.stringify({name:'demo',skills:{card:'abc'}}));
+  const submit=async text=>{
+    const chat=b.store.create();
+    await request('/chats/'+chat.id+'/turn',{...body(),prompt:text});
+    await until(()=>['failed','running'].includes(chat.state));
+    return chat;
+  };
+  const text='  /card   保留空格\n再换行\n';
+  assert.equal((await submit(text)).state,'failed');
+  assert.equal(fake.prompts.length,0);
+  verified=true;
+  const start=discoveries;
+  assert.equal((await submit(text)).state,'running');
+  assert.equal(discoveries,start+2);
+  assert.equal(fake.prompts[0].text,text);
+  assert.deepEqual(fake.prompts[0].blocks,[]);
+  assert.equal((await submit('/other 示例')).state,'running');
+  assert.equal(fake.prompts[1].text,'/other 示例');
+  assert.equal(discoveries,start+2);
 });

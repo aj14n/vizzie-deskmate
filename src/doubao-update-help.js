@@ -7,6 +7,7 @@ const situations = {
   release_changed: '正式推荐版本已变化',
   package_invalid: '正式安装包未能通过校验',
   package_pending: '正式安装包暂未就绪',
+  doubao_upgrade: '请通过官方渠道升级豆包 CLI，等待任务结束后再切换，不要强制退出',
   doubao_login: '豆包工作需要本人登录',
   disk_full: '本机存储空间不足',
   restored: '更新失败，已恢复旧版',

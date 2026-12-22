@@ -50,7 +50,7 @@
     const token = node.querySelector<HTMLElement>('[data-skill]');
     let text = '';
     function collect(el: Node) {
-      if (el === token) { draft.skillOffset = text.length; return; }
+      if (el === token) { draft.skillOffset = text.replace(/\u200b/g, '').length; return; }
       if (el.nodeType === Node.TEXT_NODE) { text += el.textContent; return; }
       if (el.nodeName === 'BR') {
         // Chromium can leave an empty text node after its trailing caret break.

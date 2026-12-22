@@ -483,3 +483,16 @@ test('a normal end does not turn a partially verified checklist into a full deli
   assert.deepEqual(t.view('done')[0].delivery,delivery);
   assert.deepEqual(latestTurnOutcome(t.history,'done').delivery,delivery);
 });
+
+test('native transport errors do not expose endpoints or suggest repeating writes', () => {
+  for (const message of ['Network unavailable: error sending request for url (https://example.test/agent)',
+    'Internal error: Execution could not be confirmed stopped. This session is history-only.',
+    'Internal error: MCP server startup failed.']) {
+    const t=transcript();
+    t.user('移动矩形');
+    t.append('finished',{state:'failed',error:message});
+    const notices=texts(t.view('failed')[0].notices);
+    assert.equal(notices.length,1);
+    assert.doesNotMatch(notices[0],/example.test|MCP|Internal error|Network unavailable|重新发送/);
+  }
+});

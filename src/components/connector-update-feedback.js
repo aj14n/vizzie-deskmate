@@ -12,6 +12,7 @@ const legacyIssues = new Map([
 
 const actions = {
   access_denied: ['暂时无法读取正式安装包。可以查看发布页，确认这个版本是否仍可下载。', '查看发布页', 'releases'],
+  doubao_upgrade: ['需要先更新豆包。', '复制修复指令', 'copy'],
   doubao_login: ['请先登录这台电脑上的豆包工作。', '登录豆包工作', 'login'],
   network: ['连接不到下载服务，请检查网络连接后重试。', '重试更新', 'retry'],
   disk_full: ['这台电脑的可用空间不足。', '打开存储设置', 'storage'],

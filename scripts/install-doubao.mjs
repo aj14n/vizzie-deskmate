@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { loginForUpdate } from '../bridge/doubao-update-login.js';
-import { doubaoCommand } from '../bridge/doubao-command.js';
+import { doubaoCommand, requireCompatibleCli } from '../bridge/doubao-command.js';
 import { activateInstallation, ownsService, recoverPendingActivation, validateTarget } from './doubao-activation.mjs';
 import { health } from './doubao-service.js';
 import { publicUpdateFailure, updateFailure } from '../bridge/doubao-update-issues.js';
@@ -195,6 +195,10 @@ async function main() {
     binary=process.platform==='win32'?path.join(cliRoot,'node_modules/.bin/doubao.cmd'):path.join(cliRoot,'node_modules/.bin/doubao');
   }
   if(!path.isAbsolute(binary))throw Error('豆包 CLI 路径无效。');
+  if (process.platform === 'darwin') {
+    const version=spawnSync(binary,['--version'],{encoding:'utf8',timeout:10000});
+    requireCompatibleCli(version.status===0 && /^doubao (\d+\.\d+\.\d+)$/.exec(version.stdout.trim())?.[1]);
+  }
   const helpCommand=doubaoCommand(binary,['--help']);
   const cliHelp=spawnSync(helpCommand.file,helpCommand.args,{encoding:'utf8',windowsHide:true,timeout:30000});
   if(cliHelp.status!==0||!['acp serve','model list','--export','--permission-mode'].every(flag=>cliHelp.stdout.includes(flag)))throw Error('现有豆包 CLI 缺少所需 ACP/模型能力。请先结束豆包任务，按官方流程升级 CLI，再重新安装；repair 不会静默替换正在使用的 CLI。');

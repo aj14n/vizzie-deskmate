@@ -3,6 +3,6 @@
   "version": "1.0.0",
   "private": true,
   "dependencies": {
-    "@bytedance/doubao-cli": "2.39.2"
+    "@bytedance/doubao-cli": "2.41.1"
   }
 }

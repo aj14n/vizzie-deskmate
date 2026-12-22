@@ -891,3 +891,13 @@ test('internal ownership lookup inspects only the requested layer ancestry on it
     {op:'inspect',nodeId:'other',fields:['id'],ancestors:true},
   ],()=>false),/不属于/);
 });
+
+test('listing work in a new chat returns an empty collection without changing the canvas',async()=>{
+  const {trackDelivery}=await import('../bridge/doubao-delivery.js');
+  const chat={events:[]};
+  const call=args=>trackDelivery(chat,{fileKey:'sample',pageId:'0:1'},args,{read:assert.fail,save:assert.fail});
+  assert.deepEqual(await call({action:'status'}),{batches:[],items:[],unlinked:[]});
+  await assert.rejects(call({action:'status',batchId:3}),/尚未登记/);
+  await assert.rejects(call({action:'verify'}),/尚未登记/);
+  assert.deepEqual(chat,{events:[]});
+});

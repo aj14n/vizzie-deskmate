@@ -6,6 +6,7 @@ const messages = {
   release_changed: '正式版本已变化，请刷新连接设置后重试。',
   package_invalid: '安装包校验失败，请重新下载正式版本。',
   package_pending: '正式安装包尚未就绪，请稍后重试。',
+  doubao_upgrade: '请先通过豆包官方渠道更新豆包 CLI，再继续更新。',
   doubao_login: '请先登录本机豆包工作，再继续更新。',
   disk_full: '本机磁盘空间不足，请释放空间后重试。',
   restored: '更新未完成，已恢复之前的连接器，可以重试。',

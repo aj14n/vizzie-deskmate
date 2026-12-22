@@ -34,7 +34,7 @@
   type SyncRun = { request?: AbortController; timer?: ReturnType<typeof setTimeout> };
   type Attachment = { id: string; name: string; mimeType: string; bytes: number; data: string };
   type Attempt = {
-    requestId: string; prompt: string; skill?: string; files: string[];
+    requestId: string; prompt: string; skill?: string; skillOffset?: number; files: string[];
     pageId: string; fileKey: string; detached: boolean;
   };
   type Draft = {
@@ -1561,6 +1561,7 @@
 
   function matchesDraft(value: Draft, attempt: Attempt) {
     return value.prompt === attempt.prompt && (value.skill || '') === (attempt.skill || '') &&
+      (!value.skill || (value.skillOffset || 0) === (attempt.skillOffset || 0)) &&
       !!value.detached === attempt.detached && value.attachments.length === attempt.files.length &&
       value.attachments.every((file, index) => file.id === attempt.files[index]);
   }
@@ -1619,7 +1620,7 @@
     const detached = !!currentDraft.detached;
     delete currentDraft.targetWarning;
     delete currentDraft.selectionFailed;
-    const choice = { model, effort, skill, permissionMode: currentDraft.permissionMode ?? savedPermissionMode,
+    const choice = { model, effort, skill, skillOffset: skill ? currentDraft.skillOffset : undefined, permissionMode: currentDraft.permissionMode ?? savedPermissionMode,
       minimumSkillVersion: skill ? teamConfig?.minimumSkillVersion : undefined,
       expectedSkillSource: skill && capabilities?.team?.nativeUpdates ? capabilities.team.packages[0]?.source : undefined,
       expectedTeamVersion: skill ? teamVersion : undefined,
@@ -1647,7 +1648,7 @@
         error = currentDraft.targetWarning.message;
         return;
       }
-      currentDraft.attempt = { requestId, prompt:text, skill:choice.skill, files:files.map(file => file.id),
+      currentDraft.attempt = { requestId, prompt:text, skill:choice.skill, skillOffset:choice.skillOffset, files:files.map(file => file.id),
         pageId:captured.pageId, fileKey:captured.fileKey, detached };
       delete currentDraft.retry;
       try {

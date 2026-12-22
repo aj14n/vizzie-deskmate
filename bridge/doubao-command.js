@@ -1,3 +1,4 @@
+import { hasNewerRelease, isVersion } from '../src/doubao-updates.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -12,4 +13,13 @@ export function doubaoCommand(binary,args,{platform=process.platform,node=proces
   for(const base of [win.join(directory,'node_modules'),win.resolve(directory,'..')])candidates.push(win.join(base,'@bytedance','doubao-cli','scripts','run.cjs'));
   const launcher=candidates.find(exists);if(!launcher)throw Error('找不到官方豆包 CLI 的 Node 启动器，请重新安装 @bytedance/doubao-cli。');
   return{file:node,args:[launcher,...args]};
+}
+
+// Check the installed binary at setup and the version advertised by the live ACP connection.
+export const macCliBaseline = '2.41.1';
+export function requireCompatibleCli(version, platform = process.platform) {
+  if (platform !== 'darwin') return;
+  if (!isVersion(version) || hasNewerRelease(version, macCliBaseline)) {
+    throw Object.assign(Error('请先通过豆包官方渠道更新豆包 CLI，已有任务不会被中断。'), {issue:'doubao_upgrade'});
+  }
 }

@@ -244,6 +244,7 @@ export async function trackDelivery(chat,binding,args,{read,save,active}) {
     save(plan);
     return report(plan);
   }
+  if(!current && args?.action==='status' && args.batchId===undefined)return {batches:[],items:[],unlinked:[]};
   if(!current)throw Error('尚未登记这项画布任务。');
   if(args?.action==='status'){
     const candidates=writtenNodes(chat,current);

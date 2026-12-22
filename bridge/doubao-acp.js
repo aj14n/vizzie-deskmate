@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { promisify } from 'node:util';
 import { StringDecoder } from 'node:string_decoder';
 import { VERSION } from './doubao-version.js';
-import { doubaoCommand } from './doubao-command.js';
+import { doubaoCommand, requireCompatibleCli } from './doubao-command.js';
 
 const exec = promisify(execFile);
 const MAX_LINE = 16 * 1024 * 1024;
@@ -29,9 +29,9 @@ export async function discoverModels(binary = 'doubao') {
 
 /** A native ACP connection. Session history is restored by the CLI. */
 export class DoubaoACP extends EventEmitter {
-  constructor({ binary = 'doubao', cwd, model, effort, recoveryLauncher, readTextFile = false, formElicitation = false, sessionSetupTimeoutMs = SESSION_SETUP_TIMEOUT_MS, spawnProcess = spawn } = {}) {
+  constructor({ binary = 'doubao', cwd, model, effort, readTextFile = false, formElicitation = false, sessionSetupTimeoutMs = SESSION_SETUP_TIMEOUT_MS, spawnProcess = spawn } = {}) {
     super();
-    this.options = { binary, cwd, model, effort, recoveryLauncher, readTextFile, formElicitation };
+    this.options = { binary, cwd, model, effort, readTextFile, formElicitation };
     this.spawnProcess = spawnProcess;
     this.sessionSetupTimeoutMs = sessionSetupTimeoutMs;
     this.pending = new Map();
@@ -46,12 +46,11 @@ export class DoubaoACP extends EventEmitter {
     return this.ready;
   }
   async connect() {
-    const { binary, cwd, model, effort, recoveryLauncher, readTextFile, formElicitation } = this.options;
+    const { binary, cwd, model, effort, readTextFile, formElicitation } = this.options;
     const command=doubaoCommand(binary,['acp', 'serve', ...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : [])]);
     this.child = this.spawnProcess(command.file, command.args,
       { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32',
-        env: { ...process.env, DOUBAO_CLI_NO_UPDATE_CHECK: '1',
-        ...(recoveryLauncher ? { VIZZIE_FIGMA: recoveryLauncher, VIZZIE_NODE: process.execPath } : {}) } });
+        env: { ...process.env, DOUBAO_CLI_NO_UPDATE_CHECK: '1' } });
     this.child.stdin.on('error', error => this.fail(error));
     this.child.on('error', error => this.fail(error));
     this.child.on('exit', (code, signal) => this.fail(Error(`豆包 ACP 连接已结束 (${code ?? signal})。`)));
@@ -62,6 +61,7 @@ export class DoubaoACP extends EventEmitter {
       clientCapabilities: { fs: { readTextFile, writeTextFile: false }, terminal: false,
         ...(formElicitation ? { elicitation: { form: {} } } : {}) },
       clientInfo: { name: 'vizzie-deskmate', version: VERSION } });
+    if (info.agentInfo?.name === 'doubao') requireCompatibleCli(info.agentInfo.version);
     if (!info.agentCapabilities?.loadSession) throw Error('此豆包版本不支持原生会话恢复。');
     this.info = info;
     return info;

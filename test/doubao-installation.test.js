@@ -160,6 +160,7 @@ test('opening the packaged installer reinstalls an unregistered service and reta
         fs.writeFileSync(process.env.TEST_CLIPBOARD, options.input);
         return { status: 0 };
       }
+      if (args[0] === '--version') return { status: 0, stdout: 'doubao 2.41.1' };
       if (args[0] === '--help') return { status: 0, stdout: 'acp serve model list --export --permission-mode' };
       if (args[0] === 'auth') return { status: 0, stdout: '' };
       throw Error('unexpected native action');
@@ -816,4 +817,15 @@ test('first login overlaps staging and releases the candidate only after account
     () => assert.fail('cancelled login was accepted')), { loginFailed: true });
   assert.equal(discarded, 2);
   await assert.rejects(prepareDuringLogin(async () => { throw Error('stage failed'); }, async () => {}, () => true), /stage failed/);
+});
+
+test('the macOS installer and the live ACP handshake use the same CLI baseline', async ()=>{
+  const {macCliBaseline,requireCompatibleCli}=await import('../bridge/doubao-command.js');
+  const runtime=JSON.parse(await fs.readFile(new URL('../scripts/agent-runtime/package.json',import.meta.url)));
+  assert.equal(runtime.dependencies['@bytedance/doubao-cli'],macCliBaseline);
+  assert.equal(macCliBaseline,'2.41.1');
+  for(const v of ['2.39.2','2.41.0',undefined,'2.41.1-beta'])
+    assert.throws(()=>requireCompatibleCli(v,'darwin'),{issue:'doubao_upgrade'});
+  for(const v of ['2.41.1','2.41.10','2.100.0','3.0.0'])requireCompatibleCli(v,'darwin');
+  requireCompatibleCli('2.39.2','win32');
 });
