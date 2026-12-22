@@ -1040,16 +1040,20 @@ test('restored chats sharing the legacy workspace isolate identical request IDs 
   second.sessionId = 'legacy-b';
   b.store.save(first);
   b.store.save(second);
+  const restored = new DoubaoStore(path.dirname(b.store.root), '1234');
+  assert.equal(restored.get(first.id).cwd, legacyWorkspace);
+  const thumbnail = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII=';
 
   const requestId = randomUUID();
   const submit = (chat, nodeId, pageId) => request(`/chats/${chat.id}/turn`, {
-    ...body(), requestId, selection: { ...selection, pageId, nodes: [{ id: nodeId, name: nodeId }] },
+    ...body(), requestId, selection: { ...selection, pageId, nodes: [{ id: nodeId, name: nodeId, previewDataUrl: thumbnail }] },
   });
   const responses = await Promise.all([submit(first, 'first-node', 'first-page'), submit(second, 'second-node', 'second-page')]);
   assert.deepEqual(responses.map(r => r.status), [202, 202]);
   await until(() => fake.prompts.length === 2);
   assert.equal(first.cwd, legacyWorkspace);
   assert.equal(second.cwd, legacyWorkspace);
+  assert.deepEqual(await fs.readdir(path.join(legacyWorkspace,'assets')), [path.basename(attachment.path)]);
   assert.deepEqual(fake.registrations.slice(1).map(r => r.sessionId).sort(), ['legacy-a', 'legacy-b']);
   assert.ok(fake.registrations.slice(1).every(r => r.method === 'load' && r.mcpServers.length === 1));
 

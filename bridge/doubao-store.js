@@ -49,6 +49,9 @@ export class DoubaoStore {
       if (!name.endsWith('.json') || !validId(name.slice(0, -5))) continue;
       const chat = JSON.parse(fs.readFileSync(path.join(this.root, name), 'utf8'));
       if (!validId(chat.id)) throw Error('会话存储损坏，请从本机备份恢复。');
+      // Older chats omitted cwd. Resolve their retained assets even when
+      // history is opened without submitting another prompt.
+      if (chat.sessionId && !chat.cwd) chat.cwd = path.join(this.root, 'workspace');
       if (chat.events.some(event => event.kind === 'finished' &&
           (event.data.historyOnly === true || historyOnlyError({ message: event.data.error })))) chat.historyOnly = true;
       // ACP is called only after started has been persisted. Recover only the
