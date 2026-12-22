@@ -157,7 +157,8 @@
             previewGeneratedImages={reply.done && !reply.images.some((asset: any) => asset.source === 'published')} />
         {/each}
         {#if reply.canvas?.needsReadback}
-          <div class="attention" role="alert">{reply.outcome.canvas === 'mixed' ? '其余画布改动暂时无法确认。' : '暂时无法确认画布是否已修改。'}</div>
+          <div class="attention" role="alert">{reply.uncertainWork ? reply.uncertainWork + '的结果暂时无法确认。'
+            : reply.outcome.canvas === 'mixed' ? '其余画布改动暂时无法确认。' : '暂时无法确认画布是否已修改。'}</div>
         {/if}
         {#if replyLabel}
           <strong class:attention={reply.outcome.reply !== 'cancelled'}>{replyLabel}</strong>
