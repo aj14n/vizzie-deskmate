@@ -14,12 +14,13 @@ import { doubaoReplies, latestTurnOutcome } from '../bridge/doubao-reply.js';
 const source = fs.readFileSync(new URL('../src/components/DoubaoApp.svelte', import.meta.url), 'utf8').match(/<script lang="ts">([\s\S]*?)<\/script>/)[1];
 const ast = ts.createSourceFile('DoubaoApp.ts', source, ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS);
 const tested = [
+  'closeSocket', 'clearChats', 'connectionGuard', 'beginInventory',
   'cancel', 'loadFiles', 'retryFiles', 'submit', 'snapshot', 'addFiles', 'remainingInputBytes', 'initialPermission', 'openChat', 'registerChatView', 'changePermissionMode', 'teamSkills', 'skillReady', 'canCheckReleases', 'checkReleases', 'pair', 'watchSetup', 'saveSetup', 'finishSetup',
   'hasInput', 'settleDraft', 'clearInput', 'restoreInput', 'matchesDraft', 'findSubmission', 'disconnect', 'newChat', 'toggleSelection', 'watchMessages', 'trackScroll', 'permissionOptionLabel', 'togglePanel', 'applyPanelState', 'native', 'permission', 'connectEvents', 'receive', 'rememberEvents',
   'boundRecovery', 'recoverUpdate', 'copyUpdateHelp',
   'setLocalIssue', 'reachedVersion', 'clearVerifiedRecovery', 'decodeUpdate', 'noteUpdateDelay', 'readConnectorUpdate', 'scheduleConnectorUpdate', 'updateConnector', 'migrateLegacy', 'useMigrationHelper', 'validateCapabilities', 'recordInstalled',
   'readCapabilities', 'hasUnloadedTeamSkills', 'syncInstalled', 'refreshConnection', 'refreshTeamOnReturn', 'refreshFrom', 'watchNativeInstall', 'awaitingNativeSkills', 'syncTeamAfterInstall', 'canSyncTeam',
-  'readKnowledge', 'updateKnowledge', 'shouldRefreshTeamOnReturn', 'blockChangedAccount', 'teamGuidance', 'connect',
+  'syncKnowledge', 'shouldRefreshTeamOnReturn', 'blockChangedAccount', 'teamGuidance', 'connect',
   'showEvents', 'eventState', 'stopSynchronization', 'synchronizeEvents', 'historyWithEvents', 'mergeHistory',
 ];
 const functions = ast.statements
@@ -1687,11 +1688,26 @@ test('a compact native receipt preserves its named deliverables for retries', as
 test('a late knowledge check cannot change the newly paired panel', async () => {
   let resolve;
   const {context}=view({knowledge:{phase:'idle'},api:()=>new Promise(r=>resolve=r)});
-  const pending=context.readKnowledge(true);
+  const pending=context.syncKnowledge('check');
   context.token='other'; context.capabilities={teamUpdate:{phase:'idle',installedVersion:'2.0.0'}};
   resolve({phase:'done',installedVersion:'1.0.0'});
   await pending;
   assert.equal(context.capabilities.teamUpdate.installedVersion,'2.0.0');
+});
+
+test('background status reads and manual knowledge checks never request installation or login', async () => {
+  const calls = [];
+  const { context } = view({
+    knowledge: { phase:'idle', checkedAt:Date.now() },
+    api: async (route, body) => { calls.push({ route, body }); return { latestVersion:'1.0.0' }; },
+  });
+  await context.syncKnowledge('check');
+  assert.equal(calls.length, 0);
+  await context.syncKnowledge('status');
+  await context.syncKnowledge('refresh');
+  assert.deepEqual(calls.map(c => c.route), ['/team-plugin/update', '/team-plugin/check']);
+  assert.equal(calls[0].body, undefined);
+  assert.deepEqual(Object.keys(calls[1].body), []);
 });
 
 test('knowledge install sends only the chosen version with team scope and stops on permission failure', async () => {
@@ -1699,14 +1715,14 @@ test('knowledge install sends only the chosen version with team scope and stops 
   const {context}=view({knowledge:{phase:'idle'},api:async(route,body,signal,scoped)=>{
     calls.push({route,body,scoped});return route.endsWith('/check')?{latestVersion:'1.0.0'}:{phase:'downloading'};
   }});
-  await context.updateKnowledge();
+  await context.syncKnowledge('install');
   assert.deepEqual(calls.map(c=>c.route),['/team-plugin/check','/team-plugin/update']);
   assert.equal(calls[1].body.version,'1.0.0');
   assert.ok(calls.every(c=>c.scoped));
   assert.deepEqual(Object.keys(calls[1].body).sort(),['login','version']);
   calls.length=0;
   context.api=async route=>{calls.push(route);return {checkIssue:'permission'};};
-  await context.updateKnowledge();
+  await context.syncKnowledge('install');
   assert.deepEqual(calls,['/team-plugin/check']);
 });
 
