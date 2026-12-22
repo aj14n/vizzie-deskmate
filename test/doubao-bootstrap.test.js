@@ -23,12 +23,13 @@ test('Mac runs the copied command once, rejecting a changed launcher, tag or pac
   const team = { skillPackage:'example', enterpriseOnly:true, configRevision:1,
     native:{ name:'example', version:'1.0.0', skills:{ example:'a'.repeat(64) },
       updates:{ anchor:'example', ids:{ example:'123456789' }, publicKey:'b'.repeat(64) } } };
-  const command = preparationInstruction({ setup, team, platform:'MacIntel' }).split('\n')[1];
+  const url = releasesPage + '/download/v' + VERSION;
+  const command = preparationInstruction({ setup, team, platform:'MacIntel' }).split('\n')
+    .find(line => line.includes(url + '/vizzie-setup.sh'));
   const archive = await zipFiles({ 'Install.command':'echo "$@" >> "$FIXTURE/calls"\n' });
   const assets = setupAssets(archive, Buffer.from('windows'));
   const manifest = JSON.parse(assets['vizzie-setup.json']);
   const entry = manifest.platforms['darwin-arm64'];
-  const url = releasesPage + '/download/v' + VERSION;
   const write = (name, bytes) => fs.writeFile(path.join(dir, name), bytes, { mode:0o700 });
   for (const [name, bytes] of Object.entries(assets)) await write(name, bytes);
   await write('curl', `#!/bin/bash

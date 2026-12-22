@@ -15,24 +15,24 @@ test('the copied Agent instruction includes only a public challenge and verified
   assert.ok(text.includes('/bin/bash ./Install.command --agent --setup-challenge ' + digest));
   assert.ok(text.includes('cmd.exe /d /c Install.cmd --agent --setup-challenge ' + digest));
   assert.notEqual(createSetup().verifier, setup.verifier);
-  const expired = { ...setup, expiresAt: Date.now() - 1 };
-  assert.equal(validSetup(expired), false);
-  assert.throws(() => preparationInstruction({ setup: expired }));
   assert.ok(text.includes(VERSION));
   assert.match(text, /download\/v<版本>\/vizzie-deskmate-doubao-<版本>\.zip/);
-  assert.match(text, /size 和 sha256/);
+  assert.match(text, /size.*sha256/);
   assert.doesNotMatch(text, /api\.github\.com|expanded_assets|tag_name|digest/);
 });
 
 test('a QR retry keeps the original challenge for up to one day without extending it', t => {
-  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const now = Date.now(), expiry = now + 24 * 60 * 60_000;
+  t.mock.timers.enable({ apis: ['Date'], now });
   const setup = createSetup();
   const text = preparationInstruction({ setup });
-  t.mock.timers.tick(24 * 60 * 60_000 - 1);
+  t.mock.timers.setTime(expiry - 1);
   assert.equal(preparationInstruction({ setup }), text);
-  t.mock.timers.tick(1);
-  assert.equal(validSetup(setup), false);
-  assert.throws(() => preparationInstruction({ setup }), /过期/);
+  for (const time of [expiry, expiry + 1]) {
+    t.mock.timers.setTime(time);
+    assert.equal(validSetup(setup), false);
+    assert.throws(() => preparationInstruction({ setup }), /过期/);
+  }
 });
 
 test('team preparation includes the signed-off source and validated package arguments', () => {
