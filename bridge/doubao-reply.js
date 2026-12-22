@@ -232,7 +232,10 @@ function finishCanvasCall(turn, data, seq) {
   if (!call || call.result) return;
   const result = boundResult(call, data) ? data.result : undefined;
   const partial=data.state==='partial' && call.writes && data.result?.fileKey===call.fileKey && data.result?.pageId===call.pageId;
-  if (call.finished && !result && !partial) return;
+  // Older failed writes without explicit proof can still have changed the canvas.
+  const notApplied = data.state === 'failed' && data.notApplied === true && !call.partial && !data.result;
+  if (call.finished && !result && !partial && !notApplied) return;
+  if (notApplied) call.writes = false;
   if(partial)call.partial=data.result;
   // A recovered receipt updates the original call, not the reply's text boundary.
   if (!data.reconciled && !turn.done && !call.finished) turn.lastWork = seq;

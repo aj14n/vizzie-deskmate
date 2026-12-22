@@ -10,3 +10,42 @@ export const CANVAS_PROTOCOL = 5;
 export const EXPORT_FORMATS = { PNG: ['image/png', '.png'], JPG: ['image/jpeg', '.jpg'], SVG: ['image/svg+xml', '.svg'], PDF: ['application/pdf', '.pdf'] };
 export const MAX_EXPORT_BYTES = 64 * 1024 * 1024;
 export const EXPORT_CHUNK_BYTES = 384 * 1024;
+
+const editable = new Set(EDITABLE_FIELDS);
+const readable = new Set(READABLE_FIELDS);
+const deliverableOperations = new Set(DELIVERABLE_OPERATIONS);
+
+function safeValue(value,depth=0) {
+  if(depth>12)throw Error('属性嵌套过深。');
+  if(value&&typeof value==='object')for(const key of Object.keys(value)){if(['__proto__','prototype','constructor'].includes(key))throw Error('不允许的属性键。');safeValue(value[key],depth+1);}
+}
+
+// Validate the entire batch before the bridge reserves any writes, and again at the host.
+export function validateOperations(operations) {
+  if(!Array.isArray(operations)||operations.length<1||operations.length>100)throw Error('每次调用需要 1–100 项操作。');
+  safeValue(operations);
+  // A misspelled field in a later operation must not leave earlier creations behind.
+  for (const op of operations) {
+    if (!op || typeof op.op !== 'string') throw Error('画布操作无效。');
+    if (op.op !== 'check_delivery' && !OPERATION_KINDS.includes(op.op)) throw Error('不支持的画布操作 ' + op.op);
+    if (op.props !== undefined) {
+      if (!op.props || typeof op.props !== 'object' || Array.isArray(op.props)) throw Error('props 必须是对象。');
+      for (const key of Object.keys(op.props)) {
+        if (!editable.has(key)) throw Error('不支持修改属性 ' + key + (key === 'character' ? '，文字内容请用 characters。' : ''));
+      }
+    }
+    if (op.op === 'inspect' && op.fields !== undefined &&
+        (!Array.isArray(op.fields) || op.fields.length > readable.size || op.fields.some(f => !readable.has(f)))) {
+      throw Error('读取字段不在允许范围。可用字段：' + [...readable].join(', '));
+    }
+    if (op.offset !== undefined && (!Number.isSafeInteger(op.offset) || op.offset < 0 ||
+        !(op.op === 'find' || op.op === 'inspect' && op.children === true))) {
+      throw Error('offset 只能用于 find 或 inspect children，且须为非负整数。');
+    }
+    if (op.deliverable !== undefined) {
+      const ancestor = (op.op === 'text_edit' || op.op === 'replace_image_fill') && typeof op.deliverable === 'string' && op.deliverable.length > 0 && op.deliverable.length <= 300;
+      if (typeof op.deliverable !== 'boolean' && !ancestor) throw Error('交付节点标记无效。');
+      if (op.deliverable && !deliverableOperations.has(op.op)) throw Error('只有成功写入的节点可以标记为交付物。');
+    }
+  }
+}

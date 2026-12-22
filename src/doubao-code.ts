@@ -1,3 +1,4 @@
+import type { SaveExport } from './doubao-export.js';
 import { executeOperations } from './doubao-operations';
 import { CANVAS_PROTOCOL, MAX_TEXT_LENGTH, MAX_INPUT_BYTES, EXPORT_CHUNK_BYTES } from '../bridge/doubao-operation-contract.js';
 const DOUBAO_STORAGE = 'vizzie_doubao_connection_v1';
@@ -168,6 +169,11 @@ async function lookupCanvasReceipt(message: any) {
         new Promise<undefined>(resolve=>{timer=setTimeout(resolve,3000);}),
       ]);
       const stored=prior?.result;
+      if(matchesTarget()&&prior?.state==='rejected'&&prior.digest===digest&&
+        stored?.fileKey===fileKey&&stored.pageId===pageId&&Object.keys(stored).length===2){
+        figma.ui.postMessage({...response,state:'rejected',notApplied:{fileKey,pageId}});
+        return;
+      }
       // Partial evidence may identify individual outputs, never the entire batch.
       if(matchesTarget()&&prior?.state==='partial'&&prior.digest===digest&&stored?.fileKey===fileKey&&stored.pageId===pageId&&
         Number.isSafeInteger(stored.completedOperations)&&stored.completedOperations>=0&&stored.completedOperations<100&&
@@ -199,34 +205,40 @@ async function lookupCanvasReceipt(message: any) {
 
 const exportAcks = new Map<string, { scope: string; digest: string; finish: (ack: any) => void }>();
 
+// Only the executor can issue this proof. Arbitrary host errors and a previous
+// attempt with the same key cannot assert that nothing was written.
+class RejectedCanvasWrite extends Error {}
+
 async function runCanvas(message: any) {
   const binding=message.binding;
   if(!binding||typeof message.operationKey!=='string'||!message.operationKey.endsWith('/'+binding.chatId+'/'+binding.requestId+'/'+message.callId))throw Error('画布调用绑定无效。');
   const scope=binding.chatId+'/'+binding.requestId;
   const sent = sentPages.get(binding.chatId);
   const boundPage = message.pinned && sent?.requestId === binding.requestId ? sent?.page : undefined;
-  if (message.pinned && (!boundPage || boundPage.removed || boundPage.id !== binding.pageId || figma.fileKey !== binding.fileKey)) {
-    throw Error('原页面绑定已失效，未执行本批操作。请在原页面重新发送。');
-  }
+  const checkPage=()=>{
+    if(message.pinned&&(!boundPage||boundPage.removed||boundPage.id!==binding.pageId||figma.fileKey!==binding.fileKey)){
+      throw Error('原页面绑定已失效，未执行本批操作。请在原页面重新发送。');
+    }
+  };
   const expiresAt=message.expiresAt;
   if(!Number.isSafeInteger(expiresAt)||expiresAt>Date.now()+60000)throw Error('画布截止时间无效，请更新连接程序和插件。');
   const active=()=>{if(revoked.has(scope))throw Error('本轮画布调用已撤销。');if(Date.now()>=expiresAt)throw Error('画布调用已过期，未执行剩余操作。请先回读目标。');};
   async function storage<T>(promise:Promise<T>,finalizing=false):Promise<T>{
-    if(!finalizing)active();
     let timer:ReturnType<typeof setTimeout>;
     try{
       const wait=finalizing ? 3000 : Math.max(1,Math.min(10000,expiresAt-Date.now()));
-      const value=await Promise.race([promise,new Promise<never>((_,reject)=>{
+      return await Promise.race([promise,new Promise<never>((_,reject)=>{
         timer=setTimeout(()=>reject(Error('画布回执存储超时，请先回读目标。')),wait);
       })]);
-      if(!finalizing)active();
-      return value;
     }finally{clearTimeout(timer!);}
   }
-  active();
+  // Journal the outcome even when the task expired or was revoked in the queue.
+  // Only a fresh key with an unambiguous prior lookup can record a refusal.
   const key=canvasReceiptPrefix+message.operationKey;
   const prior=await storage(figma.clientStorage.getAsync(key));
   if(prior){
+    active();
+    checkPage();
     if(prior.digest!==message.digest)throw Error('画布调用标识冲突。');
     if(prior.state==='done')return prior.result;
     throw Error('此操作已经开始过，请先回读目标，不能重复执行。');
@@ -238,11 +250,11 @@ async function runCanvas(message: any) {
   await storage(figma.clientStorage.setAsync('vizzie-doubao-tool-journal',journal));
   // Cancellation stops execution. It cannot undo a completed write or suppress
   // its evidence. A storage failure still permits the live result to be sent.
-  async function record(state:'done'|'partial',result:unknown){
+  async function record(state:'done'|'partial'|'rejected',result:unknown){
     try { await storage(figma.clientStorage.setAsync(key,{state,digest:message.digest,result}),true); }
     catch { /* The started entry still prevents a second execution. */ }
   }
-  const result=await executeOperations(figma,binding,message.operations,()=>revoked.has(scope),{expiresAt,boundPage},async(file,index)=>{
+  const sendExport:SaveExport=async(file,index)=>{
     let asset: Record<string, unknown> | undefined;
     for(let offset=0;offset<file.bytes.length;offset+=EXPORT_CHUNK_BYTES){
       active();
@@ -261,10 +273,22 @@ async function runCanvas(message: any) {
     }
     if(!asset)throw Error('未收到导出文件回执。');
     return asset;
-  }).catch(async error=>{
-    if(error?.partial)await record('partial',error.partial);
+  };
+  let attemptedWrite=false, result;
+  try{
+    active();
+    checkPage();
+    result=await executeOperations(figma,binding,message.operations,()=>revoked.has(scope),{
+      expiresAt,boundPage,beforeWrite:()=>{attemptedWrite=true;},
+    },sendExport);
+  }catch(error){
+    if(!attemptedWrite){
+      await record('rejected',{fileKey:binding.fileKey,pageId:binding.pageId});
+      throw new RejectedCanvasWrite(error instanceof Error?error.message:String(error));
+    }
+    if(error&&typeof error==='object'&&'partial' in error)await record('partial',error.partial);
     throw error;
-  });
+  }
   const json=JSON.stringify(result);
   const receipt=json.length<8192?result:{fileKey:result.fileKey,pageId:result.pageId,deliverables:result.deliverables,requiresReadback:true,results:result.results.map(item=>({id:item.id,nodeId:item.nodeId,type:item.type,name:item.name}))};
   await record('done',receipt);
@@ -343,6 +367,7 @@ figma.ui.onmessage = async (message: any) => {
         try { const result = await runCanvas(message); figma.ui.postMessage({ type: 'canvas_result', operationKey:message.operationKey,digest:message.digest,chatId:message.binding.chatId,callId: message.callId, requestId: message.binding.requestId, result }); }
         catch (error) { figma.ui.postMessage({ type: 'canvas_result',operationKey:message.operationKey,digest:message.digest,chatId:message.binding?.chatId, callId: message.callId, requestId: message.binding?.requestId,
           ...(error && typeof error==='object' && 'partial' in error ? {partial:error.partial} : {}),
+          ...(error instanceof RejectedCanvasWrite ? {notApplied:{fileKey:message.binding.fileKey,pageId:message.binding.pageId}} : {}),
           error: error instanceof Error ? error.message : String(error) }); }
       });
       await canvasQueue;

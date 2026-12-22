@@ -1,11 +1,8 @@
-import { OPERATION_KINDS, READABLE_FIELDS, EDITABLE_FIELDS, DELIVERABLE_OPERATIONS, MAX_TEXT_LENGTH } from '../bridge/doubao-operation-contract.js';
+import { MAX_TEXT_LENGTH, validateOperations } from '../bridge/doubao-operation-contract.js';
 import { exportSettings, exportFile, type SaveExport } from './doubao-export.js';
 type Binding = { fileKey: string; pageId: string; requestId: string; chatId: string; nodes: {id:string}[] };
 type Operation = {op:string;[key:string]:any};
 type NativeText = TextNode | TextPathNode;
-const editable = new Set(EDITABLE_FIELDS);
-const readable = new Set(READABLE_FIELDS);
-const deliverableOperations = new Set(DELIVERABLE_OPERATIONS);
 const textLayoutProps = new Set([
   'characters', 'fontSize', 'lineHeight', 'letterSpacing', 'paragraphSpacing',
   'textCase', 'textDecoration', 'textAutoResize', 'layoutSizingHorizontal', 'layoutSizingVertical',
@@ -64,39 +61,9 @@ function textRanges(node: NativeText, op: Operation) {
   };
 }
 
-function safeValue(value:any,depth=0):void {
-  if(depth>12)throw Error('属性嵌套过深。');
-  if(value&&typeof value==='object')for(const key of Object.keys(value)){if(['__proto__','prototype','constructor'].includes(key))throw Error('不允许的属性键。');safeValue(value[key],depth+1);}
-}
-
 /** Structured host operations only. No eval, Function, source strings or native objects cross this boundary. */
-export async function executeOperations(host:PluginAPI,binding:Binding,operations:Operation[],isRevoked:()=>boolean,limits:{waitMs?:number;totalMs?:number;expiresAt?:number;boundPage?:PageNode}={},saveExport?:SaveExport) {
-  if(!Array.isArray(operations)||operations.length<1||operations.length>100)throw Error('每次调用需要 1–100 项操作。');
-  safeValue(operations);
-  // A misspelled field in a later operation must not leave earlier creations behind.
-  for (const op of operations) {
-    if (!op || typeof op.op !== 'string') throw Error('画布操作无效。');
-    if (op.op !== 'check_delivery' && !OPERATION_KINDS.includes(op.op)) throw Error('不支持的画布操作 ' + op.op);
-    if (op.props !== undefined) {
-      if (!op.props || typeof op.props !== 'object' || Array.isArray(op.props)) throw Error('props 必须是对象。');
-      for (const key of Object.keys(op.props)) {
-        if (!editable.has(key)) throw Error('不支持修改属性 ' + key + (key === 'character' ? '，文字内容请用 characters。' : ''));
-      }
-    }
-    if (op.op === 'inspect' && op.fields !== undefined &&
-        (!Array.isArray(op.fields) || op.fields.length > readable.size || op.fields.some((f:any) => !readable.has(f)))) {
-      throw Error('读取字段不在允许范围。可用字段：' + [...readable].join(', '));
-    }
-    if (op.offset !== undefined && (!Number.isSafeInteger(op.offset) || op.offset < 0 ||
-        !(op.op === 'find' || op.op === 'inspect' && op.children === true))) {
-      throw Error('offset 只能用于 find 或 inspect children，且须为非负整数。');
-    }
-    if (op.deliverable !== undefined) {
-      const ancestor = (op.op === 'text_edit' || op.op === 'replace_image_fill') && typeof op.deliverable === 'string' && op.deliverable.length > 0 && op.deliverable.length <= 300;
-      if (typeof op.deliverable !== 'boolean' && !ancestor) throw Error('交付节点标记无效。');
-      if (op.deliverable && !deliverableOperations.has(op.op)) throw Error('只有成功写入的节点可以标记为交付物。');
-    }
-  }
+export async function executeOperations(host:PluginAPI,binding:Binding,operations:Operation[],isRevoked:()=>boolean,limits:{waitMs?:number;totalMs?:number;expiresAt?:number;boundPage?:PageNode;beforeWrite?:()=>void}={},saveExport?:SaveExport) {
+  validateOperations(operations);
   const deadline=Math.min(Date.now()+(limits.totalMs??45000),limits.expiresAt??Infinity);
   const page = limits.boundPage ?? host.currentPage;
   const check=()=>{
@@ -105,6 +72,12 @@ export async function executeOperations(host:PluginAPI,binding:Binding,operation
     if(host.fileKey!==binding.fileKey || page.removed || page.id!==binding.pageId ||
       (!limits.boundPage && host.currentPage.id!==binding.pageId))throw Error('文件或页面已改变，剩余操作未执行。');
   };
+  // Cross this boundary before invoking a mutating API, even if the first
+  // setter throws. A result count alone cannot distinguish that from a read.
+  function beforeWrite() {
+    check();
+    limits.beforeWrite?.();
+  }
   async function wait<T>(operation:Promise<T>,label:string,waitMs=10000):Promise<T>{
     check();let timer:ReturnType<typeof setTimeout>;
     try{const result=await Promise.race([operation,new Promise<T>((_,reject)=>{timer=setTimeout(()=>reject(Error(label+'超时，请检查 Figma 状态后先回读已有结果。')),Math.max(1,Math.min(limits.waitMs??waitMs,deadline-Date.now())));})]);check();return result;}finally{clearTimeout(timer!);}
@@ -177,8 +150,8 @@ export async function executeOperations(host:PluginAPI,binding:Binding,operation
       if (props?.fontName !== undefined) {
         const font = requestedFont(props.fontName);
         await fontReady(font);
-        check();
         inScope(node);
+        beforeWrite();
         node.fontName = font;
       } else if (resizeText || entries.some(([key]) => textLayoutProps.has(key))) {
         await loadTextFonts(node);
@@ -186,8 +159,9 @@ export async function executeOperations(host:PluginAPI,binding:Binding,operation
       }
     }
     for (const [key, value] of entries) {
-      check();
-      if (key !== 'fontName' || !isText(node)) node[key] = value;
+      if (key === 'fontName' && isText(node)) continue;
+      beforeWrite();
+      node[key] = value;
     }
   }
   function outputNode(node: SceneNode, op: Operation) {
@@ -220,6 +194,7 @@ export async function executeOperations(host:PluginAPI,binding:Binding,operation
     if (node.removed || node.characters !== original) throw Error('目标文字已改变，请重新读取后再编辑。');
     const deliverable = outputNode(node, op);
     // Insert before deleting the old range so the first replaced character can supply its style.
+    beforeWrite();
     if (text.length) node.insertCharacters(start, text, start === 0 || start < end ? 'AFTER' : 'BEFORE');
     const inserted = node.characters.length - original.length;
     try {
@@ -232,9 +207,9 @@ export async function executeOperations(host:PluginAPI,binding:Binding,operation
     return { deliverable, range:{start,end:start+inserted} };
   }
   function resize(node: SceneNode, op: Operation) {
-    check();
     if (!('resize' in node)) throw Error('该图层无法调整尺寸。');
     const autoHeight = node.type === 'TEXT' && op.width !== undefined && op.height === undefined && node.textAutoResize === 'HEIGHT';
+    beforeWrite();
     node.resize(op.width ?? node.width, op.height ?? node.height);
     if (autoHeight && node.type === 'TEXT' && node.textAutoResize !== 'HEIGHT') node.textAutoResize = 'HEIGHT';
   }
@@ -270,8 +245,8 @@ export async function executeOperations(host:PluginAPI,binding:Binding,operation
   // Figma creates nodes on the visible page. Resolve the parent before creation
   // and move the fresh node synchronously, even if another page is visible.
   function insert(op: Operation, target: any, create: () => SceneNode) {
-    check();
     inScope(target);
+    beforeWrite();
     const node=create();
     try { target.appendChild(node); }
     catch (error) { node.remove(); throw error; }
@@ -389,7 +364,7 @@ export async function executeOperations(host:PluginAPI,binding:Binding,operation
       const source = await get(op.nodeId);
       if (source.type === 'PAGE' || source.type === 'COMPONENT' || source.type === 'COMPONENT_SET') throw Error('不能转换该节点为组件。');
       checkAlias(op);
-      check();
+      beforeWrite();
       const component = remember(op, host.createComponentFromNode(source));
       recordWrite(op, component);
     } else if (op.op === 'clone' || op.op === 'instance') {
@@ -419,7 +394,7 @@ export async function executeOperations(host:PluginAPI,binding:Binding,operation
       const { image } = await registeredImage(op);
       const { node, fills, index, paint } = imageFill(await get(op.nodeId), op.fillIndex);
       const deliverable = outputNode(node, op);
-      check();
+      beforeWrite();
       node.fills = fills.map((fill, position) => position === index ? { ...paint, imageHash:image.hash } : fill);
       recordWrite(op, node, { ...snapshot(node, ['name','fills']), assetId:op.assetId, fillIndex:index }, deliverable);
     } else if (op.op === 'export_image_fill') {
@@ -430,15 +405,15 @@ export async function executeOperations(host:PluginAPI,binding:Binding,operation
       if (bytes.length > 4 * 1024 * 1024) throw Error('图片填充源图超过 4 MB。');
       results.push({ nodeId:node.id, fillIndex:index, image:{ base64:host.base64Encode(bytes) } });
     }
-    else if(op.op==='instance_properties'){const n=await get(op.nodeId);if(n.type!=='INSTANCE')throw Error('节点不是实例。');if(!op.values||typeof op.values!=='object'||Array.isArray(op.values)||!Object.keys(op.values).length)throw Error('请提供要写入的实例属性。');check();n.setProperties(op.values);recordWrite(op,n,snapshot(n,['componentProperties']));}
+    else if(op.op==='instance_properties'){const n=await get(op.nodeId);if(n.type!=='INSTANCE')throw Error('节点不是实例。');if(!op.values||typeof op.values!=='object'||Array.isArray(op.values)||!Object.keys(op.values).length)throw Error('请提供要写入的实例属性。');beforeWrite();n.setProperties(op.values);recordWrite(op,n,snapshot(n,['componentProperties']));}
     else if(op.op==='main_component'){const n=await get(op.nodeId);if(n.type!=='INSTANCE')throw Error('节点不是实例。');const main=await wait<ComponentNode|null>(n.getMainComponentAsync(),'主组件读取');check();results.push({nodeId:n.id,mainComponentId:main?.id||null});}
     else if(op.op==='reparent'){
       const n=await get(op.nodeId);
       if(n.type==='PAGE')throw Error('不能移动页面。');
       const target=await destination(op.parentId);
-      check();inScope(n);inScope(target);target.appendChild(n);recordWrite(op,n);
+      inScope(n);inScope(target);beforeWrite();target.appendChild(n);recordWrite(op,n);
     }
-    else if(op.op==='remove'){const n=await get(op.nodeId);if(n.type==='PAGE')throw Error('不能删除页面。');check();n.remove();results.push({removed:op.nodeId});}
+    else if(op.op==='remove'){const n=await get(op.nodeId);if(n.type==='PAGE')throw Error('不能删除页面。');beforeWrite();n.remove();results.push({removed:op.nodeId});}
     else if(op.op==='export'){
       const n=await get(op.nodeId);
       if(!('exportAsync'in n)||n.type==='PAGE')throw Error('不能导出该节点。');
