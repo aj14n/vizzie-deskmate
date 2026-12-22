@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, onDestroy, tick } from 'svelte';
+  import { formatBytes } from './reply-assets.js';
   import { makeId } from '../utils';
   import '../v7.css';
   import { icon, mark } from '../v7-icons.js';
@@ -12,7 +13,6 @@
   import DoubaoEditor from './DoubaoEditor.svelte';
   import DoubaoTopology from './DoubaoTopology.svelte';
   import DoubaoMessages from './DoubaoMessages.svelte';
-  import DoubaoPermission from './DoubaoPermission.svelte';
   import DoubaoUpdateInteractions from './DoubaoUpdateInteractions.svelte';
   import { MAX_ASSET_BYTES, MAX_INPUT_BYTES } from '../../bridge/doubao-operation-contract.js';
   import { doubaoReplies, latestTurnOutcome } from '../../bridge/doubao-reply.js';
@@ -64,16 +64,6 @@
   };
   function replyStatusLabel(outcome?: ReturnType<typeof latestTurnOutcome>) {
     return replyLabels[outcome?.reply ?? ''];
-  }
-  const livePermissionLabels: Record<string, string> = {
-    allow_once: '允许本次', allow_always: '始终允许', reject_once: '拒绝', reject_always: '始终拒绝',
-  };
-  function permissionOptionLabel(option: { kind?: string; name?: string; optionId?: string }) {
-    const fallback = livePermissionLabels[option.kind ?? option.optionId ?? ''];
-    const name = option.name?.trim();
-    if (!name) return fallback || option.optionId || '未知选项';
-    if (/^(?:allow|reject|deny)(?: once| always)?$|^always (?:allow|reject|deny)$/i.test(name)) return fallback || name;
-    return name;
   }
   const effortLabels: Record<string, string> = { minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高' };
   const layerLabels: Record<string, string> = {
@@ -324,27 +314,24 @@
     fileRetry;
     fileIndexFailed = false;
     if (!id || !pairing || !connected || !through || view !== 'chat') return;
-    const abort = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
+    let active = true;
+    let request: AbortController, timer: ReturnType<typeof setTimeout>;
     async function readFiles(retry: boolean) {
-      const request = new AbortController();
+      request = new AbortController();
       const timeout = setTimeout(() => request.abort(), syncReadTimeout);
-      const stop = () => request.abort();
-      abort.signal.addEventListener('abort', stop, { once: true });
       try {
         const files = await api('/chats/' + id + '/files', undefined, request.signal);
-        if (!abort.signal.aborted) fileIndex = { chatId: id, token: pairing, through, files };
+        if (active) fileIndex = { chatId: id, token: pairing, through, files };
       } catch (e: any) {
-        if (abort.signal.aborted || blockChangedAccount(e)) return;
+        if (!active || blockChangedAccount(e)) return;
         if (retry && e?.status !== 401) timer = setTimeout(() => readFiles(false), 800);
         else fileIndexFailed = true;
       } finally {
         clearTimeout(timeout);
-        abort.signal.removeEventListener('abort', stop);
       }
     }
     void readFiles(true);
-    return () => { abort.abort(); clearTimeout(timer); };
+    return () => { active = false; request.abort(); clearTimeout(timer); };
   }
 
   function openNode(fileKey: string, nodeId: string) {
@@ -431,27 +418,47 @@
 
   function save() { sendNative({ type: 'save-config', token, chatId }); }
   function fail(e: unknown) { error = e instanceof Error ? e.message : String(e); }
-  function blockChangedAccount(e: any) {
-    if (e?.issue !== 'account_changed') return false;
-    stopSynchronization();
-    ++knowledgeRevision; checkingKnowledge = false; knowledgeNotice = '';
+
+  // Never merge delayed reads across a reconnect or pairing change. A protocol
+  // mismatch closes its own socket before the caller can report that error.
+  function connectionGuard() {
+    const generation = socketGeneration, pairing = token;
+    return (allow?: 'incompatible') => !disposed && pairing === token &&
+      (generation === socketGeneration || allow === 'incompatible' && connection === 'incompatible');
+  }
+
+  function closeSocket() {
     ++socketGeneration;
-    ++viewGeneration;
+    stopSynchronization();
     if (reconnect !== null) clearTimeout(reconnect);
     reconnect = null;
     socket?.close();
     socket = null;
+  }
+
+  // A reconnect keeps local drafts. A different account or pairing cannot.
+  function clearChats() {
     eventCache.clear();
     accountScope = undefined;
     chats = [];
     events = [];
     drafts = {};
-    selection = null;
     fileIndex = undefined;
     executionOpen = {};
     chatId = '';
-    openingChat = '';
     state = 'idle';
+  }
+
+  function blockChangedAccount(e: any) {
+    if (e?.issue !== 'account_changed') return false;
+    closeSocket();
+    clearChats();
+    ++knowledgeRevision;
+    checkingKnowledge = false;
+    knowledgeNotice = '';
+    ++viewGeneration;
+    selection = null;
+    openingChat = '';
     capabilities = null;
     connection = 'offline';
     synchronization = 'syncing';
@@ -488,9 +495,9 @@
   }
 
   async function refreshHistory() {
-    const generation = socketGeneration, pairing = token;
+    const valid = connectionGuard();
     const rows = await api('/chats', undefined, AbortSignal.timeout(syncReadTimeout));
-    if (disposed || generation !== socketGeneration || pairing !== token) return;
+    if (!valid()) return;
     mergeHistory(rows);
     const current = rows.find((chat: any) => chat.id === chatId);
     if (socket && connected && !syncRun && current?.seq > (eventCache.get(chatId)?.events.length ?? 0)) {
@@ -609,8 +616,8 @@
   }
 
   async function openChat(id: string) {
-    const generation = ++viewGeneration, endpoint = socketGeneration, pairing = token;
-    const isCurrent = () => !disposed && generation === viewGeneration && endpoint === socketGeneration && pairing === token;
+    const generation = ++viewGeneration, valid = connectionGuard();
+    const isCurrent = () => generation === viewGeneration && valid();
     stopSynchronization();
     openingChat = id;
     try {
@@ -672,9 +679,9 @@
   }
 
   async function createChat() {
-    const generation = socketGeneration, pairing = token;
+    const valid = connectionGuard();
     const chat = await api('/chats', {}, AbortSignal.timeout(syncReadTimeout));
-    if (disposed || generation !== socketGeneration || pairing !== token) return false;
+    if (!valid()) return false;
     mergeHistory([chat]);
     return openChat(chat.id);
   }
@@ -779,16 +786,12 @@
   }
 
   function connectEvents() {
-    if (reconnect !== null) clearTimeout(reconnect);
-    reconnect = null;
-    stopSynchronization();
-    const generation = ++socketGeneration;
-    const pairing = token;
+    closeSocket();
+    const valid = connectionGuard(), pairing = token;
     receiptLookup = undefined;
-    socket?.close();
     const ws = new WebSocket(`ws://localhost:${CONNECTOR_PORT}/events`);
     socket = ws;
-    const isCurrent = () => !disposed && ws === socket && generation === socketGeneration && pairing === token;
+    const isCurrent = () => ws === socket && valid();
     ws.onopen = () => { if (isCurrent()) ws.send(JSON.stringify({ type: 'hello', token: pairing })); };
     ws.onmessage = async ({ data }) => {
       try {
@@ -807,7 +810,7 @@
             return;
           }
           connection = 'online';
-          void readKnowledge(true);
+          void syncKnowledge('check');
           connectorAhead = false;
           statusUnavailableSince = 0;
           recoveryNeeded = false;
@@ -878,10 +881,15 @@
     }
   }
 
+  function beginInventory() {
+    const valid = connectionGuard(), revision = ++inventoryRevision;
+    const current = (allow?: 'incompatible') => revision === inventoryRevision && valid(allow);
+    return { current, revision };
+  }
+
   async function syncInstalled(reloadTeam = false) {
     if (refreshing || readingInventory && !reloadTeam) return;
-    const revision = ++inventoryRevision, pairing = token, generation = socketGeneration;
-    const current = () => !disposed && revision === inventoryRevision && pairing === token && generation === socketGeneration;
+    const { revision, current } = beginInventory();
     readingInventory = revision;
     try {
       const next = await readCapabilities(current);
@@ -896,8 +904,7 @@
       }
       if (connected && reloadTeam && hasUnloadedTeamSkills(next)) await refreshConnection(true);
     } catch (e: any) {
-      if (disposed || revision !== inventoryRevision || pairing !== token
-          || generation !== socketGeneration && connection !== 'incompatible') return;
+      if (!current('incompatible')) return;
       if (blockChangedAccount(e)) return;
       if (e?.status === 401) awaitingService = false;
       if (connection === 'incompatible' && !e?.network) fail(e);
@@ -913,13 +920,13 @@
   }
 
   function refreshTeamOnReturn() {
-    if(connected)void readKnowledge(true);
+    void syncKnowledge('check');
     if (!shouldRefreshTeamOnReturn()) return;
     if (teamReturnTimer !== undefined) clearTimeout(teamReturnTimer);
-    const pairing = token, generation = socketGeneration;
+    const valid = connectionGuard();
     teamReturnTimer = setTimeout(() => {
       teamReturnTimer = undefined;
-      if (pairing !== token || generation !== socketGeneration || !shouldRefreshTeamOnReturn()) return;
+      if (!valid() || !shouldRefreshTeamOnReturn()) return;
       if (skillSyncRequest) return;
       if (refreshing) teamRefreshPending = true;
       else {
@@ -929,40 +936,35 @@
     }, 50);
   }
 
-  async function readKnowledge(check = false, force = false) {
-    if (!knowledge || checkingKnowledge || !connected || document.hidden) return;
-    if (check && !force && Date.now() - (knowledge.checkedAt || 0) < 15 * 60 * 1000) return;
-    const pairing = token, generation = socketGeneration, revision = ++knowledgeRevision;
-    const current = () => !disposed && pairing === token && generation === socketGeneration && revision === knowledgeRevision;
+  async function syncKnowledge(action: 'status' | 'check' | 'refresh' | 'install') {
+    const install = action === 'install';
+    if (!knowledge || checkingKnowledge || !connected || (install ? knowledgeUpdating : document.hidden)) return;
+    if (action === 'check' && Date.now() - (knowledge.checkedAt || 0) < 15 * 60 * 1000) return;
+    const valid = connectionGuard(), revision = ++knowledgeRevision;
+    const current = () => revision === knowledgeRevision && valid();
     checkingKnowledge = true;
+    if (install) knowledgeNotice = '';
     try {
-      const next = await api(check ? '/team-plugin/check' : '/team-plugin/update', check ? {} : undefined,
-        AbortSignal.timeout(syncReadTimeout), true);
+      const signal = AbortSignal.timeout(install ? 180000 : syncReadTimeout);
+      const next = action === 'status'
+        ? await api('/team-plugin/update', undefined, signal, true)
+        : await api('/team-plugin/check', install ? { login: true } : {}, signal, true);
       if (!current()) return;
       const changed = next.phase === 'done' && (knowledge?.phase !== 'done' || teamVersion !== next.installedVersion);
       capabilities = { ...capabilities, teamUpdate: next };
       knowledgeNotice = '';
-      if (changed) await syncInstalled();
-    } catch(e: any) {
-      if (current() && !blockChangedAccount(e)) knowledgeNotice = '暂时无法检查知识包，请重试。';
-    } finally { if(revision === knowledgeRevision) checkingKnowledge = false; }
-  }
-
-  async function updateKnowledge() {
-    if (!knowledge || checkingKnowledge || knowledgeUpdating || !connected) return;
-    const pairing = token, generation = socketGeneration, revision = ++knowledgeRevision;
-    const current = () => !disposed && pairing === token && generation === socketGeneration && revision === knowledgeRevision;
-    checkingKnowledge = true; knowledgeNotice = '';
-    try {
-      const checked = await api('/team-plugin/check', { login: true }, AbortSignal.timeout(180000), true);
-      if (!current()) return;
-      capabilities = { ...capabilities, teamUpdate: checked };
-      if (checked.checkIssue || !checked.latestVersion) return;
-      const next = await api('/team-plugin/update', { version: checked.latestVersion, login: true }, AbortSignal.timeout(syncReadTimeout), true);
-      if (current()) capabilities = { ...capabilities, teamUpdate: next };
-    } catch(e: any) {
-      if (current() && !blockChangedAccount(e)) knowledgeNotice = '未能确认安装结果，请检查更新状态。';
-    } finally { if(revision === knowledgeRevision) checkingKnowledge = false; }
+      if (!install) {
+        if (changed) await syncInstalled();
+        return;
+      }
+      if (next.checkIssue || !next.latestVersion) return;
+      const update = await api('/team-plugin/update', { version: next.latestVersion, login: true }, AbortSignal.timeout(syncReadTimeout), true);
+      if (current()) capabilities = { ...capabilities, teamUpdate: update };
+    } catch (e: any) {
+      if (current() && !blockChangedAccount(e)) knowledgeNotice = install ? '未能确认安装结果，请检查更新状态。' : '暂时无法检查知识包，请重试。';
+    } finally {
+      if (revision === knowledgeRevision) checkingKnowledge = false;
+    }
   }
 
   function decodeUpdate(status: any): UpdateStatus {
@@ -1271,12 +1273,7 @@
       connection = 'incompatible';
       capabilities = null;
       synchronization = 'syncing';
-      stopSynchronization();
-      ++socketGeneration;
-      if (reconnect !== null) clearTimeout(reconnect);
-      reconnect = null;
-      socket?.close();
-      socket = null;
+      closeSocket();
       void showView('settings', false);
       connectorAhead = next.canvas?.protocol > executorProtocol;
       throw Error(connectorAhead ? '关闭并重新打开插件后即可使用新版设计同桌。' : '当前连接器需要更新。');
@@ -1293,7 +1290,7 @@
     }
     capabilities = teamConfig?.minimumSkillVersion
       ? { ...next, team: applySkillMinimum(next.team, teamConfig.minimumSkillVersion) } : next;
-    void readKnowledge(true);
+    void syncKnowledge('check');
   }
 
   function watchNativeInstall() {
@@ -1305,8 +1302,8 @@
     // Session creation can finish before the CLI has written both files and
     // install records. Re-read the paired catalog without opening more sessions.
     const delays = pending ? [2, 3, 5, 6, 9, 15] : [12];
-    const pairing = token, generation = socketGeneration;
-    const active = () => !disposed && connected && pairing === token && generation === socketGeneration
+    const valid = connectionGuard();
+    const active = () => connected && valid()
       && !document.hidden && !minimized && (!pending || awaitingNativeSkills(capabilities?.team));
     function schedule(index: number) {
       const timer = setTimeout(async () => {
@@ -1324,8 +1321,7 @@
   // Focus, polling and generic refreshes must never trigger a model request.
   async function syncTeamAfterInstall() {
     if (refreshing || refreshBusy || updating || !connected || !canSyncTeam(capabilities)) return;
-    const revision = ++inventoryRevision, pairing = token, generation = socketGeneration;
-    const current = () => !disposed && revision === inventoryRevision && pairing === token && generation === socketGeneration;
+    const { current } = beginInventory();
     const request = new AbortController();
     const timeout = setTimeout(() => request.abort(), 85_000);
     clearTimeout(nativeSettleTimer);
@@ -1355,8 +1351,7 @@
   async function refreshConnection(automatic = false) {
     if (refreshing) return;
     if (!connected) { if (!automatic) await retryConnection(); return; }
-    const revision = ++inventoryRevision, pairing = token, generation = socketGeneration;
-    const current = () => !disposed && revision === inventoryRevision && pairing === token && generation === socketGeneration;
+    const { current } = beginInventory();
     refreshing = true;
     if (!automatic) error = '';
     try {
@@ -1371,9 +1366,7 @@
       await refreshHistory();
       return current();
     } catch (e) {
-      if (!disposed && revision === inventoryRevision && pairing === token
-          && (generation === socketGeneration || connection === 'incompatible')
-          && !blockChangedAccount(e) && !automatic) fail(e);
+      if (current('incompatible') && !blockChangedAccount(e) && !automatic) fail(e);
     } finally {
       refreshing = false;
       if (teamRefreshPending) {
@@ -1388,25 +1381,14 @@
     connection = 'connecting';
     synchronization = 'syncing';
     error = '';
-    const generation = ++socketGeneration, pairing = token;
-    const current = () => !disposed && generation === socketGeneration && pairing === token;
-    stopSynchronization();
-    if (reconnect !== null) clearTimeout(reconnect);
-    reconnect = null;
-    socket?.close();
-    socket = null;
+    closeSocket();
+    const current = connectionGuard();
     try {
       // Verify the team account before requesting any stored conversation.
       const next = await readCapabilities(current, true);
       if (!current()) return;
       if (cachePairing !== undefined && cachePairing !== token) {
-        eventCache.clear();
-        accountScope = undefined;
-        chats = [];
-        events = [];
-        chatId = '';
-        drafts = {};
-        state = 'idle';
+        clearChats();
         teamInstallPending = false;
       }
       cachePairing = token;
@@ -1422,7 +1404,7 @@
       if (returnToChat && view !== 'setup') await showView('chat', false);
       if (view === 'chat' && !awayFromLatest) await scrollToLatest();
     } catch (e: any) {
-      if (disposed || pairing !== token || generation !== socketGeneration && connection !== 'incompatible') return;
+      if (!current('incompatible')) return;
       if (blockChangedAccount(e)) return;
       if (e?.code === 'history_full' && chats.length) {
         chatId = '';
@@ -1846,12 +1828,6 @@
     } catch (e) { if (popover === 'selection') fail(e); }
   }
 
-  function formatBytes(bytes: number) {
-    if (bytes < 1024) return bytes + ' B';
-    if (bytes < 1024 * 1024) return Math.round(bytes / 1024) + ' KB';
-    return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
-  }
-
   function windowKeydown(e: KeyboardEvent) {
     if (minimized || e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
     if (confirmDiscard) { confirmDiscard = false; e.preventDefault(); return; }
@@ -1933,7 +1909,7 @@
     }, updateInterval);
     const knowledgeTimer = setInterval(() => {
       if (!connected || document.hidden || minimized) return;
-      if (!team?.nativeUpdates) return void readKnowledge(true);
+      if (!team?.nativeUpdates) return void syncKnowledge('check');
       // Local snapshots change when the CLI syncs. Only occasionally start an
       // empty discovery session to pick up new releases while the panel is idle.
       if (!busy && !sending && team.packages?.[0]?.source !== 'preview' && Date.now() - lastNativeRefresh >= 15 * 60 * 1000) {
@@ -1941,7 +1917,7 @@
       } else void syncInstalled();
     }, 60 * 1000);
     const progressTimer = setInterval(() => {
-      if (connected && knowledge && (knowledgeUpdating || knowledgeNotice)) void readKnowledge();
+      if (connected && knowledge && (knowledgeUpdating || knowledgeNotice)) void syncKnowledge('status');
       if (token && (updating || verifyingUpdate || offlineWithoutCatalog || connection === 'incompatible' || connection === 'offline' && awaitingService)) {
         void readConnectorUpdate();
         if (connection === 'incompatible' || connection === 'offline') void syncInstalled();
@@ -1957,9 +1933,7 @@
 
   onDestroy(() => {
     disposed = true;
-    stopSynchronization();
-    socket?.close();
-    if (reconnect !== null) clearTimeout(reconnect);
+    closeSocket();
     if (teamReturnTimer !== undefined) clearTimeout(teamReturnTimer);
     clearTimeout(nativeSettleTimer);
     skillSyncRequest?.abort();
@@ -2086,29 +2060,17 @@
       return;
     }
     confirmDiscard = false;
-    stopSynchronization();
-    ++socketGeneration;
+    closeSocket();
     ++viewGeneration;
-    if (reconnect !== null) clearTimeout(reconnect);
-    reconnect = null;
-    socket?.close();
-    socket = null;
+    clearChats();
     detectedVersion = installed.connector;
-    token = chatId = error = '';
-    accountScope = undefined;
+    token = error = '';
     catalogRequest?.abort();
     installed = { connector: '', manifest: false };
     releases = {};
     reviewedCatalog = releaseError = false;
     setupExpired = false;
     capabilities = null;
-    chats = [];
-    events = [];
-    drafts = {};
-    fileIndex = undefined;
-    executionOpen = {};
-    eventCache.clear();
-    state = 'idle';
     connection = 'unpaired';
     synchronization = 'syncing';
     save();
@@ -2175,7 +2137,8 @@
         <span role="status">{knowledge.phase === 'waiting' ? '等待任务结束后更新' : knowledge.phase === 'activating' ? '正在启用…' : knowledge.phase === 'authenticating' ? '等待登录…' : '正在下载…'}</span>
       {:else}
         <button type="button" class="secondary" disabled={checkingKnowledge || updating}
-          onclick={() => knowledgeAvailable || !knowledge.installedVersion || knowledge.phase === 'failed' || knowledge.checkIssue === 'login' ? updateKnowledge() : readKnowledge(true, true)}>
+          onclick={() => syncKnowledge(knowledgeAvailable || !knowledge.installedVersion || knowledge.phase === 'failed' || knowledge.checkIssue === 'login'
+            ? 'install' : 'refresh')}>
           {checkingKnowledge ? '正在检查…' : knowledge.checkIssue === 'login' ? '登录并重试' : !knowledge.installedVersion ? '安装知识包' : knowledgeAvailable ? `更新到 ${knowledge.latestVersion}` : knowledge.phase === 'failed' ? '重试更新' : '检查更新'}
         </button>
       {/if}
@@ -2186,11 +2149,6 @@
     {:else if knowledge.checkIssue === 'login'}<p role="status">请登录团队知识服务后重试。</p>
     {:else if knowledge.checkIssue}<p role="status">暂时无法检查知识包更新，请稍后重试。</p>{/if}
   {/if}
-{/snippet}
-
-
-{#snippet permissionCard(message: any, available: boolean, choose: (id: string, option: string) => void)}
-  <DoubaoPermission {message} {available} {choose} {permissionOptionLabel} />
 {/snippet}
 
 {#snippet repairPrompt(issue: string, prompt: string)}
@@ -2269,7 +2227,7 @@
       {@render knowledgeControls()}
       {#if updateNotice && !feedback}<p role="status">{updateNotice}</p>{/if}
       {#if token && (connection === 'incompatible' || connectorUpdate.phase === 'waiting' || migrationTarget)}
-        {#key token}<DoubaoUpdateInteractions {api} {permissionCard} />{/key}
+        {#key token}<DoubaoUpdateInteractions {api} />{/key}
       {/if}
     </div>
   {/if}
@@ -2383,7 +2341,7 @@
           <DoubaoMessages {messages} answers={draft?.answers} rejected={draft?.rejected}
             recoverDraft={(requestId: string) => draft?.rejected?.[requestId] && newChat(draft.rejected[requestId])}
             {chatId} {token} {state} {executionOpen} {interactionTurnActive} {stopping} {synchronized}
-          {sendingPermission} {permission} {answerQuestion} {openNode} {replyStatusLabel} {toast} {skills} {permissionOptionLabel}
+          {sendingPermission} {permission} {answerQuestion} {openNode} {replyStatusLabel} {toast} {skills}
           {sendNative} fileKey={selection?.fileKey || ''} pageId={selection?.pageId || ''} {fileIndexReady} {fileIndexFailed} {retryFiles} />
         </div>
       {/if}

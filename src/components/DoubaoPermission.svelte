@@ -3,12 +3,22 @@
   import DoubaoInteractionCard from './DoubaoInteractionCard.svelte';
 
   type Option = { optionId: string; kind?: string; name?: string };
-  let { message, available, choose, permissionOptionLabel, expired = false, selection }: {
+  const livePermissionLabels: Record<string, string> = {
+    allow_once: '允许本次', allow_always: '始终允许', reject_once: '拒绝', reject_always: '始终拒绝',
+  };
+  function permissionOptionLabel(option: Option) {
+    const fallback = livePermissionLabels[option.kind ?? option.optionId ?? ''];
+    const name = option.name?.trim();
+    if (!name) return fallback || option.optionId || '未知选项';
+    if (/^(?:allow|reject|deny)(?: once| always)?$|^always (?:allow|reject|deny)$/i.test(name)) return fallback || name;
+    return name;
+  }
+
+  let { message, available, choose, expired = false, selection }: {
     selection?: {fileName?: string; pageName?: string};
     message: { id: string; options: Option[]; tool?: any; resolution?: string };
     available: boolean;
     choose: (id: string, option: string) => void | Promise<boolean | undefined>;
-    permissionOptionLabel: (option: Option) => string;
     expired?: boolean;
   } = $props();
   let submitting = $state(false);

@@ -473,6 +473,18 @@ test('canvas permissions identify the exact layer, keeping descriptions only whe
   assert.equal(permissionSummary({ ...tool, description: '修改文字 1:2' }, page).text, '修改文字');
 });
 
+test('permission labels preserve custom scope in the rendered confirmation', () => {
+  const t = transcript();
+  t.add('permission', { id: 'read', tool: { title: 'Read' }, options: [
+    { kind: 'allow_once', optionId: 'once', name: 'Allow once' },
+    { kind: 'allow_always', optionId: 'always', name: '仅允许在当前文件夹中读取' },
+  ] });
+  const html = t.view();
+  assert.match(html, /允许本次/);
+  assert.match(html, /仅允许在当前文件夹中读取/);
+  assert.doesNotMatch(html, /Allow once|始终允许/);
+});
+
 test('native slash-separated operation titles use the actual action, target and scope', () => {
   const selection = { ...page, nodes: [{ id: '2:3', name: '封面' }] };
   const tool = { title: 'vizzie-figma / figma_operations', description: '读取选区',
@@ -483,7 +495,7 @@ test('native slash-separated operation titles use the actual action, target and 
   assert.equal(permissionSummary({ ...tool, title: 'other / figma_operations' }, selection).text, 'other / figma_operations');
   const t = transcript({ text: '改稿', selection });
   t.add('permission', { id: 'change', tool, options: [{ kind: 'allow_once', optionId: 'allow' }] });
-  assert.match(t.view({ permissionOptionLabel: () => '允许本次' }), /删除「封面」、创建「新封面」/);
+  assert.match(t.view(), /删除「封面」、创建「新封面」/);
   t.add('permission_resolved', { id: 'change', outcome: 'selected', optionId: 'allow' });
   assert.doesNotMatch(t.view(), /已允许本次操作|等待授权|figma_operations/);
   assert.match(t.view({ executionOpen: { ['demo/' + t.requestId + '/active']: true } }), /已允许本次操作.*删除「封面」/);

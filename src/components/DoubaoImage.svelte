@@ -5,7 +5,7 @@
 </script>
 
 <script lang="ts">
-  import { CONNECTOR_PORT } from '../doubao-plugin-config.js';
+  import { fetchReplyAsset, fileExtension, formatBytes } from './reply-assets.js';
   import { icon } from '../v7-icons.js';
   import { requestPlacement } from '../doubao-placement.js';
 
@@ -24,18 +24,11 @@
   const imageName = $derived(asset.name || '图片');
   const kind = $derived(asset.mimeType?.startsWith('image/')
     ? asset.mimeType.slice(6).toUpperCase().replace('JPEG', 'JPG')
-    : imageName.includes('.') ? imageName.split('.').at(-1)?.toUpperCase().slice(0, 4) : 'FILE');
+    : fileExtension(imageName));
   const key = $derived(fileKey + '/' + chatId + '/' + assetId);
   const shouldPreview = $derived(!asset.unsaved && (!attachment || /^image\/(png|jpeg|webp)$/.test(mime || '')));
   const originalSize = $derived(asset.width && asset.height ? asset.width + ' × ' + asset.height : dimensions);
-  const meta = $derived(attachment ? [kind, sizeLabel(asset.bytes)] : [originalSize, kind]);
-
-  function sizeLabel(bytes?: number) {
-    if (!bytes) return '';
-    if (bytes < 1024) return bytes + ' B';
-    if (bytes < 1024 * 1024) return Math.round(bytes / 1024) + ' KB';
-    return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
-  }
+  const meta = $derived(attachment ? [kind, asset.bytes && formatBytes(asset.bytes)] : [originalSize, kind]);
 
   $effect(() => {
     if (!shouldPreview) return;
@@ -44,11 +37,8 @@
     let objectUrl: string;
     url = error = dimensions = '';
     blob = undefined;
-    const base = `http://localhost:${CONNECTOR_PORT}/chats/${chatId}/`;
-    const options = { headers: { Authorization: 'Bearer ' + token }, signal: abort.signal };
-    const fallback = alternate, mimeType = mime;
-    void fetch(base + 'assets/' + assetId, options).then(async response => {
-      if (fallback && [400, 404].includes(response.status)) response = await fetch(base + 'files/' + fallback, options);
+    const mimeType = mime;
+    void fetchReplyAsset(chatId, token, 'assets/' + assetId, alternate, abort.signal).then(async response => {
       if (!response.ok) throw Error();
       const data = await response.blob();
       if (abort.signal.aborted) return;
