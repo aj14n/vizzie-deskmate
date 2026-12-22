@@ -3296,6 +3296,7 @@ const secondAnswer = historyText('answer-b', '13');
 const question = historyText('user-a', firstQuestion, 'user_message_chunk');
 const activeHistory = [question, replayTool('work', 'in_progress'), draft];
 const draftHistory = [question, replayTool('work'), draft];
+const pendingDelivery = [...draftHistory, replayTool('delivery', 'in_progress'), firstAnswer];
 const completeHistory = [...draftHistory, replayTool('delivery'), firstAnswer];
 const replyBodies = ({events, state}) => doubaoReplies(events, state).map(turn => turn.body.map(row => row.text));
 
@@ -3380,7 +3381,7 @@ for (const { name, prompt = '9 + 4?', stream = interleaved(firstAnswer, secondAn
     }
     assert.equal(reads.length, 0);
     fake.pending.get(chat.sessionId)({ stopReason: 'end_turn' });
-    (await nextRead()).resolve(early ? completeHistory : activeHistory);
+    (await nextRead()).resolve(early ? completeHistory : pendingDelivery);
     const check = await nextRead();
     assert.deepEqual(replyBodies(chat), [prior, []]);
     assert.equal(replies()[1].outcome.reply, null);
