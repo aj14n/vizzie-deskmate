@@ -24,7 +24,6 @@
     "@figma/plugin-typings": "^1.110.0",
     "@noble/hashes": "1.8.0",
     "@rollup/plugin-commonjs": "^25.0.8",
-    "@rollup/plugin-image": "^3.0.3",
     "@rollup/plugin-node-resolve": "^15.3.1",
     "@rollup/plugin-terser": "1.0.0",
     "@rollup/plugin-typescript": "12.1.2",
