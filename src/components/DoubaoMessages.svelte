@@ -7,7 +7,7 @@
   import DoubaoNodeLink from './DoubaoNodeLink.svelte';
   import DoubaoQuestion from './DoubaoQuestion.svelte';
   import DoubaoPermission from './DoubaoPermission.svelte';
-  import DoubaoText, { unlinkedLayers } from './DoubaoText.svelte';
+  import DoubaoText, { linkedTargets } from './DoubaoText.svelte';
 
   let { messages, answers, rejected, recoverDraft, skills, chatId, token, state: chatState, executionOpen, interactionTurnActive,
     stopping, synchronized, sendingPermission, permission, permissionOptionLabel, answerQuestion,
@@ -31,6 +31,20 @@
   const copyErrors = new SvelteSet<string>();
   const latest = $derived(messages.findLast(reply => reply.done && (reply.body.length || reply.links.length))?.requestId);
   const lastFiles = $derived(messages.findLast(reply => reply.fileReferences.length)?.requestId);
+
+  function downloads(reply: any, linked: Set<string> | null) {
+    const inline = new Map<string, { id: string; name: string } | null>();
+    for (const ref of reply.fileReferences) {
+      if (ref.published && linked?.has(ref.path)) inline.set(ref.path, null);
+    }
+    const cards = reply.files.filter((file: any) => {
+      const ref = reply.fileReferences[file.reference - 1];
+      if (!ref || ref.name !== file.name || !inline.has(ref.path)) return true;
+      inline.set(ref.path, file);
+      return false;
+    });
+    return { cards, inline };
+  }
 
   function completedMeta(reply: any) {
     const { sentAt, finishedAt } = reply;
@@ -67,10 +81,12 @@
   {@const permissions = stopped ? [] : reply.permissions}
   {@const questions = reply.questions.filter(({ resolution }: any) => !stopped || resolution && (resolution.action !== 'cancel' || resolution.closedByUser))}
   {@const previewGeneratedImages = !reply.images.some((asset: any) => asset.source === 'published')}
-  {@const layers = reply.canvas ? unlinkedLayers([...reply.canvas.primary, ...reply.canvas.more], reply.body, previewGeneratedImages) : []}
+  {@const linked = reply.canvas || reply.fileReferences.length ? linkedTargets(reply.body, previewGeneratedImages) : null}
+  {@const layers = reply.canvas ? [...reply.canvas.primary, ...reply.canvas.more].filter(item => !linked?.has(item.fileKey + '/' + item.nodeId)) : []}
+  {@const { inline: inlineFiles, cards: files } = downloads(reply, linked)}
   {@const unavailable = reply.unavailable}
   {@const failedIndex = fileIndexFailed && reply.requestId === lastFiles}
-  {@const hasOutput = layers.length || reply.images.length || reply.files.length || reply.exports.length || unavailable.length}
+  {@const hasOutput = layers.length || reply.images.length || files.length || reply.exports.length || unavailable.length}
   {@const missing = reply.outcome.reply === 'missing_reply'}
   {@const previous = (missing || reply.checkingReply) && !reply.body.length && !hasOutput && steps.findLast((step: any) => step.role === 'progress')}
   {@const checking = reply.checkingReply && !reply.body.length && !hasOutput && !previous && !stopped}
@@ -156,9 +172,19 @@
         {#if previous}
           <div class="previous"><DoubaoText text={previous.text} {openNode} currentFile={fileKey} /></div>
         {/if}
+        {#snippet localFile(path: string, label: string, raw: string)}
+          {@const file = inlineFiles.get(path)}
+          {#if file}
+            <DoubaoReplyFile {file} {label} {chatId} requestId={reply.requestId} {token} />
+          {:else if inlineFiles.has(path)}
+            {label}
+          {:else}
+            {raw}
+          {/if}
+        {/snippet}
         {#each reply.body as message (message.id)}
           <DoubaoText text={message.text} {openNode} currentFile={fileKey} rich
-            {previewGeneratedImages} />
+            {previewGeneratedImages} {localFile} />
         {/each}
         {#if reply.canvas?.needsReadback}
           <div class="attention" role="alert">{reply.uncertainWork ? reply.uncertainWork + '的结果暂时无法确认。'
@@ -188,7 +214,7 @@
             {#each reply.exports as file (file.id)}
               <DoubaoReplyFile {file} {chatId} requestId={reply.requestId} {token} exported />
             {/each}
-            {#each reply.files as file (file.id)}
+            {#each files as file (file.id)}
               <DoubaoReplyFile {file} {chatId} requestId={reply.requestId} {token} />
             {/each}
             {#each unavailable as file (file.reference)}

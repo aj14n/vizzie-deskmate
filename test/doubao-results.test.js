@@ -323,6 +323,23 @@ test('repeated file declarations use the original reference without shifting lat
   }
 });
 
+test('local Markdown links use only the explicitly published exact path for this turn', () => {
+  const t = transcript();
+  const file = { name: 'cover.txt', path: '/sample/cover.txt' };
+  const prose = '查看 [设计稿](' + file.path + ')，原始示例 [其他](/other/cover.txt)。';
+  t.add('file', file);
+  t.text(prose);
+  t.end();
+  const index = { [t.requestId]: [{ name: file.name, reference: 1, id: 'this-version' }] };
+  const html = t.view({}, index);
+  assert.equal(doubaoReplies(t.events, 'done', index)[0].body[0].text, prose);
+  assert.match(html, /title="下载 cover.txt"[^>]*>\s*设计稿/);
+  assert.doesNotMatch(html, /\/sample\/cover.txt|title="下载文件"/);
+  assert.match(html, /\[其他\]\(\/other\/cover.txt\)/);
+  assert.doesNotMatch(t.view(), /title="下载 cover.txt"/);
+  assert.match(t.view(), /重新查找/);
+});
+
 test('a matching retained image remains downloadable after only its working copy is removed', async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'vd-retained-'));
   t.after(() => rm(root, { recursive: true, force: true }));
