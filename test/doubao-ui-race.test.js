@@ -16,7 +16,7 @@ const ast = ts.createSourceFile('DoubaoApp.ts', source, ts.ScriptTarget.ESNext, 
 const tested = [
   'closeSocket', 'clearChats', 'connectionGuard', 'beginInventory',
   'cancel', 'loadFiles', 'retryFiles', 'submit', 'snapshot', 'addFiles', 'remainingInputBytes', 'initialPermission', 'openChat', 'registerChatView', 'changePermissionMode', 'teamSkills', 'skillReady', 'canCheckReleases', 'checkReleases', 'pair', 'watchSetup', 'saveSetup', 'finishSetup',
-  'hasInput', 'settleDraft', 'clearInput', 'restoreInput', 'matchesDraft', 'findSubmission', 'disconnect', 'newChat', 'toggleSelection', 'watchMessages', 'trackScroll', 'permissionOptionLabel', 'togglePanel', 'applyPanelState', 'native', 'permission', 'connectEvents', 'receive', 'rememberEvents',
+  'hasInput', 'settleDraft', 'clearInput', 'restoreInput', 'matchesDraft', 'findSubmission', 'disconnect', 'newChat', 'toggleSelection', 'watchMessages', 'trackScroll', 'togglePanel', 'applyPanelState', 'native', 'permission', 'connectEvents', 'receive', 'rememberEvents',
   'boundRecovery', 'recoverUpdate', 'copyUpdateHelp',
   'setLocalIssue', 'reachedVersion', 'clearVerifiedRecovery', 'decodeUpdate', 'noteUpdateDelay', 'readConnectorUpdate', 'scheduleConnectorUpdate', 'updateConnector', 'migrateLegacy', 'useMigrationHelper', 'validateCapabilities', 'recordInstalled',
   'readCapabilities', 'hasUnloadedTeamSkills', 'syncInstalled', 'refreshConnection', 'refreshTeamOnReturn', 'refreshFrom', 'watchNativeInstall', 'awaitingNativeSkills', 'syncTeamAfterInstall', 'canSyncTeam',
@@ -89,13 +89,6 @@ function view(overrides = {}) {
   if (overrides.snapshot) context.snapshot = overrides.snapshot;
   return { context, requestSent, respond: () => finish({}) };
 }
-
-test('permission labels preserve custom scope', () => {
-  const { context: panel } = view({ livePermissionLabels: { allow_once: '本次允许', allow_always: '始终允许' } });
-  assert.equal(panel.permissionOptionLabel({ kind: 'allow_once', name: 'Allow once' }), '本次允许');
-  const scoped = '仅允许在当前文件夹中读取';
-  assert.equal(panel.permissionOptionLabel({ kind: 'allow_always', name: scoped }), scoped);
-});
 
 const settled = () => new Promise(resolve => setImmediate(resolve));
 const event = (seq, kind, data = {}, requestId = 'turn-a') => ({ seq, at: seq, kind, data, requestId });

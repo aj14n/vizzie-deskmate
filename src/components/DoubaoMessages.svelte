@@ -10,7 +10,7 @@
   import DoubaoText, { linkedTargets } from './DoubaoText.svelte';
 
   let { messages, answers, rejected, recoverDraft, skills, chatId, token, state: chatState, executionOpen, interactionTurnActive,
-    stopping, synchronized, sendingPermission, permission, permissionOptionLabel, answerQuestion,
+    stopping, synchronized, sendingPermission, permission, answerQuestion,
     openNode, replyStatusLabel, toast, sendNative, fileKey, pageId,
     fileIndexReady = false, fileIndexFailed = false, retryFiles }: {
     pageId?: string; fileIndexReady?: boolean; fileIndexFailed?: boolean; retryFiles?: () => void;
@@ -19,7 +19,6 @@
     state: string; executionOpen: Record<string, boolean>; interactionTurnActive: boolean;
     stopping: boolean; synchronized: boolean; sendingPermission: string; fileKey: string;
     permission: (id: string, option: string) => Promise<boolean | undefined>;
-    permissionOptionLabel: (option: any) => string;
     answerQuestion: (id: string, action: 'accept' | 'decline' | 'cancel', content?: Record<string, string>) => Promise<void>;
     openNode: (fileKey: string, nodeId: string) => void;
     replyStatusLabel: (outcome: any) => string;
@@ -161,7 +160,7 @@
         {#each permissions as message (message.id)}
           <DoubaoPermission {message} selection={origin} expired={reply.done || chatState === 'cancelling'}
             available={synchronized && interactionTurnActive && !stopping && !sendingPermission}
-            choose={permission} {permissionOptionLabel} />
+            choose={permission} />
         {/each}
         {#each questions as question (question.id)}
           <DoubaoQuestion {question} {answers} requestId={reply.requestId} expired={reply.done || chatState === 'cancelling'}

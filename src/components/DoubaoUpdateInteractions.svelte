@@ -1,11 +1,11 @@
 <script lang="ts">
-  import { onMount, type Snippet } from 'svelte';
+  import { onMount } from 'svelte';
   import { readUpdateInteractions } from '../doubao-update-interactions.js';
+  import DoubaoPermission from './DoubaoPermission.svelte';
   import DoubaoQuestion from './DoubaoQuestion.svelte';
 
-  let { api, permissionCard }: {
+  let { api }: {
     api: (route: string, body?: any, signal?: AbortSignal) => Promise<any>;
-    permissionCard: Snippet<[any, boolean, (id: string, option: string) => void]>;
   } = $props();
 
   let tasks = $state<any[]>([]), responding = $state(false), error = $state('');
@@ -53,9 +53,8 @@
   <section class="waiting-task" aria-label={task.title}>
     <h2>{task.title || '等待处理的任务'}</h2>
     {#each task.permissions as decision (decision.id)}
-      {@render permissionCard(decision, !responding, (id, optionId) => {
-        void respond(task.id, 'permission', { id, optionId }).catch(() => {});
-      })}
+      <DoubaoPermission message={decision} available={!responding}
+        choose={(id, optionId) => void respond(task.id, 'permission', { id, optionId }).catch(() => {})} />
     {/each}
     {#each task.questions as question (question.id)}
       <DoubaoQuestion {question} expired={false} available={!responding}

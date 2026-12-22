@@ -12,7 +12,6 @@
   import DoubaoEditor from './DoubaoEditor.svelte';
   import DoubaoTopology from './DoubaoTopology.svelte';
   import DoubaoMessages from './DoubaoMessages.svelte';
-  import DoubaoPermission from './DoubaoPermission.svelte';
   import DoubaoUpdateInteractions from './DoubaoUpdateInteractions.svelte';
   import { MAX_ASSET_BYTES, MAX_INPUT_BYTES } from '../../bridge/doubao-operation-contract.js';
   import { doubaoReplies, latestTurnOutcome } from '../../bridge/doubao-reply.js';
@@ -64,16 +63,6 @@
   };
   function replyStatusLabel(outcome?: ReturnType<typeof latestTurnOutcome>) {
     return replyLabels[outcome?.reply ?? ''];
-  }
-  const livePermissionLabels: Record<string, string> = {
-    allow_once: '允许本次', allow_always: '始终允许', reject_once: '拒绝', reject_always: '始终拒绝',
-  };
-  function permissionOptionLabel(option: { kind?: string; name?: string; optionId?: string }) {
-    const fallback = livePermissionLabels[option.kind ?? option.optionId ?? ''];
-    const name = option.name?.trim();
-    if (!name) return fallback || option.optionId || '未知选项';
-    if (/^(?:allow|reject|deny)(?: once| always)?$|^always (?:allow|reject|deny)$/i.test(name)) return fallback || name;
-    return name;
   }
   const effortLabels: Record<string, string> = { minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高' };
   const layerLabels: Record<string, string> = {
@@ -2167,11 +2156,6 @@
   {/if}
 {/snippet}
 
-
-{#snippet permissionCard(message: any, available: boolean, choose: (id: string, option: string) => void)}
-  <DoubaoPermission {message} {available} {choose} {permissionOptionLabel} />
-{/snippet}
-
 {#snippet repairPrompt(issue: string, prompt: string)}
   {@const copied = copyMessage === copiedUpdateHelp}
   <div class="vd-repair">
@@ -2248,7 +2232,7 @@
       {@render knowledgeControls()}
       {#if updateNotice && !feedback}<p role="status">{updateNotice}</p>{/if}
       {#if token && (connection === 'incompatible' || connectorUpdate.phase === 'waiting' || migrationTarget)}
-        {#key token}<DoubaoUpdateInteractions {api} {permissionCard} />{/key}
+        {#key token}<DoubaoUpdateInteractions {api} />{/key}
       {/if}
     </div>
   {/if}
@@ -2362,7 +2346,7 @@
           <DoubaoMessages {messages} answers={draft?.answers} rejected={draft?.rejected}
             recoverDraft={(requestId: string) => draft?.rejected?.[requestId] && newChat(draft.rejected[requestId])}
             {chatId} {token} {state} {executionOpen} {interactionTurnActive} {stopping} {synchronized}
-          {sendingPermission} {permission} {answerQuestion} {openNode} {replyStatusLabel} {toast} {skills} {permissionOptionLabel}
+          {sendingPermission} {permission} {answerQuestion} {openNode} {replyStatusLabel} {toast} {skills}
           {sendNative} fileKey={selection?.fileKey || ''} pageId={selection?.pageId || ''} {fileIndexReady} {fileIndexFailed} {retryFiles} />
         </div>
       {/if}
