@@ -43,6 +43,10 @@ function stopWhileWaiting() {
     ]) {
       emit(id, 'user', { text: id });
       emit(id, 'started', {});
+      if (kind === 'permission') {
+        emit(id, 'canvas_started', { callId: 'write', writes: true, binding: { requestId: id, fileKey: 'doc', pageId: '1:1' } });
+        emit(id, 'canvas_finished', { callId: 'write', state: 'unknown' });
+      }
       emit(id, kind, data);
       await tick();
       const button = stop();
@@ -55,6 +59,9 @@ function stopWhileWaiting() {
       await tick();
       if (cancels.at(-1)?.requestId !== id || !stop()?.disabled) throw Error(id + ' did not stop its own turn');
       if (kind === 'permission') emit(id, 'finished', { state: 'cancelled' });
+    }
+    if (!document.body.innerText.includes('已停止') || !document.querySelector('[role="alert"]')?.checkVisibility()) {
+      throw Error('stopping must not hide a pending write warning or the stop result');
     }
     cancels[0].ack();
     await tick();
