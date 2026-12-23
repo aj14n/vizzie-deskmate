@@ -82,7 +82,7 @@ async function packagedImage(directory, relative, artwork) {
   } finally { await handle.close(); }
 }
 
-export async function skillVisuals(directory, name, text, command) {
+export async function skillVisuals(directory, name, text, command, scope = 'plugin') {
   const header = frontmatter(text);
   const metadata = {};
   for (const field of fields) {
@@ -99,7 +99,7 @@ export async function skillVisuals(directory, name, text, command) {
   }
   return {
     ...(Object.entries(header.metadata || {}).some(([k,v])=>k.endsWith('_role') && v==='support') ? {isSupport:true} : {}),
-    scope: 'plugin', displayName: metadata.display_name || name,
+    scope, displayName: metadata.display_name || name,
     description: textField(header.description) || textField(command?.description), metadata, assets,
   };
 }

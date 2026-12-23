@@ -9,8 +9,8 @@
 
 <div class="vd-skill-row" class:vd-welcome-card={!!preview} class:is-selected={selected}
   class:is-highlighted={highlighted} data-row-idx={index}>
-  <button type="button" class="vd-skill-main" data-welcome-skill={preview ? item.name : undefined}
-    data-select={preview ? undefined : item.name} disabled={!item.ready} title={item.ready ? undefined : item.reason || '技能暂不可用'}
+  <button type="button" class="vd-skill-main" data-welcome-skill={preview ? item.key : undefined}
+    data-select={preview ? undefined : item.key} disabled={!item.ready} title={item.ready ? undefined : item.reason || '技能暂不可用'}
     onpointerenter={preview} onpointerleave={preview}
     onfocus={preview} onblur={preview} onclick={() => choose(item)}>
     {#if item.icon && item.icon !== failedIcon}
@@ -25,6 +25,8 @@
           <span class="pill-curated">精选</span>
         {:else if item.scope === 'plugin' && author}
           <span class="vd-skill-author-tag" title={'贡献者：' + author}>{author}</span>
+        {:else if item.scope !== 'plugin' && item.sourceLabel}
+          <span class="pill-other">{item.sourceLabel}</span>
         {/if}
         {#if item.visibility === 'hidden'}<span class="pill-other">内部</span>{/if}
         {#if !item.ready}<span class="pill-other">不可用</span>{/if}
@@ -33,7 +35,7 @@
       {#if !compact}<span class="vd-skill-slug" title={'/' + item.name}>/{item.name}</span>{/if}
     </span>
   </button>
-  <button type="button" class="vd-like-btn" class:is-liked={liked} data-like={item.name} title={liked ? '取消收藏' : '收藏并置顶'}
+  <button type="button" class="vd-like-btn" class:is-liked={liked} data-like={item.key} title={liked ? '取消收藏' : '收藏并置顶'}
     aria-pressed={liked} aria-label={'收藏「' + item.displayName + '」'} onclick={favorite}>
     {@html icon(liked ? 'heart-fill' : 'heart')}
   </button>

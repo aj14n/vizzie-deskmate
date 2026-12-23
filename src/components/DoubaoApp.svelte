@@ -4,7 +4,7 @@
   import { makeId } from '../utils';
   import '../v7.css';
   import { icon, mark } from '../v7-icons.js';
-  import { panelSkills } from '../v7-catalog.js';
+  import { panelSkills, toggleSkillFavorite } from '../v7-catalog.js';
   import { createMotion, miniStatus } from '../v7-motion.js';
   import { receivePlacement } from '../doubao-placement.js';
   import DoubaoWelcome from './DoubaoWelcome.svelte';
@@ -35,11 +35,11 @@
   type SyncRun = { request?: AbortController; timer?: ReturnType<typeof setTimeout> };
   type Attachment = { id: string; name: string; mimeType: string; bytes: number; data: string };
   type Attempt = {
-    requestId: string; prompt: string; skill?: string; skillOffset?: number; attachments: Attachment[];
+    requestId: string; prompt: string; skill?: string; skillKey?: string; skillOffset?: number; attachments: Attachment[];
     pageId: string; fileKey: string; detached: boolean;
   };
   type Draft = {
-    prompt: string; skill?: string; skillOffset?: number; attachments: Attachment[]; permissionMode?: string;
+    prompt: string; skill?: string; skillKey?: string; skillOffset?: number; attachments: Attachment[]; permissionMode?: string;
     sending?: symbol; addingFiles?: boolean; stopping?: string; permission?: string; issue?: string;
     answers?: Map<string, any>; readTop?: number; composing?: boolean;
     submitted?: Attempt; rejected?: Record<string,Attempt>; historyOnly?: boolean;
@@ -188,7 +188,8 @@
   let socket: WebSocket | null = null, reconnect: ReturnType<typeof setTimeout> | null = null, disposed = false;
   let viewGeneration = 0, socketGeneration = 0, executorProtocol = 0;
   let pagedReads = 0, executorReceiptLookup = 0, receiptLookup: { id: string; socket: WebSocket } | undefined;
-  let syncRun: SyncRun | undefined, cachePairing: string | undefined, accountScope: string | undefined;
+  let syncRun: SyncRun | undefined, cachePairing: string | undefined;
+  let accountScope = $state<string | undefined>(undefined);
   const nativeInitId = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
   let nativeSender: { source: MessageEventSource | null; origin: string } | undefined;
   const snapshots = new Map<string, { resolve: (s: any) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
@@ -204,11 +205,16 @@
   const selectedModel = $derived(capabilities?.models?.find((m: any) => m.id === model));
   const team = $derived(connected && teamConfig && capabilities?.teamSkillProtocol === 1 ? capabilities.team : undefined);
   const teamStatusMessage = $derived(teamGuidance(team));
-  const skills = $derived(panelSkills(teamSkills(team).map(s => ({scope:'plugin', ...s})))
-    .map(s => ({...s, ready: skillReady(s, team?.status)})));
+  const teamCatalogSkills = $derived(teamSkills(team).map(s => ({ scope: 'plugin', ...s, ready: skillReady(s, team?.status) })));
+  const accountCatalogSkills = $derived(connected && capabilities?.accountSkillProtocol === 1 && Array.isArray(capabilities.skills)
+    ? capabilities.skills.map((s: any) => ({ scope: 'other', ...s, ready: s.available === true && s.verified === true }))
+    : []);
+  const skills = $derived(panelSkills([...teamCatalogSkills, ...accountCatalogSkills]));
+  const hasTeamSkills = $derived(skills.some(s => s.scope === 'plugin' && s.ready));
   const hasSkills = $derived(skills.some(s => s.ready));
-  const showTeamGuide = $derived(teamConfig?.enterpriseOnly && !hasSkills && !!team);
-  const selectedSkill = $derived(skills.find(s => s.name === skill && s.ready));
+  const showTeamGuide = $derived(teamConfig?.enterpriseOnly && !hasTeamSkills && !!team);
+  const selectedSkill = $derived(skills.find(s => (draft?.skillKey ? s.key === draft.skillKey : s.name === skill) && s.ready));
+  const skillInvalid = $derived(!!skill && !selectedSkill);
   const teamVersion = $derived(team?.packages?.length === 1 ? team.packages[0].version : undefined);
   const selectionCount = $derived(selection?.total ?? selection?.nodes?.length ?? 0);
   const selectionTitle = $derived(selectionCount === 1 ? selection.nodes[0]?.name || '1 个图层' : selectionCount ? `${selectionCount} 个图层` : '未选中图层');
@@ -1556,15 +1562,18 @@
     if (!canSend) return;
     const targetId = chatId, owner = draft, pairing = token, endpoint = socketGeneration;
     const ownsDraft = () => pairing === token && sessions[targetId]?.draft === owner;
-    const input = { prompt: owner.prompt, attachments: [...owner.attachments], skill, skillOffset: skill ? owner.skillOffset : undefined };
+    const input = { prompt: owner.prompt, attachments: [...owner.attachments], skill, skillKey: skill ? owner.skillKey : undefined, skillOffset: skill ? owner.skillOffset : undefined };
     const detached = !!owner.detached;
     delete owner.targetWarning;
     delete owner.selectionFailed;
+    const isTeamSkill = !!selectedSkill && selectedSkill.scope === 'plugin';
     const choice = { model, effort, permissionMode,
-      minimumSkillVersion: skill ? teamConfig?.minimumSkillVersion : undefined,
-      expectedSkillSource: skill && capabilities?.team?.nativeUpdates ? capabilities.team.packages[0]?.source : undefined,
-      expectedTeamVersion: skill ? teamVersion : undefined,
-      expectedSkillHash: skill ? selectedSkill?.packageHash : undefined };
+      expectedSkillScope: selectedSkill ? selectedSkill.scope : undefined,
+      expectedSkillKey: selectedSkill && !isTeamSkill ? selectedSkill.key : undefined,
+      minimumSkillVersion: isTeamSkill ? teamConfig?.minimumSkillVersion : undefined,
+      expectedSkillSource: isTeamSkill && capabilities?.team?.nativeUpdates ? capabilities.team.packages[0]?.source : undefined,
+      expectedTeamVersion: isTeamSkill ? teamVersion : undefined,
+      expectedSkillHash: isTeamSkill ? selectedSkill?.packageHash : undefined };
     // An HTTP failure may arrive after the turn has already been recorded.
     async function findSubmission(requestId: string) {
       const chat = await api('/chats/' + targetId, undefined, AbortSignal.timeout(syncReadTimeout));
@@ -1887,7 +1896,7 @@
       const shown = view === 'setup' || (welcome && view === 'chat');
       motion.update({
         welcome: shown, home: shown && !drawer && !popover && !minimized,
-        mini: minimized, status: miniState, skill: skills.find(item => item.name === preview) || selectedSkill || null,
+        mini: minimized, status: miniState, skill: skills.find(item => item.key === preview || item.name === preview) || selectedSkill || null,
       });
     });
     return () => motion.destroy();
@@ -1933,14 +1942,16 @@
 
   async function favorite(e: MouseEvent) {
     const button = e.currentTarget as HTMLButtonElement;
-    const name = button.dataset.like!;
+    const key = button.dataset.like!;
+    const item = skills.find(s => s.key === key || s.name === key) || { name: key, key, scope: 'other' };
     const list = button.closest<HTMLElement>('#popover-list, #page-list');
     const before = list && !matchMedia('(prefers-reduced-motion: reduce)').matches ? skillLayout(list) : null;
-    const adding = !favorites.includes(name);
-    favorites = adding ? [...favorites,name] : favorites.filter(id => id !== name);
+    const prevLen = favorites.length;
+    favorites = toggleSkillFavorite(item, favorites, accountScope);
+    const adding = favorites.length > prevLen;
     sendNative({type:'save-favorites', names:[...favorites]});
     await tick();
-    const heart = list ? list.querySelector<HTMLButtonElement>('[data-like="' + CSS.escape(name) + '"]') : button;
+    const heart = list ? list.querySelector<HTMLButtonElement>('[data-like="' + CSS.escape(key) + '"]') : button;
     heart?.classList.toggle('is-burst', adding);
     if (e.detail === 0) (heart || list?.querySelector<HTMLElement>('[data-toggle-other]') || searchInput)?.focus();
     if (!list || !before) return;
@@ -2291,8 +2302,8 @@
   {/if}
   <div id="view-chat" class="vd-body" class:vd-hidden={view !== 'chat'} inert={drawer}>
     <div id="messages-area" class="vd-messages vd-scroll" role="log" aria-label="对话" bind:this={messagesElement} onscroll={trackScroll}>
-      <DoubaoWelcome visible={welcome} bind:canvas={welcomeCanvas} {skills} {skill} {favorites} {favorite} {choose} preview={previewSkill} {expand}
-        showSkills={!!teamConfig} suggest={(text: string) => promptInput?.suggest(text)} disabled={!draft || sending} />
+      <DoubaoWelcome visible={welcome} bind:canvas={welcomeCanvas} {skills} {skill} selectedKey={draft?.skillKey || ''} {accountScope} {favorites} {favorite} {choose} preview={previewSkill} {expand}
+        showSkills={!!teamConfig || hasSkills} suggest={(text: string) => promptInput?.suggest(text)} disabled={!draft || sending} />
       {#if !welcome}
         <div class="vd-turns" use:watchMessages>
           <DoubaoMessages {messages} answers={draft?.answers} rejected={draft?.rejected}
@@ -2329,6 +2340,12 @@
           {/if}
         </div>
       {/if}
+      {#if skillInvalid && inputDraft}
+        <div class="vd-notice" role="status">
+          <span>已选技能「{skill}」当前不可用，请重新选择或移除，已输入内容已保留。</span>
+          <button type="button" class="vd-target-confirm" onclick={() => { if (draft) { draft.skill = ''; delete draft.skillKey; delete draft.skillOffset; } }}>移除技能</button>
+        </div>
+      {/if}
       <div class="vd-composer">
         <DoubaoEditor bind:this={promptInput} {hasSkills} draft={inputDraft} selected={selectedSkill} {submit} {slash} {picker} {dismiss} disabled={!inputDraft || sending || draft?.historyOnly} />
         {#if inputDraft?.attachments.length}
@@ -2347,7 +2364,7 @@
           <input hidden type="file" multiple bind:this={attachmentInput} onchange={addFiles} />
           <button id="attach-btn" type="button" title="添加附件" aria-label="添加附件" class="vd-tool-icon" disabled={!inputDraft || addingFiles || sending || draft?.historyOnly}
             onclick={() => { popover=null; attachmentInput?.click(); }}>{@html icon('attach')}</button>
-          {#if teamConfig}
+          {#if teamConfig || hasSkills}
             <button id="composer-skill-btn" type="button" title={hasSkills ? '选择技能 (/)' : '全部技能'} class="vd-skill-trigger"
               class:is-active={popover==='skills'} disabled={!inputDraft || sending || draft?.historyOnly} onclick={() => hasSkills ? togglePopover('skills') : expand()}>
               {@html icon('skill')}<span>技能</span>{#if hasSkills}<span class="vd-kbd-hint">/</span>{/if}
@@ -2386,7 +2403,7 @@
             <input id="popover-search" type="text" class="vd-search-input" bind:this={searchInput} bind:value={query}
               onkeydown={e => picker?.keydown(e)} placeholder="搜索技能名称、作者、简介或 /命令…" />
           </div>
-          <DoubaoSkillList bind:this={picker} {skills} {skill} {favorites} {favorite} {choose} {query} compact bind:otherExpanded notice={teamStatusMessage} />
+          <DoubaoSkillList bind:this={picker} {skills} {skill} selectedKey={draft?.skillKey || ''} {accountScope} hasTeamConfig={!!teamConfig} {favorites} {favorite} {choose} {query} compact bind:otherExpanded notice={teamStatusMessage} />
         </div>
       {:else if popover === 'run'}
         <DoubaoRun models={capabilities?.models || []} {model} {changeModel} bind:effort {effortLabels}
@@ -2425,23 +2442,25 @@
         <div class="vd-page-heading">
           <div style="display:flex;align-items:baseline;gap:9px">
             <h2 tabindex="-1" bind:this={viewHeading}>全部技能</h2>
-            {#if !showTeamGuide}<span id="skills-count-badge" class="vd-count-badge">{skills.filter(s => s.ready).length} 个可用</span>{/if}
+            {#if hasSkills || !showTeamGuide}<span id="skills-count-badge" class="vd-count-badge">{skills.filter(s => s.ready).length} 个可用</span>{/if}
           </div>
           <div class="vd-header-actions">
-            {#if !showTeamGuide}{@render refresh('page','技能列表')}{/if}
+            {#if hasSkills || !showTeamGuide}{@render refresh('page','技能列表')}{/if}
             <button id="page-close-btn" type="button" class="vd-icon-btn" title="返回对话" aria-label="返回对话" onclick={() => showView('chat')}>{@html icon('close')}</button>
           </div>
         </div>
-        {#if !showTeamGuide}
+        {#if hasSkills || !showTeamGuide}
           <input id="page-search" type="text" class="vd-search-input" placeholder="搜索技能名称、作者、简介或 /命令…" bind:this={searchInput} bind:value={query} />
-          <div class="vd-segments" role="group" aria-label="筛选技能">
-            {#each [['all','全部'],['curated','仅精选'],['community','设计师贡献']] as [key,label]}
-              <button type="button" data-tier={key} class:is-active={tier===key} aria-pressed={tier===key} onclick={() => tier=key}>{label}</button>
-            {/each}
-          </div>
+          {#if hasTeamSkills}
+            <div class="vd-segments" role="group" aria-label="筛选技能">
+              {#each [['all','全部'],['curated','仅精选'],['community','设计师贡献']] as [key,label]}
+                <button type="button" data-tier={key} class:is-active={tier===key} aria-pressed={tier===key} onclick={() => tier=key}>{label}</button>
+              {/each}
+            </div>
+          {/if}
         {/if}
       </div>
-      {#if showTeamGuide}
+      {#if showTeamGuide && !hasSkills}
         {@const syncing = !!skillSyncRequest}
         {@const manualSync = canSyncTeam(capabilities)}
         <div class="vd-team-guide vd-scroll">
@@ -2472,7 +2491,20 @@
           {/if}
         </div>
       {:else}
-        <DoubaoSkillList {skills} {skill} {favorites} {favorite} {choose} {query} {tier} bind:otherExpanded notice={teamStatusMessage} />
+        {#if showTeamGuide}
+          {@const syncing = !!skillSyncRequest}
+          {@const manualSync = canSyncTeam(capabilities)}
+          <div class="vd-empty is-inline" style="margin:0 16px 8px;text-align:left">
+            <span>{teamStatusMessage || '团队技能尚未就绪，可先使用下方其他技能。'}</span>
+            {#if manualSync}
+              <button type="button" class="vd-action is-compact is-signal" style="margin-top:8px" disabled={refreshBusy || refreshing || updating}
+                aria-busy={syncing} onclick={syncTeamAfterInstall}>
+                {@html icon('refresh', 14)}{syncing ? '正在同步技能…' : skillSyncError ? '重新同步' : team.issue === 'disabled' ? '已启用，同步技能' : '已安装，同步技能'}
+              </button>
+            {/if}
+          </div>
+        {/if}
+        <DoubaoSkillList {skills} {skill} selectedKey={draft?.skillKey || ''} {accountScope} hasTeamConfig={!!teamConfig} {favorites} {favorite} {choose} {query} {tier} bind:otherExpanded notice={showTeamGuide ? '' : teamStatusMessage} />
         <div class="vd-skills-foot">
           <span>{team?.packages?.[0]?.source === 'preview' ? '仅限开发环境' : '技能由豆包工作同步'}{team?.nativeUpdates && teamVersion ? ' · ' + teamVersion : ''}</span>
           {#if team?.status === 'missing' && teamConfig && !teamConfig.enterpriseOnly && !knowledge}

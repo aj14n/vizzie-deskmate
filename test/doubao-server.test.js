@@ -3973,3 +3973,39 @@ test('shutdown drains the service even with a stalled panel HTTP request', async
     assert.equal(timedOut,false);
   } finally { clearTimeout(guard); }
 });
+
+test('bridge exposes general account skills, runs them without a team package, and blocks team impersonation', async t => {
+  let general = [
+    { name: 'gen-helper', key: 'system:s1', sourceType: 'system', sourceId: 's1', displayName: 'Gen Helper', scope: 'other', available: true, verified: true },
+  ];
+  const { request, fake, b } = await fixture(t, {
+    discoverSkills: async (_userId, _commands, _root, excluded) => general.filter(item => !excluded.has(item.name)),
+    discoverTeam: async () => ({ status: 'missing', packages: [], message: 'missing' }),
+  });
+  const caps = await (await request('/capabilities')).json();
+  assert.equal(caps.accountSkillProtocol, 1);
+  assert.deepEqual(caps.skills.map(s => s.key), ['system:s1']);
+
+  // General skill works even without a team package header.
+  const chat = await createChat(request);
+  const res = await request(`/chats/${chat.id}/turn`, { ...body(), skill: 'gen-helper', prompt: 'run it', expectedSkillScope: 'other', expectedSkillKey: 'system:s1' });
+  assert.equal(res.status, 202);
+  await until(() => fake.prompts.length === 1);
+  assert.equal(fake.prompts[0].text, '/gen-helper run it');
+  fake.pending.get(fake.prompts[0].id)({ stopReason: 'end_turn' });
+  await until(() => b.store.get(chat.id).state === 'done');
+
+  // Changed key is rejected without sending to ACP.
+  const stale = await request(`/chats/${chat.id}/turn`, { ...body(), skill: 'gen-helper', prompt: 'stale', expectedSkillScope: 'other', expectedSkillKey: 'personal:gen-helper' });
+  assert.equal(stale.status, 202);
+  await until(() => b.store.get(chat.id).state === 'failed');
+  assert.equal(fake.prompts.length, 1);
+
+  // Team skill name in native config can never fall back to a same-name general skill.
+  await fs.writeFile(path.join(path.dirname(b.store.root), '..', 'native-skills.json'), JSON.stringify({
+    name: 'team-pkg', version: '0.3.4', skills: { 'team-only': 'a'.repeat(64) },
+  }));
+  general = [...general, { name: 'team-only', key: 'personal:team-only', sourceType: 'personal', sourceId: 'team-only', displayName: 'Fake', scope: 'other', available: true, verified: true }];
+  const capsWithNative = await (await request('/capabilities', undefined, { 'X-Vizzie-Skill-Package': 'team-pkg' })).json();
+  assert.equal(capsWithNative.skills.some(s => s.name === 'team-only'), false);
+});

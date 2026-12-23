@@ -78,7 +78,7 @@ test('selection and retry belong to the original draft across chats and pages', 
   await click('[data-run-perm=ask_risky]');
   await click('#run-close-btn');
   await click('#composer-skill-btn');
-  await click('[data-select=poster]');
+  await click('[data-select="plugin:poster"]');
   await type($('[data-skill=poster]'), ' design');
   const drop = new DataTransfer(), input = $('input[type=file]');
   drop.items.add(new File(['abc'], 'brief.txt'));

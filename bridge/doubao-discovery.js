@@ -161,6 +161,89 @@ async function discoverLegacyPlugins(directory, commands, packageName) {
   return installed;
 }
 
+export async function discoverAccountSkills(userId, commands = [], root = doubaoDataRoot(), excludedNames = new Set()) {
+  if (!/^\d+$/.test(userId)) throw Error('豆包账号标识无效。');
+  const excluded = excludedNames instanceof Set ? excludedNames : new Set(excludedNames || []);
+  const canonicalRoot = await fs.realpath(root).catch(() => null);
+  if (!canonicalRoot) return [];
+  const workspace = path.join(root, 'agent_mode', userId, 'workspace');
+  const installs = await enterpriseInstalls(root, workspace).catch(error => {
+    if (accessDenied(error)) throw error;
+    return [];
+  });
+  const validName = name => typeof name === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(name);
+  const sourceMap = { SYSTEM: 'system', STORE: 'store', ENTERPRISE: 'enterprise' };
+  const nonReadyNames = new Set();
+  const readyRecords = new Map();
+  for (const record of installs) {
+    const name = record?.name;
+    if (!validName(name)) continue;
+    if (record.status !== 'READY') {
+      nonReadyNames.add(name);
+      continue;
+    }
+    if (excluded.has(name) || readyRecords.has(name)) continue;
+    const sourceType = sourceMap[record.skill_source_type];
+    if (!sourceType) continue;
+    readyRecords.set(name, {
+      name,
+      sourceType,
+      sourceId: typeof record.id === 'string' && record.id.trim() ? record.id.trim() : name,
+      order: Number.isFinite(Number(record.order)) ? Number(record.order) : 99999,
+      directory: path.join(workspace, '.skills', name),
+    });
+  }
+  const candidates = [...readyRecords.values()];
+  const userSkillsDir = path.join(workspace, '.user_skills');
+  for (const entry of await fs.readdir(userSkillsDir, { withFileTypes: true }).catch(() => [])) {
+    if (!entry.isDirectory() || !validName(entry.name)) continue;
+    if (excluded.has(entry.name) || nonReadyNames.has(entry.name) || readyRecords.has(entry.name)) continue;
+    candidates.push({
+      name: entry.name,
+      sourceType: 'personal',
+      sourceId: entry.name,
+      order: 100000,
+      directory: path.join(userSkillsDir, entry.name),
+    });
+  }
+  const canonicalPrefix = canonicalRoot.endsWith(path.sep) ? canonicalRoot : canonicalRoot + path.sep;
+  const resolved = await Promise.all(candidates.map(async candidate => {
+    try {
+      const realDir = await fs.realpath(candidate.directory);
+      if (realDir !== canonicalRoot && !realDir.startsWith(canonicalPrefix)) return null;
+      const stat = await fs.lstat(realDir);
+      if (!stat.isDirectory()) return null;
+      const file = path.join(realDir, 'SKILL.md');
+      const realFile = await fs.realpath(file);
+      if (!realFile.startsWith(realDir + path.sep)) return null;
+      const fileStat = await fs.lstat(realFile);
+      if (!fileStat.isFile() || fileStat.size > 2 * 1024 * 1024) return null;
+      const text = await fs.readFile(realFile, 'utf8');
+      const command = commands.find(c => c?.name === candidate.name);
+      const visuals = await skillVisuals(realDir, candidate.name, text, command, 'other');
+      return {
+        order: candidate.order,
+        item: {
+          name: candidate.name,
+          key: `${candidate.sourceType}:${candidate.sourceId}`,
+          sourceType: candidate.sourceType,
+          sourceId: candidate.sourceId,
+          ...visuals,
+          scope: 'other',
+          available: true,
+          verified: true,
+        },
+      };
+    } catch {
+      return null;
+    }
+  }));
+  return resolved
+    .filter(Boolean)
+    .sort((a, b) => a.order - b.order || a.item.displayName.localeCompare(b.item.displayName) || a.item.name.localeCompare(b.item.name))
+    .map(entry => entry.item);
+}
+
 export async function discoverTeamPackage(userId, commands, root = doubaoDataRoot(), packageName, nativeCatalog, previewRoot) {
   if (!packageName) return { status: 'unconfigured', packages: [], message: '' };
   if (!/^\d+$/.test(userId)) throw Error('豆包账号标识无效。');

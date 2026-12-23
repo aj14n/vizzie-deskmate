@@ -4,7 +4,7 @@ import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { discoverTeamPackage } from '../bridge/doubao-discovery.js';
+import { discoverAccountSkills, discoverTeamPackage } from '../bridge/doubao-discovery.js';
 
 test('team discovery requires compatible metadata, a live command and matching loaded resources',async t=>{
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'vd-team-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
@@ -229,4 +229,41 @@ test('a local snapshot is explicit, isolated and does not supply enterprise file
   assert.equal((await discover(dir)).status,'version_mismatch');
   await fs.rm(active);
   assert.equal((await discover(dir)).status,'missing');
+});
+
+test('discoverAccountSkills lists enabled system, store, enterprise, and personal skills while excluding disabled and team names', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-account-skills-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const workspace = path.join(root, 'agent_mode/123/workspace');
+  const writeSkill = async (dir, name, text) => {
+    await fs.mkdir(path.join(dir, name), { recursive: true });
+    await fs.writeFile(path.join(dir, name, 'SKILL.md'), text);
+  };
+  await writeSkill(path.join(workspace, '.skills'), 'sys-tool', '---\nname: sys-tool\ndescription: System helper\n---\n');
+  await writeSkill(path.join(workspace, '.skills'), 'store-tool', '---\nname: store-tool\ndescription: Store helper\n---\n');
+  await writeSkill(path.join(workspace, '.skills'), 'ent-tool', '---\nname: ent-tool\ndescription: Enterprise helper\nmetadata:\n  display_name: Ent Tool\n---\n');
+  await writeSkill(path.join(workspace, '.skills'), 'off-tool', '---\nname: off-tool\ndescription: Disabled helper\n---\n');
+  await writeSkill(path.join(workspace, '.skills'), 'team-only', '---\nname: team-only\ndescription: Should be excluded\n---\n');
+  await writeSkill(path.join(workspace, '.user_skills'), 'my-skill', '---\nname: my-skill\ndescription: Personal helper\n---\n');
+  await writeSkill(path.join(workspace, '.user_skills'), 'team-only', '---\nname: team-only\ndescription: Impostor personal copy\n---\n');
+  await writeSkill(path.join(workspace, '.user_skills'), 'off-tool', '---\nname: off-tool\ndescription: Disabled shadow copy\n---\n');
+  await fs.mkdir(path.join(workspace, '.user_skills/broken-skill'), { recursive: true });
+  await recordInstall(root, workspace, [
+    { name: 'sys-tool', id: 's1', skill_source_type: 'SYSTEM', status: 'READY', order: 2 },
+    { name: 'store-tool', id: 'st1', skill_source_type: 'STORE', status: 'READY', order: 3 },
+    { name: 'ent-tool', id: 'e1', skill_source_type: 'ENTERPRISE', status: 'READY', order: 1 },
+    { name: 'off-tool', id: 'o1', skill_source_type: 'ENTERPRISE', status: 'DISABLED', order: 0 },
+    { name: 'team-only', id: 't1', skill_source_type: 'ENTERPRISE', status: 'READY', order: 0 },
+  ]);
+  const found = await discoverAccountSkills('123', [{ name: 'my-skill' }], root, new Set(['team-only']));
+  assert.deepEqual(
+    found.map(item => [item.name, item.key, item.sourceType, item.scope, item.available, item.verified]),
+    [
+      ['ent-tool', 'enterprise:e1', 'enterprise', 'other', true, true],
+      ['sys-tool', 'system:s1', 'system', 'other', true, true],
+      ['store-tool', 'store:st1', 'store', 'other', true, true],
+      ['my-skill', 'personal:my-skill', 'personal', 'other', true, true],
+    ]
+  );
+  assert.equal(found[0].displayName, 'Ent Tool');
 });

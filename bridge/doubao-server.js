@@ -11,7 +11,7 @@ import { historyRecovery } from './doubao-history.js';
 import { DoubaoStore, validId, historyOnlyError, onlyRejectedPrompts } from './doubao-store.js';
 import { deliverySummary, invalidateDelivery, deliveryWrite, selectDelivery, trackDelivery } from './doubao-delivery.js';
 import { previewDirectory, syncNativeConfig } from './doubao-native-release.js';
-import { account, discoverTeamPackage, nativeSessionForWorkspace } from './doubao-discovery.js';
+import { account, discoverAccountSkills, discoverTeamPackage, nativeSessionForWorkspace } from './doubao-discovery.js';
 import { figmaContext, handleMcp } from './doubao-mcp.js';
 import { mcpConfigFile } from './doubao-mcp-connection.js';
 import { VERSION } from './doubao-version.js';
@@ -245,7 +245,7 @@ export async function createDoubaoBridge(options) {
   }
 }
 
-async function initializeBridge(server, { root, retryStartup = false, binary='doubao', port=4322, acpFactory=options=>new DoubaoACP(options), models, identity, discoverTeam=discoverTeamPackage, teamPackageOptions, eventLimit=40000, prewarm=true, prewarmTtlMs=60000, historyDelays,
+async function initializeBridge(server, { root, retryStartup = false, binary='doubao', port=4322, acpFactory=options=>new DoubaoACP(options), models, identity, discoverTeam=discoverTeamPackage, discoverSkills=discoverAccountSkills, teamPackageOptions, eventLimit=40000, prewarm=true, prewarmTtlMs=60000, historyDelays,
   promptIdleTimeoutMs = 5 * 60_000, toolIdleTimeoutMs = 15 * 60_000, cancelGraceMs = 8_000, canvasReconnectMs = 8_000, heartbeatMs = 20_000 }={}) {
   for (const timeout of [promptIdleTimeoutMs, toolIdleTimeoutMs, cancelGraceMs, canvasReconnectMs, heartbeatMs]) {
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2 ** 31 - 1) throw Error('豆包任务的等待时间配置无效。');
@@ -644,19 +644,32 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
   async function capabilities(skillPackage, refresh = false) {
     let team = { status: 'unconfigured', packages: [], message: '' };
     let managed = false;
+    let skills = [];
+    let accountReady = true;
     try {
       if (!healthy) await recoverDiscovery(refresh);
       else if (refresh) await refreshDiscovery();
+      await checkAccount();
       if (skillPackage) {
-        await checkAccount();
         ({ team, managed } = await teamCatalog(skillPackage));
       }
     } catch (error) {
-      if (!skillPackage || error.accountIssue !== 'account_unavailable') throw error;
-      team = { status: 'unavailable', packages: [], issue: 'account_unavailable', message: error.message };
+      if (error.accountIssue !== 'account_unavailable') throw error;
+      accountReady = false;
+      if (skillPackage) {
+        team = { status: 'unavailable', packages: [], issue: 'account_unavailable', message: error.message };
+      }
+    }
+    if (healthy && accountReady) {
+      const native = await nativeCatalog().catch(() => null);
+      const excludedNames = new Set([
+        ...Object.keys(native?.skills ?? {}),
+        ...(team.packages || []).flatMap(pkg => (pkg?.skills || []).map(skill => skill.name)),
+      ]);
+      skills = await discoverSkills(userId, commands.get(discovery.sessionId) || [], undefined, excludedNames).catch(() => []);
     }
     const permissionOptions = nativePermissionOption()?.options || [];
-    return { version: VERSION, accountScope:createHash('sha256').update(token).update(userId).digest('hex').slice(0,24), detachedSelection:true, connected: healthy, models: catalog, preferred, permissionOptions, releaseManifestProtocol: 1, teamSkillProtocol: 1, teamConfigProtocol: 1, team,
+    return { version: VERSION, accountScope:createHash('sha256').update(token).update(userId).digest('hex').slice(0,24), detachedSelection:true, connected: healthy, models: catalog, preferred, permissionOptions, releaseManifestProtocol: 1, teamSkillProtocol: 1, teamConfigProtocol: 1, accountSkillProtocol: 1, skills, team,
       ...(team.nativeUpdates && !previewRoot ? { teamSyncProtocol: 1, passiveTeamSync:true } : {}),
       ...(managed && !team.issue ? { teamUpdateProtocol: 1, teamUpdate: knowledge.status() } : {}),
       canvas: { protocol: CANVAS_PROTOCOL, backgroundWrites: false, message: '关闭 Figma 插件后画布工具尚不可用。' } };
@@ -1269,11 +1282,44 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
       const pasted = typed && Object.hasOwn(catalogEntry?.skills ?? {}, typed);
       const requested = pasted ? { ...body, skill:typed } : body;
       const teamName = pasted ? catalogEntry.name : skillPackage;
-      let selectionSource;
-      if(requested.skill){
-        const { managed, pkg, selected } = await resolveTurnSkill(teamName, requested);
-        selectionSource={source:pkg.source,snapshot:pkg.snapshot,version:pkg.version,hash:selected.packageHash};
-        if (managed) await bindTeamWorkspace(chatWorkspace, await knowledge.installed(), knowledge.paths);
+      let selectionSource, generalSelection;
+      if (requested.skill) {
+        const native = await nativeCatalog();
+        const explicitTeam = pasted || requested.expectedSkillScope === 'plugin' || Boolean(requested.expectedTeamVersion || requested.expectedSkillHash);
+        const explicitGeneral = requested.expectedSkillScope === 'other';
+        const isNativeSkill = Boolean(native?.skills && Object.hasOwn(native.skills, requested.skill));
+        let handledAsTeam = false;
+        const excludedNames = new Set(Object.keys(native?.skills ?? {}));
+        if (explicitTeam || isNativeSkill) {
+          const { managed, pkg, selected } = await resolveTurnSkill(teamName, requested);
+          selectionSource={source:pkg.source,snapshot:pkg.snapshot,version:pkg.version,hash:selected.packageHash};
+          if (managed) await bindTeamWorkspace(chatWorkspace, await knowledge.installed(), knowledge.paths);
+          handledAsTeam = true;
+        } else if (skillPackage) {
+          const { team, managed } = await teamCatalog(skillPackage);
+          for (const pkg of team.packages || []) {
+            for (const item of pkg?.skills || []) excludedNames.add(item.name);
+          }
+          const inTeam = excludedNames.has(requested.skill);
+          if (inTeam && explicitGeneral) throw Error('所选团队技能暂不可用，请刷新后重试。');
+          if (inTeam || !explicitGeneral) {
+            if (inTeam) {
+              const { managed: teamManaged, pkg, selected } = await resolveTurnSkill(skillPackage, requested);
+              selectionSource={source:pkg.source,snapshot:pkg.snapshot,version:pkg.version,hash:selected.packageHash};
+              if (teamManaged || managed) await bindTeamWorkspace(chatWorkspace, await knowledge.installed(), knowledge.paths);
+              handledAsTeam = true;
+            }
+          }
+        }
+        if (!handledAsTeam) {
+          if (excludedNames.has(requested.skill)) throw Error('所选团队技能暂不可用，请刷新后重试。');
+          const generalSkills = await discoverSkills(userId, commands.get(discovery.sessionId) || [], undefined, excludedNames);
+          const match = generalSkills.find(item => item.name === requested.skill && item.available && item.verified);
+          if (!match || (requested.expectedSkillKey && match.key !== requested.expectedSkillKey)) {
+            throw Error('所选技能已变化或已停用，请刷新后重新选择。');
+          }
+          generalSelection = { key: match.key, excludedNames };
+        }
       }
       checkCancelled();
       const waitingSince=performance.now();
@@ -1303,6 +1349,13 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
         if (pkg.source !== selectionSource.source || pkg.snapshot !== selectionSource.snapshot ||
             pkg.version !== selectionSource.version || selected.packageHash !== selectionSource.hash) {
           throw Error('所选技能已更新，请刷新后重新发送。');
+        }
+        checkCancelled();
+      } else if (generalSelection) {
+        const generalSkills = await discoverSkills(userId, commands.get(discovery.sessionId) || [], undefined, generalSelection.excludedNames);
+        const match = generalSkills.find(item => item.name === requested.skill && item.available && item.verified);
+        if (!match || match.key !== generalSelection.key) {
+          throw Error('所选技能已变化或已停用，请刷新后重新选择。');
         }
         checkCancelled();
       }
@@ -1651,6 +1704,8 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
           ...(body.skill && body.skillOffset ? {skillOffset:body.skillOffset}:{}),
           ...(body.retryOf ? {retryOf:body.retryOf}:{}),
           ...(body.expectedSkillSource?{expectedSkillSource:body.expectedSkillSource}:{}),
+          ...(body.expectedSkillScope?{expectedSkillScope:body.expectedSkillScope}:{}),
+          ...(body.expectedSkillKey?{expectedSkillKey:body.expectedSkillKey}:{}),
           expectedTeamVersion:body.expectedTeamVersion||'',...(body.expectedSkillHash?{expectedSkillHash:body.expectedSkillHash}:{}),
           ...(body.skill && body.minimumSkillVersion ? { minimumSkillVersion: body.minimumSkillVersion } : {}),
           ...(body.skill&&skillPackage?{skillPackage}:{}),
@@ -1660,7 +1715,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
         if(body.retryOf !== undefined && (!validId(body.retryOf) || chat.requests[body.retryOf]?.state !== 'failed')) {
           return send(400,{error:'找不到要重新发送的原稿。'});
         }
-        if(body.skill&&!skillPackage)return send(400,{error:'当前面板未配置团队技能。'});
+        if(body.skill && !skillPackage && (body.expectedSkillScope === 'plugin' || body.expectedTeamVersion || body.expectedSkillHash))return send(400,{error:'当前面板未配置团队技能。'});
         if(activeStates.has(chat.state))return send(409,{error:'上一条任务还在进行，结束后即可发送。'});
         if(!store.hasCapacity(chat,8))return send(409,{error:quotaError});
         if(foreground().length>=4)return send(429,{error:'已有 4 个任务在运行，等一个结束后再发送。'});

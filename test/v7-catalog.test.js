@@ -7,7 +7,7 @@ import JSZip from 'jszip';
 import { discoverTeamPackage } from '../bridge/doubao-discovery.js';
 import { discoverManagedTeam, teamPackageManager, teamPaths } from '../bridge/doubao-team-package.js';
 import { skillVisuals } from '../bridge/doubao-skill-visuals.js';
-import { panelSkills, featuredSkills } from '../src/v7-catalog.js';
+import { panelSkills, featuredSkills, isSkillFavorited, toggleSkillFavorite } from '../src/v7-catalog.js';
 
 test('quick start shows examples until there are visible, usable plugin skills', () => {
   const item = { scope: 'plugin', ready: true, order: 5 };
@@ -148,4 +148,32 @@ test('unsafe, missing and broken resources independently fall back without chang
   for (const relative of ['../../other.png','vd/link/other.png','file:///other.png','/other.png','vd/./artwork.png','vd/icon.svg']) {
     assert.equal((await read(header.replace('vd/artwork.png',relative))).artwork, '');
   }
+});
+
+test('scoped favorites isolate accounts and sources while preserving legacy team favorites', () => {
+  const [team, personal, system] = panelSkills([
+    { name: 'alpha', scope: 'plugin', ready: true },
+    { name: 'beta', scope: 'other', sourceType: 'personal', sourceId: 'beta', ready: true },
+    { name: 'gamma', scope: 'other', sourceType: 'system', sourceId: 'sys-1', ready: true },
+  ]);
+  assert.equal(team.sourceLabel, '');
+  assert.equal(personal.sourceLabel, '个人');
+  assert.equal(system.sourceLabel, '系统');
+
+  // Legacy bare-name entries match team skills only, never general skills.
+  const legacy = ['alpha', 'beta'];
+  assert.equal(isSkillFavorited(team, legacy, 'acc-1'), true);
+  assert.equal(isSkillFavorited(personal, legacy, 'acc-1'), false);
+
+  // Scoped favorites do not leak across accounts.
+  const afterAdd = toggleSkillFavorite(personal, [], 'acc-1');
+  assert.equal(isSkillFavorited(personal, afterAdd, 'acc-1'), true);
+  assert.equal(isSkillFavorited(personal, afterAdd, 'acc-2'), false);
+  assert.deepEqual(featuredSkills([personal, system], afterAdd, 'acc-1'), [personal]);
+  assert.deepEqual(featuredSkills([personal, system], afterAdd, 'acc-2'), []);
+
+  // Toggling off a legacy team favorite removes both bare and scoped entries.
+  const afterRemoveTeam = toggleSkillFavorite(team, legacy, 'acc-1');
+  assert.equal(isSkillFavorited(team, afterRemoveTeam, 'acc-1'), false);
+  assert.deepEqual(afterRemoveTeam, ['beta']);
 });
