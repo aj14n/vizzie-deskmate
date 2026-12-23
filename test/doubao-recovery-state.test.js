@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { deriveRecoveryState } from '../src/doubao-recovery-state.js';
+import { classifyCanvasProtocol, deriveRecoveryState } from '../src/doubao-recovery-state.js';
 import { updateFeedback, updateIssue } from '../src/components/connector-update-feedback.js';
 
 const base = (overrides = {}) => ({
@@ -152,4 +152,85 @@ test('updateIssue trusts structured issue codes and falls back to local_problem 
   assert.equal(updateIssue({ issue: 'unknown', error: '403 access denied' }), 'local_problem');
   assert.equal(updateFeedback({ issue: 'disk_full', missingBytes: 1048577 }, () => true).action, 'storage');
   assert.equal(updateFeedback({ issue: 'disk_full' }, () => false).action, 'retry');
+});
+
+test('classifyCanvasProtocol separates match, legacy, ahead, and unknown values', () => {
+  assert.equal(classifyCanvasProtocol(6, 6), 'match');
+  assert.equal(classifyCanvasProtocol(5, 6), 'legacy');
+  assert.equal(classifyCanvasProtocol(7, 6), 'ahead');
+  for (const value of [undefined, null, 0, 4, '5', NaN]) {
+    assert.equal(classifyCanvasProtocol(value, 6), 'unknown');
+  }
+  assert.equal(classifyCanvasProtocol(6, 0), 'unknown');
+});
+
+test('unknown canvas protocol blocks automatic installation while keeping inline recovery', () => {
+  const state = deriveRecoveryState(base({
+    connection: 'incompatible',
+    synchronization: 'syncing',
+    connectorProtocol: 'unknown',
+  }));
+  assert.equal(state.unknownProtocol, true);
+  assert.equal(state.upgradeRequired, false);
+  assert.equal(state.autoEnabled, false);
+  assert.equal(state.canAutoUpdate, false);
+  assert.equal(state.inlineRecovery, true);
+  assert.equal(state.stage, 'incompatible');
+  assert.equal(state.connectionLabel, '版本不兼容');
+});
+
+test('legacy protocol with unknown updater and recovery timeout blocks automatic upgrade and exposes fallback', () => {
+  const state = deriveRecoveryState(base({
+    connection: 'incompatible',
+    synchronization: 'syncing',
+    connectorProtocol: 'legacy',
+    updater: 'unknown',
+    recoveryNeeded: true,
+  }));
+  assert.equal(state.upgradeRequired, true);
+  assert.equal(state.upgradeBlocked, true);
+  assert.equal(state.upgradingToConnect, false);
+  assert.equal(state.canAutoUpdate, false);
+  assert.equal(state.assistantFallback, true);
+});
+
+test('done update stops verifying after target version is reached or account/auth is blocked', () => {
+  const reached = deriveRecoveryState(base({
+    connection: 'reconnecting',
+    installed: { connector: '0.2.26', manifest: true },
+    connectorUpdate: { phase: 'done', version: '0.2.26' },
+  }));
+  assert.equal(reached.verifyingUpdate, false);
+  assert.equal(reached.switching, false);
+
+  const account = deriveRecoveryState(base({
+    connection: 'offline',
+    linkIssue: 'account',
+    installed: { connector: '0.2.25', manifest: true },
+    connectorUpdate: { phase: 'done', version: '0.2.26' },
+  }));
+  assert.equal(account.verifyingUpdate, false);
+  assert.equal(account.switching, false);
+  assert.equal(account.connectionLabel, '账号已切换');
+  assert.equal(account.topoLabel, '豆包账号已切换');
+
+  const auth = deriveRecoveryState(base({
+    connection: 'offline',
+    linkIssue: 'authorization',
+    installed: { connector: '0.2.25', manifest: true },
+    connectorUpdate: { phase: 'done', version: '0.2.26' },
+  }));
+  assert.equal(auth.verifyingUpdate, false);
+  assert.equal(auth.switching, false);
+  assert.equal(auth.connectionLabel, '等待授权');
+  assert.equal(auth.topoLabel, '连接授权已失效');
+
+  const offline = deriveRecoveryState(base({
+    connection: 'reconnecting',
+    linkIssue: 'connector',
+    installed: { connector: '0.2.25', manifest: true },
+    connectorUpdate: { phase: 'done', version: '0.2.26' },
+  }));
+  assert.equal(offline.verifyingUpdate, true);
+  assert.equal(offline.switching, true);
 });

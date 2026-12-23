@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { updateFeedback, updateIssue } from '../src/components/connector-update-feedback.js';
-import { deriveRecoveryState } from '../src/doubao-recovery-state.js';
+import { classifyCanvasProtocol, deriveRecoveryState } from '../src/doubao-recovery-state.js';
 import { hasNewerRelease, parseConnectorCatalog, retryableConnectorFailure } from '../src/doubao-updates.js';
 import { readUpdateInteractions, stopUpdateTask } from '../src/doubao-update-interactions.js';
 import { hasUpdateDestination } from '../src/doubao-update-help.js';
@@ -62,7 +62,7 @@ function view(overrides = {}) {
   compiled.runInContext(context);
   Object.assign(context, {
     MAX_ASSET_BYTES, MAX_INPUT_BYTES, isActiveTaskState, doubaoReplies, panelSkills, ...session, sessions,
-    updateFeedback, updateIssue, deriveRecoveryState, hasUpdateDestination, retryableConnectorFailure, hasNewerRelease,
+    updateFeedback, updateIssue, classifyCanvasProtocol, deriveRecoveryState, hasUpdateDestination, retryableConnectorFailure, hasNewerRelease,
     parseConnectorCatalog, createSetup, setupChallenge, validSetup, AbortSignal, AbortController, setTimeout, clearTimeout,
     window: new EventTarget(), WebSocket: { OPEN: 1 }, token: 'local', executorProtocol: 4,
     connection: 'online', synchronization: 'synced', minimized: true, chatId: 'A',

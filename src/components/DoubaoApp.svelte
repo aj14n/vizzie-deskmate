@@ -24,7 +24,7 @@
   import DoubaoSetup from './DoubaoSetup.svelte';
   import { claimSetup, createSetup, setupChallenge, validSetup } from '../doubao-onboarding.js';
   import { updateIssue } from './connector-update-feedback.js';
-  import { deriveRecoveryState } from '../doubao-recovery-state.js';
+  import { classifyCanvasProtocol, deriveRecoveryState } from '../doubao-recovery-state.js';
   import { downloadMigrationHelper } from '../doubao-migration.js';
   import { hasNewerRelease, parseConnectorCatalog } from '../doubao-updates.js';
   import { PLUGIN_ID, CONNECTOR_PORT, MAC_INSTALLER } from '../doubao-plugin-config.js';
@@ -115,9 +115,10 @@
   let repairFor = $state.raw<RecoveryScope | undefined>(), copiedFor: RecoveryScope | undefined;
   let actionIssue = $state(''), copyMessage = $state(''), actionBusy = $state(false);
   let helperFailed = $state(false), reviewedCatalog = $state(false), connectorAhead = $state(false);
+  let connectorProtocol = $state<'match' | 'legacy' | 'ahead' | 'unknown'>('match');
   const copiedUpdateHelp = '修复指令已复制';
   let catalogMessage = $state(''), storageOpened = $state(false);
-  let updateRead: Promise<boolean | undefined> | undefined, updateRevision = 0;
+  let updateRead: Promise<boolean | undefined> | undefined, updateRevision = 0, updateReadRevision = 0;
   let installed = $state({ connector: '', manifest: false });
   let releaseError = $state(false), checkingReleases = $state(false);
   let checkedAt = 0, inventoryRevision = 0, readingInventory = 0, inventoryRead: Promise<void> | undefined;
@@ -140,6 +141,7 @@
     submittingUpdate,
     awaitingUpdateReceipt,
     updateNotice,
+    connectorProtocol,
     connectorAhead,
     recoveryNeeded,
     migrationTarget,
@@ -159,6 +161,7 @@
   const verifyingUpdate = $derived(recoveryState.verifyingUpdate);
   const updateIncomplete = $derived(recoveryState.updateIncomplete);
   const connectorOffline = $derived(recoveryState.connectorOffline);
+  const unknownProtocol = $derived(recoveryState.unknownProtocol);
   const recoveryVersion = $derived(recoveryState.recoveryVersion);
   const failure = $derived(recoveryState.failure);
   const canRepair = $derived(recoveryState.canRepair);
@@ -369,8 +372,14 @@
     return () => !disposed && pairing === token && generation === socketGeneration;
   }
 
+  function resetUpdateRead() {
+    ++updateReadRevision;
+    updateRead = undefined;
+  }
+
   function closeSocket() {
     ++socketGeneration;
+    resetUpdateRead();
     stopSynchronization();
     if (reconnect !== null) clearTimeout(reconnect);
     reconnect = null;
@@ -396,6 +405,11 @@
     if (e?.issue !== 'account_changed') return false;
     closeSocket();
     clearChats();
+    if (connectorUpdate.phase === 'done' && targetReached) {
+      connectorUpdate = { ...connectorUpdate, phase: 'idle' };
+    }
+    statusUnavailableSince = 0;
+    recoveryNeeded = false;
     ++viewGeneration;
     selection = null;
     openingChat = '';
@@ -678,7 +692,7 @@
       closeSocket();
       // A receipt from the previous pairing must not hide reauthorization.
       ++updateRevision;
-      updateRead = undefined;
+      resetUpdateRead();
       submittingUpdate = awaitingUpdateReceipt = false;
       connectorUpdate = { phase: 'idle' };
       linkIssue = 'authorization';
@@ -773,6 +787,7 @@
       stopSynchronization();
       socket = null;
       ++socketGeneration;
+      resetUpdateRead();
       ws.close();
       synchronization = 'syncing';
       connection = 'reconnecting';
@@ -920,10 +935,11 @@
   }
 
   function readConnectorUpdate() {
-    if (!token || submittingUpdate || linkIssue === 'authorization') return;
+    if (!token || submittingUpdate || linkIssue === 'authorization' || linkIssue === 'account') return;
     if (updateRead) return updateRead;
-    const revision = ++updateRevision, pairing = token;
-    const current = () => !disposed && revision === updateRevision && token === pairing;
+    const readRev = ++updateReadRevision, postRev = updateRevision, generation = socketGeneration, pairing = token, account = accountScope;
+    const current = () => !disposed && readRev === updateReadRevision && postRev === updateRevision
+      && generation === socketGeneration && token === pairing && (!account || accountScope === account);
     updateRead = (async () => {
       try {
         const status = await api('/connector-update', undefined, AbortSignal.timeout(syncReadTimeout));
@@ -931,6 +947,7 @@
         if (!connected && status?.installed?.version) recordInstalled(status.installed);
         if (status?.updateProtocol !== 2) {
           updater = 'unknown';
+          if (updating || verifyingUpdate || connectorOffline || upgradeRequired) noteUpdateDelay();
           return false;
         }
         const next = decodeUpdate(status);
@@ -940,7 +957,7 @@
         connectorUpdate = next;
         if (changed) storageOpened = false;
         if (connected && next.phase === 'idle' && repairFor?.receiptError && !repairFor.version) clearVerifiedRecovery(installed.connector, true);
-        if (connectorOffline || next.phase === 'done' && !connected && connection !== 'incompatible') {
+        if (connectorOffline || (next.phase === 'done' && !connected && connection !== 'incompatible' && !reachedVersion(next.version || '', installed.connector))) {
           noteUpdateDelay();
         } else {
           statusUnavailableSince = 0;
@@ -966,7 +983,7 @@
         }
         return false;
       } finally {
-        if (revision === updateRevision) updateRead = undefined;
+        if (readRev === updateReadRevision) updateRead = undefined;
       }
     })();
     return updateRead;
@@ -1008,7 +1025,7 @@
       return;
     }
     const pairing = token, revision = ++updateRevision;
-    updateRead = undefined;
+    resetUpdateRead();
     migrationHint = '';
     migrationTarget = '';
     copyMessage = '';
@@ -1104,7 +1121,7 @@
   async function retryUpgrade() {
     if (checkingReleases || updating) return;
     checkedAt = 0;
-    await Promise.all([checkReleases(true), readConnectorUpdate()]);
+    await Promise.all([syncInstalled(), checkReleases(true), readConnectorUpdate()]);
   }
 
   async function useMigrationHelper(version: string, { selectArchive = false, repair = false } = {}) {
@@ -1172,17 +1189,19 @@
     }
     if (next.accountScope) accountScope = next.accountScope;
     recordInstalled(next);
-    if (next.canvas?.protocol !== executorProtocol) {
+    const compatibility = classifyCanvasProtocol(next.canvas?.protocol, executorProtocol);
+    if (compatibility !== 'match') {
       const entering = connection !== 'incompatible';
       linkIssue = '';
       connection = 'incompatible';
       capabilities = null;
       synchronization = 'syncing';
-      const ahead = next.canvas?.protocol > executorProtocol;
-      if (entering || ahead !== connectorAhead) {
+      const ahead = compatibility === 'ahead';
+      if (entering || compatibility !== connectorProtocol) {
         closeSocket();
         drawer = false;
         popover = null;
+        connectorProtocol = compatibility;
         connectorAhead = ahead;
         if (ahead) {
           error = '关闭并重新打开插件后即可使用新版设计同桌。';
@@ -1195,6 +1214,7 @@
       }
       return false;
     }
+    connectorProtocol = 'match';
     connectorAhead = false;
     if (next.accountStatus === 'unavailable') {
       throw Object.assign(Error('正在确认豆包账号。'), { issue: 'account_unavailable' });
@@ -1440,7 +1460,9 @@
       accountScope = undefined;
       capabilities = null;
       ++updateRevision;
-      updateRead = undefined;
+      resetUpdateRead();
+      connectorProtocol = 'match';
+      connectorAhead = false;
       submittingUpdate = false;
       awaitingUpdateReceipt = false;
       connectorUpdate = { phase: 'idle' };
@@ -1790,12 +1812,12 @@
   $effect(() => {
     if (!token) return;
     const probe = connection === 'incompatible' || (connection === 'offline' && awaitingService) || (connected && linkIssue === 'doubao');
-    const update = updating || verifyingUpdate || upgradeRequired;
+    const update = updating || verifyingUpdate || (upgradeRequired && !recoveryNeeded);
     if (!probe && !update) return;
     const timer = setInterval(() => {
       if (probe) void syncInstalled();
       if (update) void readConnectorUpdate();
-    }, connectorOffline && recoveryNeeded && !update ? 8000 : 2000);
+    }, (connectorOffline || upgradeRequired) && recoveryNeeded && !updating && !verifyingUpdate ? 8000 : 2000);
     return () => clearInterval(timer);
   });
 
@@ -1950,6 +1972,8 @@
     releases = {};
     reviewedCatalog = releaseError = false;
     setupExpired = false;
+    connectorProtocol = 'match';
+    connectorAhead = false;
     capabilities = null;
     connection = 'unpaired';
     synchronization = 'syncing';
@@ -2068,6 +2092,14 @@
         <p role="status">请切回原账号，或重启本机连接器并重新打开插件。</p>
       {:else if connectorAhead}
         <button type="button" class="vd-action is-compact" onclick={() => sendNative({ type: 'close-plugin' })}>关闭插件</button>
+      {:else if unknownProtocol && !feedback && !migrationTarget}
+        <p role="status">无法识别本机连接器协议版本，已保留当前对话。</p>
+        <div class="vd-recovery-actions">
+          <button type="button" class="vd-action is-compact" disabled={checkingReleases || updating} onclick={retryUpgrade}>重新检查</button>
+          {#if recoveryVersion}
+            <button type="button" class="vd-action is-compact" disabled={downloadingHelper} onclick={() => useMigrationHelper(recoveryVersion!)}>使用更新助手</button>
+          {/if}
+        </div>
       {:else if feedback}
         {#if feedback.action === 'copy'}
           {@render repairPrompt(feedback.issue, helperFailed ? migrationHint : feedback.message)}
@@ -2094,9 +2126,12 @@
         {@render repairPrompt('repair', '助手未能完成？')}
       {:else if recoveryNeeded}
         <p role="status">暂时连不上更新程序，正在重试。</p>
-        {#if assistantFallback}
-          <button type="button" class="vd-action is-compact" disabled={downloadingHelper} onclick={() => useMigrationHelper(recoveryVersion!)}>使用更新助手</button>
-        {/if}
+        <div class="vd-recovery-actions">
+          <button type="button" class="vd-action is-compact" disabled={checkingReleases || updating} onclick={retryUpgrade}>重新检查</button>
+          {#if assistantFallback}
+            <button type="button" class="vd-action is-compact" disabled={downloadingHelper} onclick={() => useMigrationHelper(recoveryVersion!)}>使用更新助手</button>
+          {/if}
+        </div>
       {:else if releaseError}
         <p role="status">未能检查更新，请稍后刷新。</p>
       {:else if canRepair && connected && !updating}

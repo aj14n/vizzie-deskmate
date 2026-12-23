@@ -331,110 +331,175 @@ test('a paired panel upgrades in place and resumes the saved conversation withou
     'unexpected writes ' + JSON.stringify(writes));
 }));
 
-test('wake, network recovery and a lost update receipt submit one upgrade, keep draft and attachments, and isolate account switches', t => runPanel(t, async ({ $, tick, native, check }) => {
-  const chat = { id:'saved', title:'原对话', state:'idle', seq:0, events:[], model:'model' };
+async function recoveryFixture({ $, tick, native, check }) {
+  const chat = { id:'saved', title:'原对话', state:'idle', seq:0, events:[], model:'m', updatedAt:Date.now() };
+  const other = { ...chat, id:'late-chat', title:'旧账号' };
   const version = '0.2.26';
   const connector = { version, size:1000, sha256:'a'.repeat(64), commit:'b'.repeat(40),
     url:'https://github.com/aj14n/vizzie-deskmate/releases/download/v0.2.26/vizzie-deskmate-doubao-0.2.26.zip' };
-  let protocol = 6, phase = 'idle', restarting = false, accountChanged = false, loseUpdateReply = true;
-  let socket, delayedChatRead;
-  const updatePosts = [], turnPosts = [], views = [];
-  window.postMessage = ({pluginMessage:m}) => {
-    if (m?.type === 'init') native({...m, protocol:6, config:{token:'paired',chatId:chat.id}});
+  const s = { protocol:6, updateProtocol:2, manifest:1, account:'A', phase:'idle', reads:0, posts:[], turns:[], sockets:[] };
+  const receipt = () => Response.json({ phase:s.phase, ...(s.phase !== 'idle' && { version }), updateProtocol:s.updateProtocol, backgroundUpdate:true });
+  window.postMessage = ({ pluginMessage:m }) => {
+    if (m?.type === 'init') native({ ...m, protocol:6, config:{ token:'paired', chatId:chat.id } });
+    if (m?.type === 'snapshot') native({ ...m, selection:{ fileKey:'doc', pageId:'page' } });
   };
   window.WebSocket = class {
-    readyState = 1;
     static OPEN = 1;
-    constructor() { socket = this; }
+    readyState = 1;
+    constructor() { s.sockets.push(this); }
     send() {}
     close() { this.readyState = 3; }
   };
-  window.fetch = async (url, {body}) => {
+  window.fetch = async (url, { body }) => {
     const route = new URL(url).pathname;
-    if (route === '/health') return Response.json({product:'vizzie-deskmate', connected:!restarting});
-    if (restarting) throw Error('service restarting');
-    if (route === '/connector-release') return Response.json({connector});
+    if (s.offline) throw Error('service restarting');
+    if (route === '/health') return Response.json({ product:'vizzie-deskmate', connected:true });
+    if (route === '/connector-release') return Response.json({ connector });
     if (route === '/connector-update') {
       if (body) {
-        updatePosts.push(JSON.parse(body));
-        phase = 'preparing';
-        if (loseUpdateReply) {
-          loseUpdateReply = false;
-          throw Error('lost update reply');
+        s.posts.push(JSON.parse(body));
+        s.phase = 'preparing';
+        if (s.loseReply) throw Error('lost update reply');
+      } else {
+        s.reads++;
+        if (s.hold === s.reads) {
+          const result = receipt();
+          return new Promise(resolve => { s.release = () => resolve(result); });
         }
       }
-      return Response.json({phase,version,updateProtocol:2,backgroundUpdate:true});
+      return receipt();
     }
-    if (route.endsWith('/turn')) {
-      turnPosts.push(JSON.parse(body));
-      return Response.json({});
-    }
+    if (route.endsWith('/turn')) { s.turns.push(JSON.parse(body)); return Response.json({}); }
     if (route === '/capabilities') {
-      if (accountChanged) return Response.json({error:'豆包账号已切换', issue:'account_changed'}, {status:400});
+      if (s.account === 'changed') return Response.json({ issue:'account_changed', error:'豆包账号已切换' }, { status:400 });
       return Response.json({
-        version: phase === 'done' ? version : '0.2.25',
+        version: s.protocol === 6 ? version : '0.2.25',
+        accountScope: s.account,
         connected: true,
-        releaseManifestProtocol: 1,
-        canvas: { protocol },
-        models: [{ id: 'model' }],
+        releaseManifestProtocol: s.manifest,
+        canvas: { protocol: s.protocol },
+        models: [{ id: 'm' }],
       });
     }
-    if (route === '/chats') return Response.json([chat]);
-    if (route === '/chats/late-chat') return new Promise(resolve => { delayedChatRead = resolve; });
-    if (route.startsWith('/chats/saved')) return Response.json(chat);
+    if (route === '/chats') return Response.json(body ? chat : s.account === 'B' ? [chat] : [chat, other]);
+    if (route === '/chats/late-chat') return new Promise(resolve => { s.late = () => resolve(Response.json(other)); });
+    if (route.startsWith('/chats/saved') || route.startsWith('/chats/new')) return Response.json(chat);
     throw Error(route);
   };
-  const watch = new MutationObserver(() => { if ($('#view-settings') || $('.vd-setup')) views.push('left chat'); });
-  watch.observe(document.documentElement,{childList:true,subtree:true});
-  if (document.readyState === 'loading') await new Promise(resolve => document.addEventListener('DOMContentLoaded',resolve));
-  while (!socket) await tick();
-  await socket.onmessage({data:JSON.stringify({type:'ready'})});
-  await tick(300);
-
-  const editor = $('[role=textbox]');
-  editor.replaceChildren('草稿内容');
-  editor.dispatchEvent(new Event('input', { bubbles: true }));
-  const drop = new DataTransfer(), input = $('input[type=file]');
-  drop.items.add(new File(['abc'], 'brief.txt'));
-  input.files = drop.files;
-  input.dispatchEvent(new Event('change', { bubbles: true }));
-  while (!$('#draft-attachments')) await tick();
-
-  // Trigger reconnect onto protocol 5 connector. The first POST reply is lost.
-  protocol = 5;
-  window.dispatchEvent(new Event('focus'));
-  document.dispatchEvent(new Event('visibilitychange'));
-  await tick(400);
-  check(updatePosts.length === 1 && $('.vd-upgrade') && $('#send-btn').disabled, 'did not submit single in-place upgrade after lost reply');
-
-  // Hammer wake events while transitioning through waiting, installing, restart, and done.
-  for (const nextPhase of ['waiting', 'installing']) {
-    phase = nextPhase;
+  async function ready(n) {
+    for (let count = 0; count < 80 && !s.sockets[n]; count++) await tick(50);
+    check(s.sockets[n], 'missing socket ' + n);
+    await s.sockets[n].onmessage({ data:JSON.stringify({ type:'ready' }) });
+    await tick(150);
+  }
+  function wake() {
     window.dispatchEvent(new Event('focus'));
     document.dispatchEvent(new Event('visibilitychange'));
+  }
+  async function draft() {
+    const editor = $('[role=textbox]');
+    editor.replaceChildren('草稿内容');
+    editor.dispatchEvent(new Event('input', { bubbles:true }));
+    const drop = new DataTransfer(), input = $('input[type=file]');
+    drop.items.add(new File(['abc'], 'brief.txt'));
+    input.files = drop.files;
+    input.dispatchEvent(new Event('change', { bubbles:true }));
+    for (let count = 0; count < 100 && !$('#draft-attachments'); count++) await tick(10);
+    check($('#draft-attachments') && !$('#send-btn').disabled, 'missing ready draft');
+  }
+  return { s, chat, ready, wake, draft };
+}
+
+test('wake, network recovery and a lost update receipt submit one upgrade, keep draft and attachments, and isolate account switches', t => runPanel(t, async ({ $, tick, check, s, chat, ready, wake, draft }) => {
+  s.loseReply = true;
+  await ready(0);
+  await draft();
+  check(s.posts.length === 0, 'early update before protocol downgrade');
+  const views = [];
+  const watch = new MutationObserver(() => { if ($('#view-settings') || $('.vd-setup')) views.push('left chat'); });
+  watch.observe(document.documentElement, { childList:true, subtree:true });
+  s.protocol = 5;
+  wake();
+  await tick(400);
+  check(s.posts.length === 1 && s.posts[0].automatic && $('.vd-upgrade') && $('#send-btn').disabled, 'did not submit single in-place upgrade after lost reply');
+  for (const phase of ['waiting', 'installing']) {
+    s.phase = phase;
+    wake();
     await tick(2200);
   }
-  restarting = true;
-  window.dispatchEvent(new Event('focus'));
+  s.offline = true;
+  wake();
   await tick(2200);
-  restarting = false;
-  phase = 'done';
-  protocol = 6;
-  window.dispatchEvent(new Event('focus'));
-  while (!socket || socket.readyState === 3) await tick(200);
-  await socket.onmessage({data:JSON.stringify({type:'ready'})});
-  await tick(200);
+  s.offline = false;
+  s.phase = 'done';
+  s.protocol = 6;
+  wake();
+  await ready(1);
   watch.disconnect();
-  check(updatePosts.length === 1, 'duplicate upgrade POSTs: ' + updatePosts.length);
-  check(turnPosts.length === 0, 'unexpected automatic send');
-  check(!views.length && !$('.vd-upgrade'), 'left chat view during upgrade');
-  check($('[role=textbox]').textContent.includes('草稿内容') && !!$('#draft-attachments'), 'lost draft or attachment across upgrade');
+  check(!views.length && !$('.vd-upgrade') && $('#conv-title').textContent === chat.title && !$('#send-btn').disabled, 'chat not restored');
+  check($('[role=textbox]').textContent.includes('草稿内容') && $('.vd-draft-chip-name')?.textContent === 'brief.txt', 'lost draft or attachment across upgrade');
+  const reads = s.reads;
+  await tick(4500);
+  check(s.reads === reads, 'polling after recovery');
+  check(s.posts.length === 1 && s.turns.length === 0, 'duplicate update or automatic turn');
+  $('#history-drawer-btn').click();
+  await tick(50);
+  $('[data-chat-id=late-chat]').click();
+  await tick(50);
+  check(typeof s.late === 'function', 'no pending A chat');
+  s.account = 'changed';
+  wake();
+  await tick(250);
+  check($('#view-settings') && !$('#draft-attachments'), 'old draft still visible');
+  s.account = 'B';
+  Object.assign(chat, { id:'new', title:'新账号会话' });
+  $('#settings-refresh-btn').click();
+  await ready(2);
+  check($('#conv-title')?.textContent === chat.title, 'B not ready');
+  s.late();
+  await tick(150);
+  check($('#conv-title')?.textContent === chat.title && !$('#draft-attachments') && !document.body.innerText.includes('旧账号')
+    && !document.body.innerText.includes('草稿内容') && !s.turns.length, 'A overwrote B');
+}, recoveryFixture));
 
-  // Account switch clears old chats and ignores late responses.
-  accountChanged = true;
-  window.dispatchEvent(new Event('focus'));
+test('a late idle receipt from a prior socket cannot enable sending while installing', t => runPanel(t, async ({ $, tick, check, s, ready, wake, draft }) => {
+  s.hold = 2;
+  await ready(0);
+  await draft();
+  check(!!s.release, 'old receipt not held');
+  s.sockets[0].onclose();
+  s.phase = 'installing';
+  wake();
+  await ready(1);
+  s.release();
+  await tick(500);
+  $('#send-btn').click();
+  await tick(150);
+  check(!s.turns.length && $('#send-btn').disabled, 'turns=' + s.turns.length + ' reads=' + s.reads + ' label=' + $('#conn-label').textContent);
+}, recoveryFixture));
+
+test('missing canvas protocol never triggers an automatic update', t => runPanel(t, async ({ s, tick, check }) => {
+  s.protocol = undefined;
+  await tick(1500);
+  check(s.reads > 0, 'no status lookup');
+  check(!s.posts.length, 'unexpected update ' + JSON.stringify(s.posts));
+}, recoveryFixture));
+
+test('unknown update protocol exposes an enabled recovery action after grace period', t => runPanel(t, async ({ $, s, tick, check }) => {
+  s.protocol = 5;
+  s.updateProtocol = undefined;
+  await tick(48000);
+  check(!s.posts.length && !!$('.vd-service button:not(:disabled)'), 'reads=' + s.reads + ' ' + $('.vd-service')?.textContent);
+}, recoveryFixture));
+
+test('completed update stops polling and drops updating label after account switch', t => runPanel(t, async ({ $, s, tick, check, ready, wake }) => {
+  s.phase = 'done';
+  await ready(0);
+  s.account = 'changed';
+  wake();
   await tick(300);
-  delayedChatRead?.(Response.json({ id: 'late-chat', title: '旧账号', state: 'idle', seq: 0, events: [] }));
-  await tick(100);
-  check($('#view-settings') && !$('#draft-attachments'), 'account switch did not isolate previous session');
-}));
+  check($('#view-settings') && $('#conn-label').textContent !== '正在更新', 'wrong label=' + $('#conn-label').textContent);
+  const before = s.reads;
+  await tick(8500);
+  check(s.reads === before, 'extra reads=' + (s.reads - before) + ' label=' + $('#conn-label').textContent);
+}, recoveryFixture));

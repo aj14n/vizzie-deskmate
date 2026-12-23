@@ -1,6 +1,16 @@
 import { updateFeedback } from './components/connector-update-feedback.js';
 import { hasNewerRelease, retryableConnectorFailure } from './doubao-updates.js';
 
+export function classifyCanvasProtocol(protocol, expectedProtocol) {
+  if (!Number.isInteger(protocol) || protocol < 1 || !Number.isInteger(expectedProtocol) || expectedProtocol < 1) {
+    return 'unknown';
+  }
+  if (protocol === expectedProtocol) return 'match';
+  if (protocol > expectedProtocol) return 'ahead';
+  if (protocol === expectedProtocol - 1) return 'legacy';
+  return 'unknown';
+}
+
 export function deriveRecoveryState({
   token,
   connection,
@@ -17,6 +27,7 @@ export function deriveRecoveryState({
   submittingUpdate,
   awaitingUpdateReceipt,
   updateNotice,
+  connectorProtocol,
   connectorAhead,
   recoveryNeeded,
   migrationTarget,
@@ -35,6 +46,12 @@ export function deriveRecoveryState({
   const awaitingService = linkIssue === 'connector' || linkIssue === 'doubao';
   const connectorOffline = !!token && linkIssue === 'connector' && (connection === 'offline' || connection === 'reconnecting');
 
+  const protocolState = connectorProtocol || (connectorAhead ? 'ahead' : connection === 'incompatible' ? 'legacy' : 'match');
+  const ahead = connectorAhead || protocolState === 'ahead';
+  const legacyProtocol = connection === 'incompatible' && protocolState === 'legacy';
+  const unknownProtocol = connection === 'incompatible' && protocolState === 'unknown';
+  const accountBlocked = linkIssue === 'account' || linkIssue === 'authorization';
+
   const availableUpdate = releases?.connector && hasNewerRelease(installed?.connector, releases.connector.version)
     ? releases.connector : undefined;
   const recoveryVersion = releases?.connector?.version;
@@ -42,9 +59,9 @@ export function deriveRecoveryState({
   const targetReached = !!connectorUpdate?.version && (
     installed?.connector === connectorUpdate.version || hasNewerRelease(connectorUpdate.version, installed?.connector)
   );
-  const verifyingUpdate = connectorUpdate?.phase === 'done' && !connected && connection !== 'incompatible';
+  const verifyingUpdate = connectorUpdate?.phase === 'done' && !connected && connection !== 'incompatible' && !targetReached && !accountBlocked;
   const updateIncomplete = connectorUpdate?.phase === 'done' && connected && !targetReached;
-  const switching = connectorUpdate?.phase === 'installing' || verifyingUpdate;
+  const switching = !accountBlocked && (connectorUpdate?.phase === 'installing' || verifyingUpdate);
 
   let failure = null;
   if (!updating) {
@@ -65,23 +82,23 @@ export function deriveRecoveryState({
   const canRepair = connectorUpdate?.canRepair === true && !!installed?.connector && recoveryVersion === installed.connector;
   const needsCliUpdate = linkIssue === 'doubao' && connectorUpdate?.startupIssue === 'doubao_upgrade';
   const autoTarget = availableUpdate?.version || (canRepair && needsCliUpdate ? recoveryVersion : undefined);
-  const autoEnabled = connectorPort === 4322 && connectorUpdate?.backgroundUpdate !== false && !connectorAhead;
+  const autoEnabled = connectorPort === 4322 && connectorUpdate?.backgroundUpdate !== false && !ahead && !unknownProtocol;
   const retryPending = !!(autoEnabled && autoTarget && failure === connectorUpdate && retryableConnectorFailure(connectorUpdate));
   const feedback = !retryPending && failure ? updateFeedback(failure, hasDestination) : null;
   const assistantFallback = !!(token && recoveryVersion && !feedback && recoveryNeeded);
-  const hasUpdate = !!(recoveryNeeded || feedback || updateNotice || connectorAhead);
+  const hasUpdate = !!(recoveryNeeded || feedback || updateNotice || ahead);
 
-  const upgradeRequired = (connection === 'incompatible' && !connectorAhead) || needsCliUpdate;
+  const upgradeRequired = legacyProtocol || needsCliUpdate;
   const upgradeBlocked = !updating && (
     hasUpdate || !!releaseError || (!!reviewedCatalog && !autoTarget) || (!!autoTarget && updater === 'available' && !autoEnabled)
   );
-  const inlineRecovery = upgradeRequired || (!hasDraft && awaitingService && !connected);
+  const inlineRecovery = upgradeRequired || unknownProtocol || (!hasDraft && awaitingService && !connected);
   const coldRecovery = inlineRecovery && !hasDraft;
   const upgradingToConnect = upgradeRequired && !upgradeBlocked;
 
   const canAutoUpdate = !!(
     autoEnabled
-    && (connected || connection === 'incompatible' || needsCliUpdate)
+    && (connected || legacyProtocol || needsCliUpdate)
     && !updating
     && !feedback
     && !recoveryNeeded
@@ -100,7 +117,9 @@ export function deriveRecoveryState({
     : updating ? '正在准备更新，已有任务会继续运行。'
     : '正在检查更新…';
 
-  const connectionLabel = upgradingToConnect ? '正在更新'
+  const connectionLabel = linkIssue === 'account' ? '账号已切换'
+    : linkIssue === 'authorization' ? '等待授权'
+    : upgradingToConnect ? '正在更新'
     : upgradeRequired ? '需要更新'
     : linkIssue === 'doubao' ? '等待豆包'
     : connection === 'incompatible' ? '版本不兼容'
@@ -110,10 +129,10 @@ export function deriveRecoveryState({
     : hasSetup ? '等待连接'
     : '未连接';
 
-  const topoLabel = upgradingToConnect ? '正在更新设计同桌…'
-    : verifyingUpdate ? '正在重新连接'
-    : linkIssue === 'account' ? '豆包账号已切换'
+  const topoLabel = linkIssue === 'account' ? '豆包账号已切换'
     : linkIssue === 'authorization' ? '连接授权已失效'
+    : upgradingToConnect ? '正在更新设计同桌…'
+    : verifyingUpdate ? '正在重新连接'
     : linkIssue === 'doubao' ? '等待豆包工作就绪'
     : linkIssue === 'connector' ? '正在重连本机连接器'
     : switching ? '正在更新连接器'
@@ -124,7 +143,8 @@ export function deriveRecoveryState({
     : '未检测到连接器';
 
   const stage = !token ? 'unpaired'
-    : connectorAhead ? 'connector_ahead'
+    : ahead ? 'connector_ahead'
+    : unknownProtocol ? 'incompatible'
     : upgradingToConnect ? 'upgrading'
     : upgradeRequired ? 'upgrade_blocked'
     : (awaitingService || connection === 'reconnecting' || switching) ? 'recovering'
@@ -138,6 +158,7 @@ export function deriveRecoveryState({
     connecting,
     awaitingService,
     connectorOffline,
+    unknownProtocol,
     availableUpdate,
     recoveryVersion,
     updating,
