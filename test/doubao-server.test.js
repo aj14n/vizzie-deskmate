@@ -413,6 +413,20 @@ test('concurrent authenticated reconnects share discovery recovery without repla
   assert.equal(fake.prompts.length, 0);
 });
 
+test('an outdated ACP after reconnect offers repair until a compatible session succeeds', async t => {
+  const {b, request, fake} = await fixture(t);
+  b.client.emit('disconnect');
+  fake.onRegister = () => { throw Object.assign(Error('outdated'), {issue:'doubao_upgrade'}); };
+  assert.equal((await (await request('/capabilities')).json()).issue, 'doubao_upgrade');
+  const repair = await (await request('/connector-update')).json();
+  assert.equal(repair.startupIssue, 'doubao_upgrade');
+  assert.equal(repair.backgroundUpdate, true);
+  assert.equal(repair.canRepair, true);
+  fake.onRegister = undefined;
+  assert.equal((await (await request('/refresh', {})).json()).connected, true);
+  assert.equal((await (await request('/connector-update')).json()).startupIssue, undefined);
+});
+
 test('a failed discovery candidate backs off until a manual refresh recovers the bridge', async t => {
   const { b, request, fake, url } = await fixture(t);
   const previous = b.client;

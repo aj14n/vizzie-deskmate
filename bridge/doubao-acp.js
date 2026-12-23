@@ -59,7 +59,7 @@ export class DoubaoACP extends EventEmitter {
       clientCapabilities: { fs: { readTextFile, writeTextFile: false }, terminal: false,
         ...(formElicitation ? { elicitation: { form: {} } } : {}) },
       clientInfo: { name: 'vizzie-deskmate', version: VERSION } }, timeoutMs);
-    if (info.agentInfo?.name === 'doubao') requireCompatibleCli(info.agentInfo.version);
+    requireCompatibleCli(info?.agentInfo?.name === 'doubao' ? info.agentInfo.version : undefined);
     if (!info.agentCapabilities?.loadSession) throw Error('此豆包版本不支持原生会话恢复。');
     return info;
   }

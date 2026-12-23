@@ -271,3 +271,62 @@ test('the built panel stops both waiting turns and ignores a late response', t =
   if (stop()?.disabled !== false) throw Error('second stop did not settle');
   check(posts.length === 2 && posts.every(c => c.path === '/chats/A/cancel'), 'duplicate or misrouted stop');
 }, session));
+
+test('a paired panel upgrades in place and resumes the saved conversation without sending', t => runPanel(t, async ({ $, tick, native, check }) => {
+  const chat = { id:'saved', title:'原来的对话', state:'idle', seq:0, events:[], model:'model' };
+  const version = '0.2.26';
+  const connector = { version, size:1000, sha256:'a'.repeat(64), commit:'b'.repeat(40),
+    url:'https://github.com/aj14n/vizzie-deskmate/releases/download/v0.2.26/vizzie-deskmate-doubao-0.2.26.zip' };
+  let phase = 'idle', socket, restarting = false;
+  const writes = [], views = [];
+  window.postMessage = ({pluginMessage:m}) => {
+    if (m?.type === 'init') native({...m, protocol:6, config:{token:'paired',chatId:chat.id}});
+  };
+  window.WebSocket = class {
+    readyState = 1;
+    static OPEN = 1;
+    constructor() { socket = this; }
+    send() {}
+    close() {}
+  };
+  window.fetch = async (url, {body}) => {
+    const route = new URL(url).pathname;
+    if (body) writes.push([route,JSON.parse(body)]);
+    if (restarting) throw Error('service restarting');
+    if (route === '/connector-release') return Response.json({connector});
+    if (route === '/connector-update') {
+      if (body) phase = 'preparing';
+      return Response.json({phase,version,updateProtocol:2,backgroundUpdate:true});
+    }
+    if (route === '/capabilities') return Response.json({version:phase === 'done' ? version : '0.2.25',
+      connected:true,releaseManifestProtocol:1,canvas:{protocol:phase === 'done' ? 6 : 5},models:[{id:'model'}]});
+    if (route === '/chats') return Response.json([chat]);
+    if (route.startsWith('/chats/saved')) return Response.json(chat);
+    throw Error(route);
+  };
+  const watch = new MutationObserver(() => { if ($('#view-settings') || $('.vd-setup')) views.push('left chat'); });
+  watch.observe(document.documentElement,{childList:true,subtree:true});
+  if (document.readyState === 'loading') await new Promise(resolve => document.addEventListener('DOMContentLoaded',resolve));
+  await tick(500);
+  check(phase === 'preparing' && $('.vd-upgrade') && !socket, 'did not start in-place update');
+  check($('#send-btn').disabled, 'can send before upgrade');
+  phase = 'waiting';
+  await tick(2200);
+  check($('.vd-upgrade').textContent.includes('任务结束'), 'waiting state is missing');
+  phase = 'installing';
+  await tick(2200);
+  check($('.vd-upgrade').textContent.includes('安装更新'), 'installation state is missing');
+  restarting = true;
+  await tick(2200);
+  check($('.vd-upgrade') && !socket, 'lost update on restart');
+  restarting = false;
+  phase = 'done';
+  await tick(2200);
+  check(socket, 'no reconnect');
+  await socket.onmessage({data:JSON.stringify({type:'ready'})});
+  await tick();
+  watch.disconnect();
+  check(!views.length && !$('.vd-upgrade') && $('#conv-title').textContent === chat.title, 'did not restore chat');
+  check(writes.length === 1 && writes[0][0] === '/connector-update' && writes[0][1].automatic && writes[0][1].version === version,
+    'unexpected writes ' + JSON.stringify(writes));
+}));

@@ -798,6 +798,12 @@ button.vd-resource-row:hover { background: var(--vd-hover); }
 .vd-service:not(:has(> *)) { display:none; }
 .vd-settings-body > .vd-service { flex:none; border-radius:14px; background:var(--vd-surface); box-shadow:var(--vd-inner-hl),inset 0 0 0 1px var(--vd-line-strong); }
 .vd-module-card > .vd-service { margin:0 12px; padding:11px 0 12px; border-top:1px solid var(--vd-line); }
+.vd-upgrade { overflow-y:auto; max-height:45%; margin:4px 12px; border-radius:12px; background:var(--vd-surface); }
+.vd-upgrade.is-empty { max-height:none; margin:auto 16px; background:none; }
+.vd-upgrade.is-empty > .vd-service { padding:8px 0 32px; }
+.vd-upgrade.is-empty .vd-recovery-actions { justify-content:center; }
+.vd-upgrade.is-empty > .vd-service > p { text-align:center; font-size:13px; }
+.vd-upgrade.is-empty > .vd-service > .vd-action { justify-self:center; }
 .vd-service p { margin:0; }
 .vd-service .secondary { color:var(--vd-signal-text); padding:5px; }
 .vd-service .vd-action { justify-self:start; }

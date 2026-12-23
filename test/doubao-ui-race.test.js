@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import ts from 'typescript';
 import { updateFeedback, updateIssue } from '../src/components/connector-update-feedback.js';
 import { hasNewerRelease, parseConnectorCatalog, retryableConnectorFailure } from '../src/doubao-updates.js';
-import { readUpdateInteractions } from '../src/doubao-update-interactions.js';
+import { readUpdateInteractions, stopUpdateTask } from '../src/doubao-update-interactions.js';
 import { hasUpdateDestination } from '../src/doubao-update-help.js';
 import { panelSkills } from '../src/v7-catalog.js';
 import { createSetup, setupChallenge, validSetup } from '../src/doubao-onboarding.js';
@@ -302,7 +302,7 @@ test('a paired protocol mismatch updates without a synced socket, then returns t
       return {phase:posts.length ? 'preparing' : 'idle', version:'0.2.16', updateProtocol:2, autoUpdate:false};
     },
   });
-  assert.throws(() => context.validateCapabilities({version:'0.2.15', releaseManifestProtocol:1, canvas:{protocol}}));
+  assert.equal(context.validateCapabilities({version:'0.2.15', releaseManifestProtocol:1, canvas:{protocol}}), false);
   await context.readConnectorUpdate();
   assert.equal(context.synchronized, false);
   assert.equal(context.canAutoUpdate, true);
@@ -538,6 +538,21 @@ test('upgrade settings recover only unresolved prompts in actually waiting tasks
   assert.deepEqual(routes, ['/chats', '/chats/old/events?after=0', '/chats/waiting/events?after=0', '/chats']);
 });
 
+test('a mandatory upgrade shows running work and never stops a replacement turn seen on recheck', async () => {
+  const posts = [];
+  let events = [user, started];
+  const api = async (route, body) => {
+    if (route === '/chats') return [row('A', 2, 'running')];
+    if (route.endsWith('/cancel')) return posts.push(body);
+    return {state:'running', events};
+  };
+  const [task] = await readUpdateInteractions(api, [], undefined, true);
+  await stopUpdateTask(api, task);
+  events = [...events, event(3, 'user', {}, 'new-turn')];
+  await stopUpdateTask(api, task);
+  assert.deepEqual(posts, [{requestId:'turn-a'}]);
+});
+
 test('a dropped submission response is reconciled without replaying the POST', async () => {
   let posts = 0, polls = 0;
   const { context } = view({
@@ -756,7 +771,8 @@ test('a reconnected incompatible connector cannot receive canvas calls or submit
   assert.equal(panel.native.length, 0);
   respond({ ...liveCapabilities(), version: '0.2.13', canvas: { protocol: 2 } });
   await settled();
-  assert.equal(panel.context.view, 'settings');
+  assert.equal(panel.context.view, 'chat');
+  assert.equal(panel.context.draft.prompt, 'task');
   assert.equal(panel.context.connection, 'incompatible');
   assert.equal(panel.context.installed.connector, '0.2.13');
   assert.equal(panel.context.synchronized, false);
@@ -1540,7 +1556,8 @@ test('failed CLI discovery on a cold open keeps the pairing and retries even wit
   assert.equal(context.connection, 'offline');
   assert.equal(context.awaitingService, true);
   assert.equal(context.token, 'local');
-  assert.equal(context.view, 'settings');
+  assert.equal(context.view, 'chat');
+  assert.equal(context.coldRecovery, true);
 });
 
 test('an expired pairing during an event outage stops the loop and waits for explicit authorization', async () => {

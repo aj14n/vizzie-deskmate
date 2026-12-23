@@ -98,6 +98,16 @@ test('ACP sends exact user text with only the provided attachment blocks',async(
   await Promise.all([first,second,third,fourth]);
 });
 
+test('a live ACP with an outdated or unrecognized version cannot start a session', async () => {
+  for (const agentInfo of [undefined, {name:'doubao'}, {name:'other',version:'2.41.1'}, {name:'doubao',version:'2.39.2'}]) {
+    const client = new DoubaoACP({binary:process.execPath,
+      spawnProcess:(_file,_args,options) => spawn(process.execPath,['-e','process.stdin.resume()'],options)});
+    client.request = async () => ({agentInfo,agentCapabilities:{loadSession:true}});
+    try { await assert.rejects(client.start(), {issue:'doubao_upgrade'}); }
+    finally { await client.close(); }
+  }
+});
+
 test('closing ACP terminates an owned process that ignores EOF and graceful exit',{timeout:6500},async()=>{
   const code=`
     const readline = require('node:readline');
@@ -105,7 +115,7 @@ test('closing ACP terminates an owned process that ignores EOF and graceful exit
     setInterval(()=>{},1000);
     readline.createInterface({input:process.stdin}).on('line',line=>{
       const {id}=JSON.parse(line);
-      process.stdout.write(JSON.stringify({id,result:{agentCapabilities:{loadSession:true}}})+'\\n');
+      process.stdout.write(JSON.stringify({id,result:{agentInfo:{name:'doubao',version:'2.41.1'},agentCapabilities:{loadSession:true}}})+'\\n');
     });
   `;
   const client=new DoubaoACP({

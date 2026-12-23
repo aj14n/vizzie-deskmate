@@ -16,10 +16,9 @@ export function doubaoCommand(binary,args,{platform=process.platform,node=proces
 }
 
 // Check the installed binary at setup and the version advertised by the live ACP connection.
-export const macCliBaseline = '2.41.1';
-export function requireCompatibleCli(version, platform = process.platform) {
-  if (platform !== 'darwin') return;
-  if (!isVersion(version) || hasNewerRelease(version, macCliBaseline)) {
-    throw Object.assign(Error('请先通过豆包官方渠道更新豆包 CLI，已有任务不会被中断。'), {issue:'doubao_upgrade'});
+export const cliBaseline = '2.41.1';
+export function requireCompatibleCli(version) {
+  if (!isVersion(version) || hasNewerRelease(version, cliBaseline)) {
+    throw Object.assign(Error('豆包工作需要更新，已有任务不会被中断。'), {issue:'doubao_upgrade'});
   }
 }

@@ -256,6 +256,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
   let recentChatId, prewarmEpoch=0, standby;
   const instanceId=randomUUID();
   let starting = true, startupIssue;
+  const needsCliUpdate = error => error.issue === 'doubao_upgrade' || error.code === 'ENOENT' && error.path === binary;
   const canAutoUpdate = () => port !== 4332 && (healthy || !!startupIssue);
   const updater = connectorUpdater({root,ready:()=>healthy,canAutoUpdate});
   let setupApproval;
@@ -285,8 +286,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
       try { return await run(); }
       catch (error) {
         if (!retryStartup || error.accountIssue === 'account_changed') throw error;
-        startupIssue = error.issue === 'doubao_upgrade' || error.code === 'ENOENT' && error.path === binary
-          ? 'doubao_upgrade' : undefined;
+        startupIssue = needsCliUpdate(error) ? 'doubao_upgrade' : undefined;
         await delay(wait);
         wait = Math.min(wait * 2, 30000);
       }
@@ -591,6 +591,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
     }
   });
   healthy=true;
+  startupIssue=undefined;
   let discoveryRefresh=Promise.resolve();
   const pendingDiscoveries=new Set();
   function reloadDiscovery(){
@@ -604,7 +605,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
         await candidate.start();session=await candidate.create(cwd);
         if (closing || disconnected()) return false;
         const oldClient=discoveryClient,old=discovery;
-        discoveryClient=candidate;discovery=session;healthy=true;
+        discoveryClient=candidate;discovery=session;healthy=true;startupIssue=undefined;
         await oldClient.close();commands.delete(old.sessionId);
         return !closing && !disconnected();
       }finally{pendingDiscoveries.delete(candidate);if(candidate!==discoveryClient){await candidate.close();if(session)commands.delete(session.sessionId);}}
@@ -666,6 +667,8 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
     if (closing || maintenanceUntil > Date.now() || (!force && Date.now() < retryDiscoveryAt)) return;
     recoveringDiscovery = refreshDiscovery().catch(error => {
       if (error.accountIssue) throw error;
+      if (needsCliUpdate(error)) startupIssue = 'doubao_upgrade';
+      if (startupIssue) throw Object.assign(Error('正在等待豆包更新。'), {issue:startupIssue});
       throw Object.assign(Error('豆包尚未就绪，请确认已登录后刷新。'), {issue:'doubao_unavailable'});
     }).finally(() => {
       retryDiscoveryAt = healthy ? 0 : Date.now() + 5_000;
@@ -1486,7 +1489,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
       if(url.pathname==='/connector-update'){
         try {
           const receipt = status => ({ ...status, updateProtocol: 2, canRepair: true, backgroundUpdate: canAutoUpdate(),
-            ...(starting && { installed: { version: VERSION, releaseManifestProtocol: 1 }, startupIssue }) });
+            ...((starting || startupIssue) && { installed: { version: VERSION, releaseManifestProtocol: 1 }, startupIssue }) });
           if(req.method==='GET')return send(200,receipt(updater.status()));
           if(req.method!=='POST')return send(405,{error:'此操作不可用。'});
           if(!body || typeof body.version!=='string' || Object.keys(body).some(k=>k!=='version'&&k!=='recovery'&&k!=='automatic'&&k!=='repair') ||
@@ -1637,7 +1640,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
       send(404,{error:'入口不存在。'});
     } catch (error) {
       if (error.code === 'history_full') return send(409, { code: error.code, error: error.message });
-      const issue = error.accountIssue || (error.issue === 'doubao_unavailable' ? error.issue : undefined);
+      const issue = error.accountIssue || (['doubao_unavailable','doubao_upgrade'].includes(error.issue) ? error.issue : undefined);
       send(400, { error: error.message, issue });
     }
   }

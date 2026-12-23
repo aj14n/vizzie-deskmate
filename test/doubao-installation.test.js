@@ -80,8 +80,9 @@ async function packagedInstaller() {
   for (const [name, file] of Object.entries(archive.files)) files[name] = await file.async('nodebuffer');
   const mocks = {
     'bridge/doubao-acp.js': `
+      import { requireCompatibleCli } from './doubao-command.js';
       export class DoubaoACP {
-        async start() { return { agentInfo:{ name:'doubao',version:process.env.TEST_ACP_VERSION || '2.41.1' } }; }
+        async start() { requireCompatibleCli(process.env.TEST_ACP_VERSION || '2.41.1'); }
         async close() {}
       }
     `,
@@ -908,13 +909,12 @@ test('first login overlaps staging and releases the candidate only after account
   await assert.rejects(prepareDuringLogin(async () => { throw Error('stage failed'); }, async () => {}, () => true), /stage failed/);
 });
 
-test('the macOS installer and the live ACP handshake use the same CLI baseline', async ()=>{
-  const {macCliBaseline,requireCompatibleCli}=await import('../bridge/doubao-command.js');
+test('the installer and live ACP use the bundled CLI baseline on all platforms', async ()=>{
+  const {cliBaseline,requireCompatibleCli}=await import('../bridge/doubao-command.js');
   const runtime=JSON.parse(await fs.readFile(new URL('../scripts/agent-runtime/package.json',import.meta.url)));
-  assert.equal(runtime.dependencies['@bytedance/doubao-cli'],macCliBaseline);
-  assert.equal(macCliBaseline,'2.41.1');
+  assert.equal(runtime.dependencies['@bytedance/doubao-cli'],cliBaseline);
+  assert.equal(cliBaseline,'2.41.1');
   for(const v of ['2.39.2','2.41.0',undefined,'2.41.1-beta'])
-    assert.throws(()=>requireCompatibleCli(v,'darwin'),{issue:'doubao_upgrade'});
-  for(const v of ['2.41.1','2.41.10','2.100.0','3.0.0'])requireCompatibleCli(v,'darwin');
-  requireCompatibleCli('2.39.2','win32');
+    assert.throws(()=>requireCompatibleCli(v),{issue:'doubao_upgrade'});
+  for(const v of ['2.41.1','2.41.10','2.100.0','3.0.0'])requireCompatibleCli(v);
 });

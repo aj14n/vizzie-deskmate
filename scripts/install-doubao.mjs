@@ -8,7 +8,7 @@ import { loginForUpdate } from '../bridge/doubao-update-login.js';
 import { DoubaoACP } from '../bridge/doubao-acp.js';
 import { hasNewerRelease } from '../src/doubao-updates.js';
 import { setTimeout as delay } from 'node:timers/promises';
-import { doubaoCommand, macCliBaseline, requireCompatibleCli } from '../bridge/doubao-command.js';
+import { doubaoCommand, cliBaseline, requireCompatibleCli } from '../bridge/doubao-command.js';
 import { activateInstallation, ownsService, recoverPendingActivation, validateTarget } from './doubao-activation.mjs';
 import { health } from './doubao-service.js';
 import { publicUpdateFailure, updateFailure } from '../bridge/doubao-update-issues.js';
@@ -89,7 +89,8 @@ export async function ensureCliRuntime(runtime, install) {
 }
 
 function cliVersion(binary) {
-  const result = spawnSync(binary, ['--version'], { encoding:'utf8', timeout:10000 });
+  const command = doubaoCommand(binary, ['--version']);
+  const result = spawnSync(command.file, command.args, { encoding:'utf8', windowsHide:true, timeout:10000 });
   return result.status === 0 && /^doubao (\d+\.\d+\.\d+)$/.exec(result.stdout.trim())?.[1];
 }
 
@@ -105,8 +106,7 @@ async function verifyCliConnection(binary, cwd) {
   const client = new DoubaoACP({binary, cwd});
   // Initialize only. No session, prompt or access to the user's conversation.
   try {
-    const info = await client.start(10000);
-    requireCompatibleCli(info.agentInfo?.version, 'darwin');
+    await client.start(10000);
   } finally {
     await client.close();
   }
@@ -120,7 +120,7 @@ async function stageCliUpgrade(runtime, install) {
   const { default: installer } = await import(pathToFileURL(path.join(scripts, 'install.cjs')));
   const { default: updates } = await import(pathToFileURL(path.join(scripts, 'update.cjs')));
   const config = await readRecord(path.join(runtime.packageRoot, 'artifacts.json'));
-  installer.validateConfig(config, macCliBaseline);
+  installer.validateConfig(config, cliBaseline);
   runtime.directory(root);
   const artifact = config.platforms[runtime.platform];
   const cached = path.join(root, 'downloads', artifact.sha256.toLowerCase());
@@ -132,14 +132,14 @@ async function stageCliUpgrade(runtime, install) {
     await fs.rm(temporary, { recursive:true, force:true });
   }
   return async () => {
-    if (!hasNewerRelease(runtime.checkCurrent(root), macCliBaseline)) return;
+    if (!hasNewerRelease(runtime.checkCurrent(root), cliBaseline)) return;
     const updater = path.join(root, 'current', runtime.updaterName);
     for (let attempt = 0; updates.runtimeBusy(updater, root); attempt++) {
       if (attempt >= 12) throw updateFailure('doubao_upgrade');
       await delay(250);
     }
     // Do not start a new download while the service is offline.
-    if (hasNewerRelease(runtime.checkCurrent(root), macCliBaseline)) {
+    if (hasNewerRelease(runtime.checkCurrent(root), cliBaseline)) {
       await fs.access(cached);
       install();
     }
@@ -245,10 +245,9 @@ async function main() {
   if(binary&&!await fs.stat(binary).then(()=>true).catch(()=>false))binary=undefined;
   if(!binary){const found=spawnSync(process.platform==='win32'?'where.exe':'/usr/bin/which',['doubao'],{encoding:'utf8'});if(found.status===0)binary=found.stdout.trim().split(/\r?\n/)[0];}
   if (binary && !path.isAbsolute(binary)) throw Error('豆包 CLI 路径无效。');
-  const mac = process.platform === 'darwin';
-  let version = mac && binary && cliVersion(binary);
+  let version = binary && cliVersion(binary);
   let upgradeCli;
-  if (!binary || hasNewerRelease(version, macCliBaseline) || (mac && repair && !version)) {
+  if (!version || hasNewerRelease(version, cliBaseline)) {
     const cliRoot = path.join(destination, 'scripts', 'agent-runtime');
     const scripts = path.join(cliRoot, 'node_modules/@bytedance/doubao-cli/scripts');
     if (!reusable) npm(['ci', '--omit=dev', '--ignore-scripts'], cliRoot);
@@ -257,15 +256,15 @@ async function main() {
       cwd: cliRoot, stdio: 'pipe', windowsHide: true,
     });
     const current = await ensureCliRuntime(runtime, install);
-    binary = path.join(cliRoot, 'node_modules/.bin', mac ? 'doubao' : 'doubao.cmd');
-    if (mac && hasNewerRelease(current, macCliBaseline)) {
+    binary = path.join(cliRoot, 'node_modules/.bin', process.platform === 'win32' ? 'doubao.cmd' : 'doubao');
+    if (hasNewerRelease(current, cliBaseline)) {
       if (previous) upgradeCli = await stageCliUpgrade(runtime, install);
       else install();
     }
-    if (mac && !upgradeCli) version = cliVersion(binary);
+    if (!upgradeCli) version = cliVersion(binary);
   }
   if (!upgradeCli) {
-    if (mac) requireCompatibleCli(version);
+    requireCompatibleCli(version);
     checkCliFeatures(binary);
   }
   const authCommand=doubaoCommand(binary,['auth','status','--verify']);
@@ -287,7 +286,7 @@ async function main() {
       process.exit(needsLogin?4:5);
     }
   }
-  if (mac && previous && !upgradeCli) await verifyCliConnection(binary, data);
+  if (previous && !upgradeCli) await verifyCliConnection(binary, data);
   const {service,withServiceLock}=await import(pathToFileURL(path.join(destination,'scripts/doubao-service.js')));
   const next = {release:destination,binary,data,port,label,version:release.version};
   const completed = await withServiceLock(port, async maintenanceGuard => {

@@ -83,7 +83,7 @@
   let setupExpired = $state(false);
   let approvalFile = $state('');
   let syncDelayed = $state(false);
-  let setupCanvas = $state<HTMLCanvasElement>();
+  let setupCanvas = $state<HTMLCanvasElement>(), recoveryCanvas = $state<HTMLCanvasElement>();
   let view = $state<View>('chat'), popover = $state<Popover | null>(null);
   let connection = $state<Connection>('initial'), error = $state('');
   let synchronization = $state<Synchronization>('syncing');
@@ -144,10 +144,10 @@
     return connectorUpdate;
   });
   const canRepair = $derived(connectorUpdate.canRepair === true && !!installed.connector && recoveryVersion === installed.connector);
-  const autoTarget = $derived(availableUpdate?.version || (canRepair && connectorUpdate.startupIssue === 'doubao_upgrade'
-    && linkIssue === 'doubao' ? recoveryVersion : undefined));
+  const needsCliUpdate = $derived(linkIssue === 'doubao' && connectorUpdate.startupIssue === 'doubao_upgrade');
+  const autoTarget = $derived(availableUpdate?.version || (canRepair && needsCliUpdate ? recoveryVersion : undefined));
   const autoEnabled = $derived(CONNECTOR_PORT === 4322 && connectorUpdate.backgroundUpdate !== false && !connectorAhead);
-  const retryPending = $derived(autoEnabled && !!availableUpdate && failure === connectorUpdate && retryableConnectorFailure(connectorUpdate));
+  const retryPending = $derived(autoEnabled && !!autoTarget && failure === connectorUpdate && retryableConnectorFailure(connectorUpdate));
   const feedback = $derived(!retryPending && failure && updateFeedback(failure, hasUpdateDestination));
   const assistantFallback = $derived(token && recoveryVersion && !feedback && recoveryNeeded);
   const needsHelper = $derived(needsMigration || updater === 'legacy' && !!availableUpdate);
@@ -192,7 +192,13 @@
   const connected = $derived(connection === 'online');
   const synchronized = $derived(connected && synchronization === 'synced');
   const connecting = $derived(connection === 'connecting' || connection === 'initial');
-  const connectionLabel = $derived(linkIssue === 'doubao' ? '等待豆包' : connection === 'incompatible' ? '版本不兼容' : connected
+  const upgradeRequired = $derived((connection === 'incompatible' && !connectorAhead) || needsCliUpdate);
+  const upgradeBlocked = $derived(!updating && (hasUpdate || releaseError || reviewedCatalog && !autoTarget ||
+    !!autoTarget && updater === 'available' && !autoEnabled));
+  const inlineRecovery = $derived(upgradeRequired || (!draft && awaitingService && !connected));
+  const coldRecovery = $derived(inlineRecovery && !draft);
+  const upgradingToConnect = $derived(upgradeRequired && !upgradeBlocked);
+  const connectionLabel = $derived(upgradingToConnect ? '正在更新' : upgradeRequired ? '需要更新' : linkIssue === 'doubao' ? '等待豆包' : connection === 'incompatible' ? '版本不兼容' : connected
     ? synchronization === 'synced' ? '已连接' : '正在同步'
     : awaitingService || connection === 'reconnecting' ? '正在重连' : connecting ? '正在连接' : setup ? '等待连接' : '未连接');
   const selectedModel = $derived(capabilities?.models?.find((m: any) => m.id === model));
@@ -202,7 +208,7 @@
   const hasTeamSkills = $derived(skills.some(s => s.scope === 'plugin' && s.ready));
   const hasSkills = $derived(skills.some(s => s.ready));
   const selectedSkill = $derived(skills.find(s => (draft?.skillKey ? s.key === draft.skillKey : s.name === skill) && s.ready));
-  const skillInvalid = $derived(!!skill && !selectedSkill);
+  const skillInvalid = $derived(synchronized && !linkIssue && !!skill && !selectedSkill);
   const selectionCount = $derived(selection?.total ?? selection?.nodes?.length ?? 0);
   const selectionTitle = $derived(selectionCount === 1 ? selection.nodes[0]?.name || '1 个图层' : selectionCount ? `${selectionCount} 个图层` : '未选中图层');
   const waitingElsewhere = $derived(chats.filter(chat => chat.id !== chatId && chat.state?.startsWith('waiting_')));
@@ -220,7 +226,8 @@
   const selectionOverflow = $derived(selectionCount > 12 && !draft?.detached);
   const skill = $derived(draft?.skill || '');
   const permissionMode = $derived(draft?.permissionMode ?? savedPermissionMode);
-  const canSend = $derived(!draft?.historyOnly && synchronized && !linkIssue && !switching && !busy && !sending && !addingFiles && !openingChat && !selectionOverflow && (!skill || !!selectedSkill) && !!selectedModel &&
+  const readyToSend = $derived(synchronized && !linkIssue && !switching);
+  const canSend = $derived(!draft?.historyOnly && readyToSend && !busy && !sending && !addingFiles && !openingChat && !selectionOverflow && (!skill || !!selectedSkill) && !!selectedModel &&
     !!draft && !!(draft.prompt.trim() || skill || draft.attachments.length));
 
   const replies = $derived(doubaoReplies(events, state,
@@ -234,18 +241,21 @@
     : undefined);
   const welcome = $derived(!messages.length && !busy);
   const processing = $derived(busy && state !== 'waiting_permission' && state !== 'waiting_input');
-  const miniState = $derived(!connected ? (token ? 'interrupted' : 'idle') : state.startsWith('waiting_') ? state
+  const miniState = $derived(upgradingToConnect ? 'running' : !connected ? (token ? 'interrupted' : 'idle') : state.startsWith('waiting_') ? state
     : waitingElsewhere[0]?.state ?? (anyBusy ? 'running' : state));
   const mini = $derived(miniStatus(miniState));
+  const miniLabel = $derived(upgradeRequired ? connectionLabel : mini.label);
   const modelTitle = $derived((selectedModel?.name || selectedModel?.id || '暂无模型') +
     (selectedModel?.efforts?.includes(effort) ? ' · ' + (effortLabels[effort] || effort) : ''));
-  const pending = $derived(awaitingService || connecting || connection === 'reconnecting' || switching || (connected && !synchronized));
-  const upgradingToConnect = $derived(connection === 'incompatible' && autoEnabled && !hasUpdate
-    && (checkingReleases || !!availableUpdate || updating));
-  const topoLabel = $derived(verifyingUpdate ? '正在重新连接' :
+  const pending = $derived(upgradingToConnect || awaitingService || connecting || connection === 'reconnecting' || switching || (connected && !synchronized));
+  const upgradeMessage = $derived(retryPending ? '更新暂时中断，稍后会自动重试。' :
+    connectorUpdate.phase === 'waiting' ? '等进行中的任务结束后自动更新。' :
+    connectorUpdate.phase === 'installing' ? '正在安装更新，完成后会自动恢复对话。' :
+    updating ? '正在准备更新，已有任务会继续运行。' : '正在检查更新…');
+  const topoLabel = $derived(upgradingToConnect ? '正在更新设计同桌…' : verifyingUpdate ? '正在重新连接' :
     linkIssue === 'account' ? '豆包账号已切换' : linkIssue === 'authorization' ? '连接授权已失效' :
     linkIssue === 'doubao' ? '等待豆包工作就绪' : linkIssue === 'connector' ? '正在重连本机连接器' :
-    upgradingToConnect ? '正在更新设计同桌…' : switching ? '正在更新连接器' :
+    switching ? '正在更新连接器' :
     pending ? '正在连接豆包工作' : connected ? '已连接豆包工作' : connection === 'incompatible' ? '版本不兼容' :
     detectedVersion ? '等待授权' : '未检测到连接器');
   const pageTitle = $derived([selection?.fileName, selection?.pageName].filter(Boolean).join(' / '));
@@ -341,21 +351,16 @@
     return result;
   }
 
-  async function readCapabilities(current: () => boolean, negotiate = false) {
-    const next = await api('/capabilities', undefined, AbortSignal.timeout(syncReadTimeout));
-    if (current() && negotiate) recordInstalled(next);
-    return next;
+  function readCapabilities() {
+    return api('/capabilities', undefined, AbortSignal.timeout(syncReadTimeout));
   }
 
   function save() { sendNative({ type: 'save-config', token, chatId }); }
   function fail(e: unknown) { error = e instanceof Error ? e.message : String(e); }
 
-  // Never merge delayed reads across a reconnect or pairing change. A protocol
-  // mismatch closes its own socket before the caller can report that error.
   function connectionGuard() {
     const generation = socketGeneration, pairing = token;
-    return (allow?: 'incompatible') => !disposed && pairing === token &&
-      (generation === socketGeneration || allow === 'incompatible' && connection === 'incompatible');
+    return () => !disposed && pairing === token && generation === socketGeneration;
   }
 
   function closeSocket() {
@@ -657,7 +662,10 @@
     if (handleAccountIssue(e)) return;
     if (e?.issue === 'doubao_starting' || e?.issue === 'doubao_upgrade') {
       pauseHistory();
-      if (e.issue === 'doubao_upgrade' && !connectorUpdate.startupIssue) void readConnectorUpdate();
+      if (e.issue === 'doubao_upgrade' && !connectorUpdate.startupIssue) {
+        connectorUpdate.startupIssue = e.issue;
+        void readConnectorUpdate();
+      }
       return;
     }
     if (e?.status === 401) {
@@ -711,21 +719,18 @@
           clearTimeout(handshake);
           let next;
           try {
-            next = await readCapabilities(isCurrent, true);
-            if (!isCurrent()) return;
-            validateCapabilities(next);
+            next = await readCapabilities();
+            if (!isCurrent() || !validateCapabilities(next)) return;
           } catch (e) {
             if (isCurrent()) {
               connectionFailure(e);
               if (isCurrent()) lost();
             }
-            if (connection === 'incompatible') fail(e);
             return;
           }
           connection = 'online';
           // The original pairing can recover while the user is still looking at the download.
           if (setup?.panel && !loginUpdate) setup = undefined;
-          connectorAhead = false;
           statusUnavailableSince = 0;
           recoveryNeeded = false;
           clearVerifiedRecovery(installed.connector);
@@ -780,7 +785,7 @@
     const current = () => valid() && connection === 'reconnecting';
     if (!current()) return;
     try {
-      const next = await api('/capabilities', undefined, AbortSignal.timeout(syncReadTimeout));
+      const next = await readCapabilities();
       if (!current()) return;
       if (next.connected) return connectEvents();
       linkIssue = 'doubao';
@@ -819,7 +824,7 @@
 
   function beginInventory() {
     const valid = connectionGuard(), revision = ++inventoryRevision;
-    const current = (allow?: 'incompatible') => revision === inventoryRevision && valid(allow);
+    const current = () => revision === inventoryRevision && valid();
     return { current, revision };
   }
 
@@ -828,27 +833,25 @@
     const { revision, current } = beginInventory();
     readingInventory = revision;
     try {
-      const next = await readCapabilities(current, !connected);
+      const next = await readCapabilities();
       if (!current()) return;
       if (connected) validateCapabilities(next);
-      else {
-        recordInstalled(next);
-        if (connection === 'offline' && (next.canvas?.protocol !== executorProtocol || !next.connected || next.accountStatus === 'unavailable')) validateCapabilities(next);
-        if ((connection === 'incompatible' || connection === 'offline') && next.canvas?.protocol === executorProtocol && next.connected) {
-          void connect(connection === 'incompatible' || !draft, next);
-        }
-      }
+      else if (connection === 'offline' || connection === 'incompatible') {
+        if (next.canvas?.protocol === executorProtocol && next.connected) void connect(connection === 'incompatible' || !draft, next);
+        else validateCapabilities(next);
+      } else recordInstalled(next);
     } catch (e: any) {
-      if (!current('incompatible')) return;
-      if (connection === 'incompatible') { if (!e?.network) fail(e); }
-      else connectionFailure(e);
+      if (!current()) return;
+      // A service restart is expected while the installer switches versions.
+      if (connection === 'incompatible' && (e?.network || (e?.issue === 'doubao_starting' && updating))) return;
+      connectionFailure(e);
     } finally {
       if (readingInventory === revision) readingInventory = 0;
     }
   }
 
   function refreshOnReturn() {
-    if (!disposed && connected && !document.hidden && !minimized) void syncInstalled();
+    if (!disposed && (connected || upgradeRequired) && !document.hidden && !minimized) void syncInstalled();
   }
 
   function decodeUpdate(status: any): UpdateStatus {
@@ -926,7 +929,7 @@
           setLocalIssue(updateIssue(e), repairFor?.version, { receiptError: true, missingBytes: e.missingBytes });
           return false;
         }
-        if (updating || verifyingUpdate || connectorOffline) noteUpdateDelay();
+        if (updating || verifyingUpdate || connectorOffline || upgradeRequired) noteUpdateDelay();
         if ([404, 405].includes(e?.status) && installed.connector) {
           updater = 'legacy';
           return true;
@@ -941,7 +944,7 @@
 
   // Downloads may overlap a turn. The installer owns the cross-file idle check.
   const canAutoUpdate = $derived(autoEnabled && (connected || connection === 'incompatible' ||
-    linkIssue === 'doubao' && connectorUpdate.startupIssue === 'doubao_upgrade')
+    needsCliUpdate)
     && !updating && !feedback && !recoveryNeeded && !migrationTarget && !checkingReleases
     && !updateNotice && !downloadingHelper && updater === 'available');
 
@@ -1114,6 +1117,12 @@
     return installed.manifest || installed.connector === '0.2.20' || installed.connector === '0.2.21';
   }
 
+  async function retryUpgrade() {
+    if (checkingReleases || updating) return;
+    checkedAt = 0;
+    await Promise.all([checkReleases(true), readConnectorUpdate()]);
+  }
+
   async function checkReleases(force = false) {
     if (!token || !canCheckReleases()) return;
     const pairing = token, now = Date.now();
@@ -1157,15 +1166,29 @@
     if (next.accountScope) accountScope = next.accountScope;
     recordInstalled(next);
     if (next.canvas?.protocol !== executorProtocol) {
+      const entering = connection !== 'incompatible';
       linkIssue = '';
       connection = 'incompatible';
       capabilities = null;
       synchronization = 'syncing';
-      closeSocket();
-      void showView('settings', false);
-      connectorAhead = next.canvas?.protocol > executorProtocol;
-      throw Error(connectorAhead ? '关闭并重新打开插件后即可使用新版设计同桌。' : '当前连接器需要更新。');
+      const ahead = next.canvas?.protocol > executorProtocol;
+      if (entering || ahead !== connectorAhead) {
+        closeSocket();
+        drawer = false;
+        popover = null;
+        connectorAhead = ahead;
+        if (ahead) {
+          error = '关闭并重新打开插件后即可使用新版设计同桌。';
+          void showView('settings', false);
+        } else {
+          error = '';
+          if (view !== 'chat') void showView('chat', false);
+          void readConnectorUpdate();
+        }
+      }
+      return false;
     }
+    connectorAhead = false;
     if (next.accountStatus === 'unavailable') {
       throw Object.assign(Error('正在确认豆包账号。'), { issue: 'account_unavailable' });
     }
@@ -1174,6 +1197,7 @@
     }
     linkIssue = '';
     capabilities = next;
+    return true;
   }
 
   async function refreshConnection(automatic = false) {
@@ -1185,14 +1209,13 @@
     try {
       const next = await api('/refresh', {}, AbortSignal.timeout(automatic ? 15000 : 75000));
       if (!current()) return;
-      validateCapabilities(next);
-      if (automatic) return;
+      if (!validateCapabilities(next) || automatic) return;
       if (!selectedModel) changeModel(capabilities.preferred?.model);
       else if (!selectedModel.efforts?.includes(effort)) changeModel(model);
       await refreshHistory();
       return current();
     } catch (e: any) {
-      if (!current('incompatible')) return;
+      if (!current()) return;
       if (e?.issue || e?.status === 401) connectionFailure(e);
       else if (!automatic) fail(e);
     } finally {
@@ -1210,9 +1233,8 @@
     let verified = false;
     try {
       // Verify the team account before requesting any stored conversation.
-      const next = verifiedCapabilities ?? await readCapabilities(current, true);
-      if (!current()) return;
-      validateCapabilities(next);
+      const next = verifiedCapabilities ?? await readCapabilities();
+      if (!current() || !validateCapabilities(next)) return;
       verified = true;
       void readConnectorUpdate();
       await refreshHistory();
@@ -1224,7 +1246,7 @@
       if (returnToChat && view !== 'setup') await showView('chat', false);
       if (view === 'chat' && !awayFromLatest) await scrollToLatest();
     } catch (e: any) {
-      if (!current('incompatible')) return;
+      if (!current()) return;
       if (e?.code === 'history_full' && chats.length) {
         chatId = '';
         connectEvents();
@@ -1233,14 +1255,12 @@
         fail(e);
         return;
       }
-      if (connection !== 'incompatible') {
-        connection = 'offline';
-        if (!verified || e?.network || e?.status === 401 || e?.issue) connectionFailure(e);
-        if (!current()) return;
-      }
+      connection = 'offline';
+      if (!verified || e?.network || e?.status === 401 || e?.issue) connectionFailure(e);
+      if (!current()) return;
       void readConnectorUpdate();
       if (!awaitingService) fail(e);
-      if (!draft && view !== 'setup') await showView('settings', false);
+      if (!draft && view !== 'setup' && !inlineRecovery) await showView('settings', false);
     }
   }
 
@@ -1504,7 +1524,7 @@
         owner.selectionFailed = true;
         throw e;
       });
-      if (!synchronized || endpoint !== socketGeneration || !ownsDraft()) {
+      if (!readyToSend || endpoint !== socketGeneration || !ownsDraft()) {
         throw Error('消息未发送。请等连接和同步完成后再试。');
       }
       const retry = owner.retry || (sameAttempt && previous);
@@ -1763,7 +1783,7 @@
   $effect(() => {
     if (!token) return;
     const probe = connection === 'incompatible' || (connection === 'offline' && awaitingService) || (connected && linkIssue === 'doubao');
-    const update = updating || verifyingUpdate || connection === 'incompatible';
+    const update = updating || verifyingUpdate || upgradeRequired;
     if (!probe && !update) return;
     const timer = setInterval(() => {
       if (probe) void syncInstalled();
@@ -1777,7 +1797,7 @@
     const updateTimer = setInterval(() => {
       // The first lookup happens after mount. Use its timestamp to avoid
       // skipping the first 30-minute check by a few milliseconds.
-      if (connection !== 'initial') void checkReleases(releaseError);
+      if (connection !== 'initial') void checkReleases(releaseError || upgradeRequired && !autoTarget);
       if (availableUpdate && (updater === 'unknown' || connectorUpdate.backgroundUpdate === false)) void readConnectorUpdate();
     }, updateRetryInterval);
     const healthTimer = setInterval(() => { if (connected) void checkHealth(); }, 15000);
@@ -1801,7 +1821,7 @@
   });
 
   $effect(() => {
-    const sky = setupCanvas || welcomeCanvas;
+    const sky = setupCanvas || recoveryCanvas || welcomeCanvas;
     if (!sky) return;
     const motion = createMotion(panel, sky, miniCanvas);
     $effect(() => {
@@ -2007,21 +2027,30 @@
 {#snippet recovery()}
   {#if token || installed.connector}
     <div class="vd-service">
-      {#if linkIssue === 'doubao' && !feedback}
-        {#if mac && !updating && !autoTarget && connectorUpdate.startupIssue !== 'doubao_upgrade'}
+      {#if upgradeRequired && !feedback && !needsHelper && !migrationTarget && !recoveryNeeded}
+        {#if upgradingToConnect}
+          <p role="status">{upgradeMessage}</p>
+        {:else if releaseError || !autoTarget}
+          <p role="status">{releaseError ? '暂时无法检查更新，联网后会自动重试。' : '更新还未就绪，稍后会自动重试。'}</p>
+          <button type="button" class="vd-action is-compact" disabled={checkingReleases} onclick={retryUpgrade}>重新检查</button>
+        {:else if !autoEnabled}
+          <button type="button" class="vd-action is-compact" onclick={() => updateConnector(autoTarget!)}>更新并重新连接</button>
+        {/if}
+      {:else if linkIssue === 'doubao' && !feedback && !upgradeRequired}
+        {#if mac && !updating && !autoTarget}
           <button type="button" class="vd-action is-compact" disabled={downloadingHelper} onclick={recoverPanel}>登录豆包工作</button>
         {:else if !updating && !autoTarget && canRepair}
           <button type="button" class="vd-action is-compact" onclick={() => updateConnector(installed.connector)}>修复连接</button>
         {:else if !updating && !canAutoUpdate && availableUpdate && updater === 'available'}
           <button type="button" class="vd-action is-compact" onclick={() => updateConnector(availableUpdate!.version)}>更新并重新连接</button>
         {:else if !updating}
-          <p role="status">{connectorUpdate.startupIssue === 'doubao_upgrade' ? '正在等待豆包更新，完成后会自动连接。' : '正在等待豆包工作就绪，恢复后会自动连接。'}</p>
+          <p role="status">正在等待豆包工作就绪，恢复后会自动连接。</p>
         {/if}
       {:else if linkIssue === 'connector' && (!switching || recoveryNeeded)}
         {#if migrationHint}
           <p role="status">{migrationHint}</p>
         {:else}
-          <p role="status">{recoveryNeeded ? '仍未连接。修复会保留你的对话和草稿。' : '正在自动重连，你可以继续编辑草稿。'}</p>
+          <p role="status">{recoveryNeeded ? '仍未连接。修复会保留你的对话和草稿。' : draft ? '正在自动重连，你可以继续编辑草稿。' : '正在恢复连接…'}</p>
         {/if}
         {#if recoveryNeeded}
           <button type="button" class="vd-action is-compact" disabled={downloadingHelper}
@@ -2038,7 +2067,7 @@
         {#if feedback.action === 'copy'}
           {@render repairPrompt(feedback.issue, helperFailed ? migrationHint : feedback.message)}
         {:else}
-          <p role="status">{feedback.message}</p>
+          <p role="status">{upgradeRequired && feedback.issue === 'restored' ? '更新未完成，已保留原来的对话。' : feedback.message}</p>
           <div class="vd-recovery-actions">
             {#if storageOpened && feedback.action === 'storage'}
               <button type="button" class="vd-action is-compact" disabled={actionBusy} onclick={() => recoverUpdate('retry', feedback!.issue)}>腾出空间后重试</button>
@@ -2074,16 +2103,14 @@
         <p role="status">未能检查更新，请稍后刷新。</p>
       {:else if canRepair && connected && !updating}
         <button type="button" class="vd-action is-compact is-quiet" onclick={() => updateConnector(installed.connector)}>修复连接</button>
-      {:else if connection === 'incompatible' && reviewedCatalog && !availableUpdate}
-        {@render repairPrompt('repair', '暂时没有可安装的兼容版本。')}
       {/if}
       {#if catalogMessage}<p role="status">{catalogMessage}</p>
       {:else if reviewedCatalog && !releases.connector && connectorUpdate.phase === 'failed' && updateIssue(connectorUpdate) === 'release_changed'}
         <p role="status">暂时没有可获取的正式版本。</p>
       {/if}
       {#if updateNotice && !feedback}<p role="status">{updateNotice}</p>{/if}
-      {#if token && (connection === 'incompatible' || connectorUpdate.phase === 'waiting' || migrationTarget)}
-        {#key token}<DoubaoUpdateInteractions {api} />{/key}
+      {#if token && !switching && (connection === 'incompatible' || connectorUpdate.phase === 'waiting' || migrationTarget)}
+        {#key token}<DoubaoUpdateInteractions {api} showActive={connection === 'incompatible'} />{/key}
       {/if}
     </div>
   {/if}
@@ -2097,7 +2124,7 @@
       <button type="button" class="vd-action is-compact" disabled={downloadingHelper} onclick={recoverPanel}>{downloadingHelper ? '正在准备…' : '重新授权'}</button>
     {/if}
   {:else if token}
-    {#if !(linkIssue === 'connector' && recoveryNeeded || linkIssue === 'doubao' && (canRepair || availableUpdate || feedback))}
+    {#if !upgradeRequired && !(linkIssue === 'connector' && recoveryNeeded || linkIssue === 'doubao' && (canRepair || availableUpdate || feedback))}
       <button type="button" class="vd-action is-compact" disabled={connecting || updating} onclick={retryConnection}>重新连接</button>
     {/if}
   {:else}
@@ -2139,13 +2166,13 @@
     {/key}
   {/if}
   <button id="restore-btn" type="button" bind:this={restoreButton} disabled={resizingPanel} onclick={togglePanel}
-    aria-label={'展开设计同桌，' + mini.label} data-mode={mini.mode}>
+    aria-label={'展开设计同桌，' + miniLabel} data-mode={mini.mode}>
     <span class="vd-status-dot" class:is-waiting={mini.mode.startsWith('waiting')} aria-hidden="true"></span>
-    <span id="mini-label" aria-live="polite">{mini.label}</span>
+    <span id="mini-label" aria-live="polite">{miniLabel}</span>
     <canvas id="mini-art" width="228" height="114" bind:this={miniCanvas} aria-hidden="true"></canvas>
     {@html icon('restore')}
   </button>
-  <button id="history-drawer-btn" type="button" class="vd-conv-select" class:is-active={drawer} class:vd-hidden={view !== 'chat'}
+  <button id="history-drawer-btn" type="button" class="vd-conv-select" class:is-active={drawer} class:vd-hidden={view !== 'chat' || coldRecovery}
     title={drawer ? '收起历史对话' : '打开历史对话'} aria-label={drawer ? '收起历史对话' : waitingElsewhere.length ? '历史对话，' + waitingElsewhere.length + ' 个等你处理' : '打开历史对话'} aria-expanded={drawer}
     disabled={!connected || !!linkIssue} aria-controls="history-drawer" bind:this={historyButton} onclick={() => { drawer = !drawer; preview=null; popover=null; }}>
     {@html icon('history')}
@@ -2155,7 +2182,7 @@
   </button>
   <div class="vd-masthead" inert={drawer}>
     <div class="vd-brand"><span class="vd-logo">{@html mark()}</span><strong>Vizzie Deskmate</strong><span class="vd-brand-cn">设计同桌</span></div>
-    <div id="conv-bar" class="vd-conv-bar" class:vd-hidden={view !== 'chat'}>
+    <div id="conv-bar" class="vd-conv-bar" class:vd-hidden={view !== 'chat' || coldRecovery}>
       <div class="vd-conv-left">
         {#if renaming && renaming === chatId && !drawer}
           {@render titleInput(chatId,chatTitle,true)}
@@ -2194,7 +2221,15 @@
     </div>
   {/if}
   <div id="view-chat" class="vd-body" class:vd-hidden={view !== 'chat'} inert={drawer}>
-    <div id="messages-area" class="vd-messages vd-scroll" role="log" aria-label="对话" bind:this={messagesElement} onscroll={trackScroll}>
+    {#if view === 'chat' && inlineRecovery}
+      <section class="vd-upgrade vd-scroll" class:is-empty={!draft} aria-label={upgradeRequired ? '更新设计同桌' : '恢复连接'}>
+        {#if !draft}
+          <div class="flight"><canvas width="800" height="288" aria-hidden="true" bind:this={recoveryCanvas}></canvas></div>
+        {/if}
+        {@render recovery()}
+      </section>
+    {/if}
+    <div id="messages-area" class="vd-messages vd-scroll" class:vd-hidden={coldRecovery} role="log" aria-label="对话" bind:this={messagesElement} onscroll={trackScroll}>
       <DoubaoWelcome visible={welcome} bind:canvas={welcomeCanvas} {skills} {skill} selectedKey={draft?.skillKey || ''} {accountScope} {favorites} {favorite} {choose} preview={previewSkill} {expand}
         showSkills={hasSkills} suggest={(text: string) => promptInput?.suggest(text)} disabled={!draft || sending} />
       {#if !welcome}
@@ -2208,7 +2243,7 @@
       {/if}
     </div>
     {#if popover}<button type="button" id="popover-scrim" class="vd-scrim" aria-label="关闭浮层" tabindex="-1" onclick={() => popover=null}></button>{/if}
-    <div class="vd-footer" bind:this={footer}>
+    <div class="vd-footer" class:vd-hidden={coldRecovery} bind:this={footer}>
       <div class="vd-context-row">
         <button id="selection-btn" type="button" class="vd-layer-ref vd-frame-pill" class:is-active={popover==='selection'} title={draft?.detached ? '恢复附带选区' : selectionTitle}
           disabled={!inputDraft || sending || !selectionCount && !draft?.detached} aria-expanded={popover==='selection'} bind:this={selectionButton}
@@ -2223,10 +2258,9 @@
         </button>
         <span id="page-context" class="vd-page-label" title={pageTitle}>{@html icon('page')}<span class="vd-page-label-text">{pageTitle}</span></span>
       </div>
-      {#if selectionOverflow || (synchronized && skill && !selectedSkill) || (failedDraft && !error && !sending)}
+      {#if selectionOverflow || (failedDraft && !error && !sending)}
         <div class="vd-notice" role="alert">
           <span>{selectionOverflow ? '最多附带 12 个图层，请缩小选区。' :
-            synchronized && skill && !selectedSkill ? '所选技能不可用，请删除标签或选择其他技能。' :
             failedDraft?.notices[0]?.text || replyLabels.not_sent}</span>
           {#if selectionOverflow && capabilities?.detachedSelection}
             <button type="button" class="vd-target-confirm" onclick={toggleSelection}>仅提问</button>
