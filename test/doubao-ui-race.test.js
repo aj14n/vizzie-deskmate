@@ -143,7 +143,7 @@ test('each update issue offers its own recovery and unclassified receipts never 
   const expected = {
     access_denied: 'releases', network: 'retry', release_changed: 'catalog', package_invalid: 'retry',
     package_pending: 'catalog', doubao_login: 'login', disk_full: 'storage', restored: 'retry', repair: 'copy', interrupted: 'retry',
-    local_problem: 'copy', policy_blocked: 'copy', uninstalled: 'copy',
+    doubao_upgrade: 'retry', local_problem: 'retry', policy_blocked: 'copy', uninstalled: 'copy',
   };
   for (const [issue, action] of Object.entries(expected)) assert.equal(updateFeedback({ issue }, () => true).action, action);
   assert.equal(updateFeedback({ issue: 'access_denied' }, () => true).label, '查看发布页');
@@ -151,7 +151,7 @@ test('each update issue offers its own recovery and unclassified receipts never 
   assert.match(updateFeedback({ issue: 'disk_full', missingBytes: 1048577 }, () => true).message, /2 MB/);
   assert.doesNotMatch(updateFeedback({ issue: 'disk_full', missingBytes: -8 }, () => true).message, /MB/);
   assert.equal(updateFeedback({ issue: 'package_invalid', failureCount: 2 }, () => true).action, 'copy');
-  assert.equal(updateFeedback({ issue: 'restored', failureCount: 2 }, () => true).action, 'copy');
+  assert.equal(updateFeedback({ issue: 'restored', failureCount: 2 }, () => true).action, 'retry');
   for (const issue of ['doubao_login', 'network', 'disk_full', 'policy_blocked', 'access_denied']) {
     assert.equal(updateFeedback({ issue, failureCount: 3 }, () => true).action, expected[issue]);
   }

@@ -113,7 +113,7 @@
   type Release = { version: string; url: string; sha256: string; commit: string; size: number };
   let releases = $state<{connector?: Release}>({});
   type UpdateStatus = { phase: 'idle' | 'preparing' | 'waiting' | 'installing' | 'done' | 'failed'; version?: string; error?: string; issue?: string;
-    backgroundUpdate?: boolean; attemptId?: string; failureCount?: number; missingBytes?: number };
+    backgroundUpdate?: boolean; startupIssue?: string; attemptId?: string; failureCount?: number; missingBytes?: number };
   type Recovery = { issue: 'doubao_login'; attemptId: string };
   type RecoveryScope = { pairing: string; version?: string; offline?: boolean; receiptError?: boolean; missingBytes?: number };
   let connectorUpdate = $state<UpdateStatus>({ phase: 'idle' });
@@ -147,7 +147,7 @@
   const recoveryVersion = $derived(releases.connector?.version);
   const failure = $derived.by(() => {
     if (updating) return null;
-    if (helperFailed || actionIssue || updateIncomplete) return { phase: 'failed', version: repairFor?.version || recoveryVersion, issue: actionIssue || 'local_problem', missingBytes: repairFor?.missingBytes };
+    if (helperFailed || actionIssue || updateIncomplete) return { phase: 'failed', version: repairFor?.version || recoveryVersion, issue: helperFailed ? 'repair' : actionIssue || 'local_problem', missingBytes: repairFor?.missingBytes };
     if (migrationTarget || updater === 'legacy' || connectorUpdate.phase !== 'failed') return null;
     if (reviewedCatalog && connectorUpdate.version !== releases.connector?.version) return null;
     return connectorUpdate;
@@ -709,7 +709,7 @@
       connection = 'offline';
       synchronization = 'syncing';
       void showView('settings', false);
-    } else if (['doubao_starting', 'doubao_unavailable', 'account_unavailable'].includes(e?.issue) || e?.status === 400) {
+    } else if (['doubao_starting', 'doubao_upgrade', 'doubao_unavailable', 'account_unavailable'].includes(e?.issue) || e?.status === 400) {
       linkIssue = 'doubao';
     } else if (!connected) {
       linkIssue = 'connector';
@@ -977,6 +977,7 @@
       try {
         const status = await api('/connector-update', undefined, AbortSignal.timeout(syncReadTimeout));
         if (!current()) return;
+        if (!connected && status?.installed?.version) recordInstalled(status.installed);
         const legacy = needsMigration || status?.updateProtocol !== 2;
         // Observe an older updater's active job before offering migration.
         const next: UpdateStatus = legacy && !['preparing', 'waiting', 'installing'].includes(status?.phase)
@@ -1020,7 +1021,8 @@
   }
 
   // Downloads may overlap a turn. The installer owns the cross-file idle check.
-  const canAutoUpdate = $derived(autoEnabled && (connected || connection === 'incompatible')
+  const canAutoUpdate = $derived(autoEnabled && (connected || connection === 'incompatible' ||
+    linkIssue === 'doubao' && connectorUpdate.startupIssue === 'doubao_upgrade')
     && !updating && !feedback && !recoveryNeeded && !migrationTarget && !checkingReleases
     && !updateNotice && !downloadingHelper && updater === 'available');
 
@@ -1128,7 +1130,7 @@
         if (action === 'storage' && !disposed && pairing === token) storageOpened = true;
         return;
       }
-      if (action === 'catalog') {
+      if (action === 'catalog' || action === 'retry' && !version) {
         const current = await checkReleases(true);
         if (disposed || pairing !== token || current === false) return;
         if (!current) { catalogMessage = '刚检查过更新，请稍后重试。'; return; }
@@ -2112,8 +2114,12 @@
 {#snippet recovery()}
   {#if token || installed.connector}
     <div class="vd-service">
-      {#if linkIssue === 'doubao'}
-        <p role="status">本机连接器已响应。请检查网络，并确认豆包工作已登录。恢复后会自动连接。</p>
+      {#if linkIssue === 'doubao' && !feedback}
+        {#if !updating && !canAutoUpdate && availableUpdate && updater === 'available'}
+          <button type="button" class="vd-action is-compact" onclick={() => updateConnector(availableUpdate!.version)}>更新并重新连接</button>
+        {:else if !updating}
+          <p role="status">{connectorUpdate.startupIssue === 'doubao_upgrade' ? '正在等待豆包更新，完成后会自动连接。' : '正在等待豆包工作就绪，恢复后会自动连接。'}</p>
+        {/if}
       {:else if !switching && linkIssue === 'connector'}
         <p role="status">刚开机时，连接器可能还在启动。若持续无法连接，请检查 Figma 的本地网络权限。</p>
         {#if recoveryNeeded}
@@ -2142,7 +2148,7 @@
                 onclick={() => recoverUpdate('helper', feedback!.issue)}>选择已下载的安装包</button>
             {/if}
           </div>
-          {#if (connectorUpdate.failureCount || 0) >= 2}
+          {#if (connectorUpdate.failureCount || 0) >= 2 && !['doubao_upgrade', 'restored', 'local_problem'].includes(feedback.issue)}
             {@render repairPrompt(feedback.issue, '仍然无法更新？')}
           {/if}
         {/if}

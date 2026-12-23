@@ -263,7 +263,9 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
   let healthy=false,closing=false,maintenanceUntil=0,maintenanceOwner=null;
   let recentChatId, prewarmEpoch=0, standby;
   const instanceId=randomUUID();
-  let starting = true;
+  let starting = true, startupIssue;
+  const canAutoUpdate = () => port !== 4332 && (healthy || startupIssue === 'doubao_upgrade');
+  const updater = connectorUpdater({root,ready:()=>healthy,canAutoUpdate});
   server.on('request', handleRequest);
   await new Promise((resolve,reject)=>{
     server.once('error',reject);
@@ -278,6 +280,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
       try { return await run(); }
       catch (error) {
         if (!retryStartup || error.accountIssue === 'account_changed') throw error;
+        startupIssue = error.issue === 'doubao_upgrade' ? error.issue : undefined;
         await delay(wait);
         wait = Math.min(wait * 2, 30000);
       }
@@ -307,7 +310,6 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
   const unresolvedCanvasWrites=new Map();
   const waitingForCanvas = new Set();
   const operationKey=(binding,callId)=>`${userId}/${binding.chatId}/${binding.requestId}/${callId}`;
-  const updater=connectorUpdater({root,ready:()=>healthy});
   const previewRoot = previewDirectory(root, port);
   const nativeFile = path.join(root, 'native-skills.json');
   let teamSync, retrySyncPackage;
@@ -1384,9 +1386,12 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
     if(!['127.0.0.1:'+server.address().port,'localhost:'+server.address().port].includes(host)||origin&&!origins.has(origin))return send(403,{error:'来源不匹配。'});
     if(origin)res.setHeader('Access-Control-Allow-Origin',origin);res.setHeader('Vary','Origin');
     if(req.method==='OPTIONS'){res.setHeader('Access-Control-Allow-Headers',`Authorization, Content-Type, ${skillPackageHeader}`);res.setHeader('Access-Control-Allow-Methods','GET, POST, OPTIONS');res.setHeader('Access-Control-Allow-Private-Network','true');return send(200,{});}
-    if(req.url==='/health'&&req.method==='GET')return send(200,{product:'vizzie-deskmate',version:VERSION,connected:healthy,maintenance:maintenanceUntil>Date.now(),...(starting ? {starting:true} : {})});
-    if (starting && !(req.url === '/maintenance' && req.method === 'POST')) {
+    if(req.url==='/health'&&req.method==='GET')return send(200,{product:'vizzie-deskmate',version:VERSION,connected:healthy,maintenance:maintenanceUntil>Date.now(),...(starting ? {starting:true,issue:startupIssue} : {})});
+    // These routes use the installation and pairing token only. Account data
+    // stays unavailable until the CLI has verified the current user.
+    if (starting && !['/connector-update','/connector-release','/maintenance'].includes(req.url)) {
       if (!equal(req.headers.authorization,'Bearer '+token)) return send(401,{error:'请确认本机连接授权。'});
+      if (startupIssue) return send(503,{issue:startupIssue,error:'正在等待豆包更新。'});
       return send(503,{issue:'doubao_starting',error:'连接器正在等待豆包工作就绪，请检查网络和登录状态。'});
     }
     if (req.url === '/setup/claim' && req.method === 'POST') {
@@ -1567,14 +1572,15 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
       }
       if(url.pathname==='/connector-update'){
         try {
-          const receipt = status => ({ ...status, updateProtocol: 2, backgroundUpdate: port !== 4332 && healthy });
+          const receipt = status => ({ ...status, updateProtocol: 2, backgroundUpdate: canAutoUpdate(),
+            ...(starting && { installed: { version: VERSION, releaseManifestProtocol: 1 }, startupIssue }) });
           if(req.method==='GET')return send(200,receipt(updater.status()));
           if(req.method!=='POST')return send(405,{error:'此操作不可用。'});
           if(!body || typeof body.version!=='string' || Object.keys(body).some(k=>k!=='version'&&k!=='recovery'&&k!=='automatic') ||
              (Object.hasOwn(body,'automatic')&&(body.automatic!==true||port===4332||body.recovery)) ||
              (Object.hasOwn(body,'recovery')&&!validRecovery(body.recovery))) return send(400,{error:'更新请求无效。'});
-          const busy = !!teamSync || hasActiveChats()
-            || closing || maintenanceUntil > Date.now() || knowledge?.switching();
+          const busy = closing || maintenanceUntil > Date.now() ||
+            (!starting && (!!teamSync || hasActiveChats() || knowledge?.switching()));
           return send(202, receipt(updater.start(body.version, busy, body.recovery, body.automatic)));
         } catch(error) {
           const {issue,userMessage,missingBytes}=publicUpdateFailure(error);

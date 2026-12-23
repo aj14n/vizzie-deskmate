@@ -79,6 +79,12 @@ async function packagedInstaller() {
   const files = {};
   for (const [name, file] of Object.entries(archive.files)) files[name] = await file.async('nodebuffer');
   const mocks = {
+    'bridge/doubao-acp.js': `
+      export class DoubaoACP {
+        async start() { return { agentInfo:{ name:'doubao',version:process.env.TEST_ACP_VERSION || '2.41.1' } }; }
+        async close() {}
+      }
+    `,
     'bridge/doubao-python.js': 'export async function stagePythonRuntime() { return {}; }',
     'scripts/doubao-service.js': `
       import fs from 'node:fs/promises';
@@ -132,7 +138,24 @@ async function packagedInstaller() {
     const stat = promises.stat;
     promises.stat = (file, ...args) => String(file).endsWith('npm-cli.js')
       ? Promise.resolve({ isFile: () => true }) : stat(file, ...args);
-    cp.execFileSync = (file, args) => {
+    const cli = process.env.TEST_ACTIVITY + '.cli';
+    cp.execFileSync = (file, args, options) => {
+      if (process.env.TEST_OLD_CLI && args[1] === 'ci' && options.cwd.endsWith('agent-runtime')) {
+        const pkg = options.cwd + '/node_modules/@bytedance/doubao-cli';
+        fs.mkdirSync(pkg + '/scripts', {recursive:true});
+        fs.mkdirSync(cli + '/current', {recursive:true});
+        fs.mkdirSync(cli + '/downloads', {recursive:true});
+        fs.writeFileSync(pkg + '/artifacts.json', '{"platforms":{"mac":{"sha256":"fixture"}}}');
+        fs.writeFileSync(pkg + '/scripts/runtime.cjs', "module.exports={packageRoot:__dirname+'/..',platform:'mac',updaterName:'update',appRoot:()=>process.env.TEST_ACTIVITY+'.cli',directory(){},checkCurrent:()=> '2.39.2'}");
+        fs.writeFileSync(pkg + '/scripts/update.cjs', "exports.runtimeBusy=()=>require('fs').existsSync(process.env.TEST_ACTIVITY+'.health')");
+        fs.writeFileSync(pkg + '/scripts/install.cjs', "exports.validateConfig=()=>{};exports.cachedArchive=root=>require('fs').writeFileSync(root+'/downloads/fixture','ready')");
+        return;
+      }
+      if (process.env.TEST_OLD_CLI && args[0].endsWith('install.cjs')) {
+        if (fs.existsSync(process.env.TEST_ACTIVITY+'.health')) throw Error('CLI still in use');
+        fs.writeFileSync(cli + '/updated', 'yes');
+        return;
+      }
       if (file === process.execPath && args[0].endsWith('npm-cli.js') && args[1] === 'ci') return Buffer.alloc(0);
       throw Error('unexpected installer command');
     };
@@ -150,7 +173,8 @@ async function packagedInstaller() {
         fs.writeFileSync(process.env.TEST_CLIPBOARD, options.input);
         return { status: 0 };
       }
-      if (args[0] === '--version') return { status: 0, stdout: 'doubao 2.41.1' };
+      if (args[0] === '--version') return { status: 0, stdout:
+        process.env.TEST_OLD_CLI && !fs.existsSync(cli + '/updated') ? 'doubao 2.39.2' : 'doubao 2.41.1' };
       if (args[0] === '--help') return { status: 0, stdout: 'acp serve model list --export --permission-mode' };
       if (args.join(' ') === 'auth status --verify') return process.env.TEST_SIGNED_OUT
         ? { status: 1, stdout: 'not logged in' } : { status: 0, stdout: '' };
@@ -218,7 +242,7 @@ async function installation(t, { approved = true, models = [{ id: 'fixture' }],
   const execute = (script, args, extra) => run(process.execPath, [path.join(source, 'scripts', script), ...args],
     { env: { ...env, ...extra }, timeout: 10000 })
     .finally(() => assert.rejects(fs.stat(clipboard), { code: 'ENOENT' }));
-  const install = action => execute('install-doubao.mjs', [action]);
+  const install = (action, extra) => execute('install-doubao.mjs', [action], extra);
   const setup = (extra, args = []) => execute('setup/first-install.mjs', args, extra);
   const setupAgent = async ({ args = legacyArgs, exit = 0, ...extra } = {}) => {
     const result = await setup(extra, ['--agent', '--setup-challenge', challenge, ...args]).catch(error => error);
@@ -281,6 +305,33 @@ test('the installer reports a usable manifest, pairing file and next step', asyn
   assert.equal(result.pairingFile, path.join(data, 'pairing-token'));
   assert.equal(await fs.readFile(result.pairingFile, 'utf8'), token);
   assert.match(result.next, /准备指令.*豆包工作.*自动连接/);
+});
+
+test('the packaged Mac update stages the old CLI replacement and releases its own lock before upgrading', {skip:process.platform==='win32'}, async t => {
+  const { install, installRecord, activity } = await installation(t);
+  await install('setup');
+  const previous = JSON.parse(await fs.readFile(installRecord));
+  previous.version = '0.1.0';
+  previous.release = path.join(path.dirname(previous.release),'older-release');
+  await fs.mkdir(previous.release);
+  await fs.writeFile(installRecord,JSON.stringify(previous));
+  await registerFixture(previous);
+  await install('update',{VIZZIE_UPDATE_WAIT:'1', TEST_OLD_CLI:'1'});
+  assert.equal(await fs.readFile(activity + '.cli/updated','utf8'),'yes');
+  const current = JSON.parse(await fs.readFile(installRecord));
+  assert.equal(current.version,VERSION);
+  assert.equal(current.data,previous.data);
+  assert.equal(current.binary,path.join(current.release,'scripts/agent-runtime/node_modules/.bin/doubao'));
+});
+
+test('an outdated live ACP rejects a Mac update before stopping the original service', {skip:process.platform==='win32'}, async t => {
+  const { install, installRecord, activity } = await installation(t);
+  await install('setup');
+  const before = await fs.readFile(activity,'utf8');
+  const original = await fs.readFile(installRecord,'utf8');
+  await assert.rejects(install('update',{VIZZIE_UPDATE_WAIT:'1', TEST_ACP_VERSION:'2.39.2'}), {stdout:/doubao_upgrade/});
+  assert.equal(await fs.readFile(activity,'utf8'),before);
+  assert.equal(await fs.readFile(installRecord,'utf8'),original);
 });
 
 test('opening the packaged installer reinstalls an unregistered service and retains the original data', async t => {
@@ -636,6 +687,13 @@ test('a failed connector activation restores the previous service, pointers, dev
     for (const name of files) assert.equal(await fs.readFile(path.join(base,'figma',name),'utf8'), 'old ' + name);
     return {health:{product:'vizzie-deskmate',connected:true,version:original.version}};
   };
+  await assert.rejects(activateInstallation({...options,activateCli:async () => {
+    assert.deepEqual(operations,[['stop',undefined]]);
+    assert.equal(await fs.readFile(runtime,'utf8'),'existing runtime');
+    throw Error('runtime still busy');
+  }},service), {updateError:'restored'});
+  assert.deepEqual(operations,[['stop',undefined],['install',original.version]]);
+  state.length = operations.length = 0;
   await assert.rejects(activateInstallation(options,service), {updateError:'restored'});
   assert.deepEqual(state,['waiting','installing']);
   assert.deepEqual(operations,[['stop',undefined],['install',next.version],['install',original.version]]);
@@ -810,7 +868,7 @@ test('the installer frees an unpublished candidate on disk or npm failure and pr
   const fixture=await fs.mkdtemp(path.join(os.tmpdir(),'vd-clean-candidate-'));
   t.after(()=>fs.rm(fixture,{recursive:true,force:true}));
   const source=path.join(fixture,'package'),base=path.join(fixture,'installed'),versions=path.join(base,'versions');
-  for(const relative of ['scripts/install-doubao.mjs','scripts/setup/prepared-runtime.mjs','scripts/doubao-activation.mjs','scripts/doubao-service.js','bridge/doubao-command.js',
+  for(const relative of ['scripts/install-doubao.mjs','scripts/setup/prepared-runtime.mjs','scripts/doubao-activation.mjs','scripts/doubao-service.js','bridge/doubao-command.js','bridge/doubao-acp.js','bridge/doubao-version.js',
     'bridge/doubao-python.js','bridge/doubao-update-login.js','bridge/doubao-update-issues.js','bridge/doubao-update-proof.js','src/doubao-updates.js']){
     const target=path.join(source,relative);await fs.mkdir(path.dirname(target),{recursive:true});
     await fs.copyFile(new URL('../'+relative,import.meta.url),target);

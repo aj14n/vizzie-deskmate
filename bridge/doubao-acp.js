@@ -40,10 +40,10 @@ export class DoubaoACP extends EventEmitter {
     this.buffer = '';
     this.decoder = new StringDecoder('utf8');
   }
-  start() {
-    return this.ready ??= this.connect();
+  start(timeoutMs) {
+    return this.ready ??= this.connect(timeoutMs);
   }
-  async connect() {
+  async connect(timeoutMs) {
     const { binary, cwd, model, effort, readTextFile, formElicitation } = this.options;
     const command=doubaoCommand(binary,['acp', 'serve', ...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : [])]);
     this.child = this.spawnProcess(command.file, command.args,
@@ -58,7 +58,7 @@ export class DoubaoACP extends EventEmitter {
     const info = await this.request('initialize', { protocolVersion: 1,
       clientCapabilities: { fs: { readTextFile, writeTextFile: false }, terminal: false,
         ...(formElicitation ? { elicitation: { form: {} } } : {}) },
-      clientInfo: { name: 'vizzie-deskmate', version: VERSION } });
+      clientInfo: { name: 'vizzie-deskmate', version: VERSION } }, timeoutMs);
     if (info.agentInfo?.name === 'doubao') requireCompatibleCli(info.agentInfo.version);
     if (!info.agentCapabilities?.loadSession) throw Error('此豆包版本不支持原生会话恢复。');
     return info;

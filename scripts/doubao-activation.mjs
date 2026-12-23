@@ -119,7 +119,7 @@ export async function recoverPendingActivation(base, {service,withServiceLock}, 
 }
 
 export async function activateInstallation({
-  base, previous, next, repair, waitForTasks, keepUninstalled, maintenanceGuard, prepareRuntime, confirmRelease, onPhase,
+  base, previous, next, repair, waitForTasks, keepUninstalled, maintenanceGuard, prepareRuntime, activateCli, confirmRelease, onPhase,
 }, service) {
   const marker = path.join(base, 'installation.json');
   const recorded = JSON.parse(await optional(fs.readFile(marker, 'utf8')));
@@ -190,8 +190,9 @@ export async function activateInstallation({
     };
     // Take the lease only once slow preparation has finished. A running turn wins
     // the race with the lease and the service stays online until that turn ends.
-    if (changes.length || repair || preparedRuntime?.activate) {
+    if (changes.length || repair || activateCli || preparedRuntime?.activate) {
       await service('stop', {...opts, onWaiting:waiting, onSwitch:switchingStarted});
+      await activateCli?.();
       await preparedRuntime?.activate?.();
       for (const [index, change] of changes.entries()) {
         const backup = path.join(staging, 'old-' + index);

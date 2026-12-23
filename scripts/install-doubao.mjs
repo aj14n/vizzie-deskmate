@@ -5,7 +5,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { loginForUpdate } from '../bridge/doubao-update-login.js';
-import { doubaoCommand, requireCompatibleCli } from '../bridge/doubao-command.js';
+import { DoubaoACP } from '../bridge/doubao-acp.js';
+import { hasNewerRelease } from '../src/doubao-updates.js';
+import { setTimeout as delay } from 'node:timers/promises';
+import { doubaoCommand, macCliBaseline, requireCompatibleCli } from '../bridge/doubao-command.js';
 import { activateInstallation, ownsService, recoverPendingActivation, validateTarget } from './doubao-activation.mjs';
 import { health } from './doubao-service.js';
 import { publicUpdateFailure, updateFailure } from '../bridge/doubao-update-issues.js';
@@ -80,10 +83,67 @@ export async function ensureCliRuntime(runtime, install) {
   if (await fs.lstat(path.join(root, 'current')).catch(error => {
     if (error.code !== 'ENOENT') throw error;
   })) {
-    runtime.checkCurrent(root);
-    return;
+    return runtime.checkCurrent(root);
   }
   await install();
+}
+
+function cliVersion(binary) {
+  const result = spawnSync(binary, ['--version'], { encoding:'utf8', timeout:10000 });
+  return result.status === 0 && /^doubao (\d+\.\d+\.\d+)$/.exec(result.stdout.trim())?.[1];
+}
+
+function checkCliFeatures(binary) {
+  const command = doubaoCommand(binary, ['--help']);
+  const help = spawnSync(command.file, command.args, { encoding:'utf8', windowsHide:true, timeout:30000 });
+  if (help.status !== 0 || !['acp serve','model list','--export','--permission-mode'].every(flag => help.stdout.includes(flag))) {
+    throw updateFailure('doubao_upgrade');
+  }
+}
+
+async function verifyCliConnection(binary, cwd) {
+  const client = new DoubaoACP({binary, cwd});
+  // Initialize only. No session, prompt or access to the user's conversation.
+  try {
+    const info = await client.start(10000);
+    requireCompatibleCli(info.agentInfo?.version, 'darwin');
+  } finally {
+    await client.close();
+  }
+}
+
+// Download while the old connector can still serve chats. Its own ACP process
+// holds a runtime lock until the idle service has actually stopped.
+async function stageCliUpgrade(runtime, install) {
+  const root = runtime.appRoot();
+  const scripts = path.join(runtime.packageRoot, 'scripts');
+  const { default: installer } = await import(pathToFileURL(path.join(scripts, 'install.cjs')));
+  const { default: updates } = await import(pathToFileURL(path.join(scripts, 'update.cjs')));
+  const config = await readRecord(path.join(runtime.packageRoot, 'artifacts.json'));
+  installer.validateConfig(config, macCliBaseline);
+  runtime.directory(root);
+  const artifact = config.platforms[runtime.platform];
+  const cached = path.join(root, 'downloads', artifact.sha256.toLowerCase());
+  const temporary = await fs.mkdtemp(path.join(root, '.vd-download-'));
+  try {
+    await installer.cachedArchive(root, temporary, artifact);
+    await fs.access(cached);
+  } finally {
+    await fs.rm(temporary, { recursive:true, force:true });
+  }
+  return async () => {
+    if (!hasNewerRelease(runtime.checkCurrent(root), macCliBaseline)) return;
+    const updater = path.join(root, 'current', runtime.updaterName);
+    for (let attempt = 0; updates.runtimeBusy(updater, root); attempt++) {
+      if (attempt >= 12) throw updateFailure('doubao_upgrade');
+      await delay(250);
+    }
+    // Do not start a new download while the service is offline.
+    if (hasNewerRelease(runtime.checkCurrent(root), macCliBaseline)) {
+      await fs.access(cached);
+      install();
+    }
+  };
 }
 
 // A new installation has no active runtime to replace. Stage its local wheels
@@ -181,27 +241,30 @@ async function main() {
   let binary=process.env.VIZZIE_DOUBAO_BIN||previous?.binary||reusable?.binary;
   if(binary&&!await fs.stat(binary).then(()=>true).catch(()=>false))binary=undefined;
   if(!binary){const found=spawnSync(process.platform==='win32'?'where.exe':'/usr/bin/which',['doubao'],{encoding:'utf8'});if(found.status===0)binary=found.stdout.trim().split(/\r?\n/)[0];}
-  if(!binary){
-    if(reusable)throw Error('已安装的豆包 CLI 缺失，请执行 repair；当前发行目录未改动。');
+  if (binary && !path.isAbsolute(binary)) throw Error('豆包 CLI 路径无效。');
+  const mac = process.platform === 'darwin';
+  let version = mac && binary && cliVersion(binary);
+  let upgradeCli;
+  if (!binary || hasNewerRelease(version, macCliBaseline)) {
     const cliRoot = path.join(destination, 'scripts', 'agent-runtime');
-    npm(['ci', '--omit=dev', '--ignore-scripts'], cliRoot);
-    // GUI apps may not inherit the user's shell PATH. The official npm launcher
-    // can still validate and use an already-running, per-user native runtime.
     const scripts = path.join(cliRoot, 'node_modules/@bytedance/doubao-cli/scripts');
-    const { default: runtime } = await import(pathToFileURL(path.join(scripts, 'runtime.cjs')).href);
-    await ensureCliRuntime(runtime, () => execFileSync(process.execPath, [path.join(scripts, 'install.cjs')], {
+    if (!reusable) npm(['ci', '--omit=dev', '--ignore-scripts'], cliRoot);
+    const { default: runtime } = await import(pathToFileURL(path.join(scripts, 'runtime.cjs')));
+    const install = () => execFileSync(process.execPath, [path.join(scripts, 'install.cjs')], {
       cwd: cliRoot, stdio: 'pipe', windowsHide: true,
-    }));
-    binary=process.platform==='win32'?path.join(cliRoot,'node_modules/.bin/doubao.cmd'):path.join(cliRoot,'node_modules/.bin/doubao');
+    });
+    const current = await ensureCliRuntime(runtime, install);
+    binary = path.join(cliRoot, 'node_modules/.bin', mac ? 'doubao' : 'doubao.cmd');
+    if (mac && hasNewerRelease(current, macCliBaseline)) {
+      if (previous) upgradeCli = await stageCliUpgrade(runtime, install);
+      else install();
+    }
+    if (mac && !upgradeCli) version = cliVersion(binary);
   }
-  if(!path.isAbsolute(binary))throw Error('豆包 CLI 路径无效。');
-  if (process.platform === 'darwin') {
-    const version=spawnSync(binary,['--version'],{encoding:'utf8',timeout:10000});
-    requireCompatibleCli(version.status===0 && /^doubao (\d+\.\d+\.\d+)$/.exec(version.stdout.trim())?.[1]);
+  if (!upgradeCli) {
+    if (mac) requireCompatibleCli(version);
+    checkCliFeatures(binary);
   }
-  const helpCommand=doubaoCommand(binary,['--help']);
-  const cliHelp=spawnSync(helpCommand.file,helpCommand.args,{encoding:'utf8',windowsHide:true,timeout:30000});
-  if(cliHelp.status!==0||!['acp serve','model list','--export','--permission-mode'].every(flag=>cliHelp.stdout.includes(flag)))throw Error('现有豆包 CLI 缺少所需 ACP/模型能力。请先结束豆包任务，按官方流程升级 CLI，再重新安装；repair 不会静默替换正在使用的 CLI。');
   const authCommand=doubaoCommand(binary,['auth','status','--verify']);
   const checkLogin=()=>spawnSync(authCommand.file,authCommand.args,{encoding:'utf8',windowsHide:true,timeout:30000});
   const authentication=checkLogin();
@@ -221,6 +284,7 @@ async function main() {
       process.exit(needsLogin?4:5);
     }
   }
+  if (mac && previous && !upgradeCli) await verifyCliConnection(binary, data);
   const {service,withServiceLock}=await import(pathToFileURL(path.join(destination,'scripts/doubao-service.js')));
   const next = {release:destination,binary,data,port,label,version:release.version};
   const completed = await withServiceLock(port, async maintenanceGuard => {
@@ -239,6 +303,12 @@ async function main() {
     const stage = () => stagePythonRuntime(data,path.join(destination,'scripts','doubao-python-requirements.txt'),{ prepared });
     const result = await activateInstallation({
       base, previous, next, repair, waitForTasks, keepUninstalled, maintenanceGuard,
+      activateCli: upgradeCli && (async () => {
+        await upgradeCli();
+        requireCompatibleCli(cliVersion(binary));
+        checkCliFeatures(binary);
+        await verifyCliConnection(binary, data);
+      }),
       prepareRuntime: () => {
         if (!loginDuringSetup) return stage();
         console.log(JSON.stringify({ setupPhase: 'login' }));

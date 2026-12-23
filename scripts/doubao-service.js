@@ -179,6 +179,7 @@ export async function service(action,{root=process.env.VIZZIE_DOUBAO_DATA||path.
     }
     const starting = state?.product === 'vizzie-deskmate' && state.starting === true &&
       (!expectedVersion || state.version === expectedVersion);
+    if (starting && state.issue === 'doubao_upgrade') throw Error('豆包尚未切换到所需版本。');
     if (!starting && Date.now() - started >= 15_000) break;
     await delay(500);
   } while (Date.now() - started < 90_000);

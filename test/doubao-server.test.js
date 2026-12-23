@@ -3936,6 +3936,17 @@ test('login can lag behind OS startup without losing pairing, accepting work or 
   const status = await fetch(url+'/capabilities',{headers});
   assert.equal(status.status,503);
   assert.equal((await status.json()).issue,'doubao_starting');
+  assert.equal((await fetch(url+'/connector-update')).status,401);
+  const update = await fetch(url+'/connector-update',{headers});
+  assert.equal(update.status,200);
+  const receipt = await update.json();
+  assert.equal(receipt.backgroundUpdate,false);
+  assert.equal(receipt.installed.releaseManifestProtocol,1);
+  assert.equal(typeof receipt.installed.version,'string');
+  const invalid = await fetch(url+'/connector-update',{headers,method:'POST',body:'{}'});
+  assert.equal(invalid.status,400);
+  const attempt = await fetch(url+'/connector-update',{headers,method:'POST',body:JSON.stringify({version:receipt.installed.version})});
+  assert.equal((await attempt.json()).issue,'release_changed');
   assert.equal((await fetch(url+'/chats',{headers,method:'POST',body:'{}'})).status,503);
   const release = await acquireMaintenance(root,port);
   await release();

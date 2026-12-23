@@ -109,7 +109,7 @@ export function launchUpdateJob(root, program, args) {
   throw Error('此系统不支持本机更新。');
 }
 
-export function connectorUpdater({ root, release = packageRoot, current = VERSION, launch = launchUpdateJob, ready = () => false }) {
+export function connectorUpdater({ root, release = packageRoot, current = VERSION, launch = launchUpdateJob, ready = () => false, canAutoUpdate = ready }) {
   const directory = fs.realpathSync(release), base = path.dirname(path.dirname(directory));
   const installedRecord = () => JSON.parse(fs.readFileSync(path.join(base, 'installation.json'), 'utf8'));
   function committed(version) {
@@ -136,7 +136,7 @@ export function connectorUpdater({ root, release = packageRoot, current = VERSIO
   }
   function start(version, busy = false, recovery, automatic = false) {
     const previous = status();
-    if (automatic && (!ready() || recovery ||
+    if (automatic && (!canAutoUpdate() || recovery ||
         (previous.phase === 'failed' && previous.version === version && !retryableConnectorFailure(previous)))) return previous;
     if (recovery && (!validRecovery(recovery) || previous.phase !== 'failed' || previous.version !== version ||
         previous.attemptId !== recovery.attemptId || previous.issue !== recovery.issue)) return previous;
