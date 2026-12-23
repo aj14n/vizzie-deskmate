@@ -156,7 +156,7 @@ export async function discoverAccountSkills(userId, commands = [], root = doubao
       if (!fileStat.isFile() || fileStat.size > 2 * 1024 * 1024) return null;
       const text = await fs.readFile(realFile, 'utf8');
       const command = commands.find(c => c?.name === candidate.name);
-      const visuals = await skillVisuals(realDir, candidate.name, text, command, 'other');
+      const visuals = await skillVisuals(realDir, candidate.name, text, command);
       // Only ENTERPRISE skills marked vd_scope: plugin are promoted to team skills.
       const isTeam = candidate.sourceType === 'enterprise' && visuals.metadata?.vd_scope === 'plugin';
       const tierRank = isTeam ? 0 : candidate.sourceType === 'personal' ? 1 : 2;

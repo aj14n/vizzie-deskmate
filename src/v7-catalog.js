@@ -65,10 +65,10 @@ export function featuredSkills(skills, favorites = [], accountScope = '') {
 }
 
 export function panelSkills(records = []) {
-  const result = new Map();
+  const result = [];
   for (const row of records) {
     const name = textField(row?.name);
-    if (!name || result.has(name)) continue;
+    if (!name) continue;
     const meta = row.metadata || {};
     const tier = meta.vd_tier || row.tier;
     const team = row.scope === 'plugin' || (!row.scope && meta.vd_scope === 'plugin');
@@ -95,7 +95,7 @@ export function panelSkills(records = []) {
       ...(typeof row.ready === 'boolean' ? { ready: row.ready } : {}),
     };
     item.key = skillKey({ ...item, key: row.key });
-    result.set(name, item);
+    result.push(item);
   }
-  return [...result.values()];
+  return result;
 }

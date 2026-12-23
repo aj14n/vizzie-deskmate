@@ -45,11 +45,10 @@ async function temporary(t) {
   return root;
 }
 
-test('V7 catalog preserves the first runtime decision for each command and normalizes optional display data', () => {
+test('V7 catalog normalizes optional display data without client-side deduplication', () => {
   const [first, second, third, tierOnly, ...rest] = panelSkills([
     { name: '  ' }, null,
     { name: ' check ', available: true, verified: true, displayName: 'Check' },
-    { name: 'check', available: true, verified: true },
     { name: 'other', description: 'Long', metadata: { vd_visibility: 'invalid', vd_order: '1000000' } },
     { name: 'third', metadata: { vd_scope: 'plugin', vd_tier: 'curated', vd_visibility: 'hidden', vd_order: 0 } },
     { name: 'tier-only', metadata: { vd_tier: 'curated', vd_order: 1 } },
