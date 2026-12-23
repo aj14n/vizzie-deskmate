@@ -19,13 +19,15 @@
   import { blankDraft, clearInput, hasInput, hasSubmission, matchesDraft, mergeHistory,
     needsRecovery, rememberEvents, restoreInput } from '../doubao-session.js';
   import { copyRepairInstruction, hasUpdateDestination, openUpdateDestination } from '../doubao-update-help.js';
+  import PanelSetup from './PanelSetup.svelte';
+  import { setupRoute } from '../doubao-panel-setup.js';
   import DoubaoSetup from './DoubaoSetup.svelte';
   import { claimSetup, createSetup, setupChallenge, validSetup } from '../doubao-onboarding.js';
   import { updateFeedback, updateIssue } from './connector-update-feedback.js';
   import { downloadMigrationHelper } from '../doubao-migration.js';
   import { hasNewerRelease, parseConnectorCatalog, retryableConnectorFailure } from '../doubao-updates.js';
   import { applySkillMinimum, readTeamConfig } from '../doubao-team-config.js';
-  import { PLUGIN_ID, CONNECTOR_PORT } from '../doubao-plugin-config.js';
+  import { PLUGIN_ID, CONNECTOR_PORT, MAC_INSTALLER } from '../doubao-plugin-config.js';
 
   type View = 'setup' | 'chat' | 'skills' | 'settings';
   type Popover = 'selection' | 'run' | 'skills';
@@ -74,7 +76,13 @@
   };
 
   let token = $state(''), chatId = $state('');
-  type Setup = { verifier: string; expiresAt: number };
+  type Route = 'connector' | 'helper' | 'install' | 'assistant';
+  type Setup = { verifier: string; expiresAt: number; panel?: Route };
+  const mac = CONNECTOR_PORT === 4322 && typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform);
+  let route = $state<Route>();
+  let detecting = $state(mac);
+  let loginUpdate: string | undefined;
+  let alternateSetup = $state(false);
   let setup = $state.raw<Setup | undefined>();
   let setupExpired = $state(false);
   let approvalFile = $state('');
@@ -803,6 +811,8 @@
             return;
           }
           connection = 'online';
+          // The original pairing can recover while the user is still looking at the download.
+          if (setup?.panel && !loginUpdate) setup = undefined;
           void syncKnowledge('check');
           connectorAhead = false;
           statusUnavailableSince = 0;
@@ -1461,6 +1471,53 @@
     sendNative({ type: 'save-config', token: '', setup: next });
   }
 
+  function downloadInstaller() { sendNative({type:'open-mac-installer'}); }
+
+  function beginPanel(panel: Route, download = true) {
+    setupExpired = false;
+    const next = {...createSetup(), panel};
+    if (panel !== 'assistant') next.expiresAt = Date.now() + 10 * 60_000;
+    route = panel;
+    if (token) setup = next;
+    else saveSetup(next);
+    if (panel === 'install' && download) downloadInstaller();
+  }
+
+  async function finishPanel(value: string) {
+    const version = loginUpdate;
+    loginUpdate = undefined;
+    if (value === token && version) {
+      setup = undefined;
+      await updateConnector(version);
+    } else await pair(value);
+  }
+
+  function cancelPanel() {
+    loginUpdate = undefined;
+    setup = undefined;
+    if (!token) { route = undefined; detecting = mac; save(); void detectConnector(); }
+  }
+
+  async function recoverPanel() {
+    if (downloadingHelper || setup || !token) return;
+    const issue = linkIssue, pairing = token;
+    if (mac) {
+      downloadingHelper = true;
+      try { await detectConnector(); }
+      finally { downloadingHelper = false; }
+      if (disposed || linkIssue !== issue || pairing !== token || setup) return;
+      if (!route && (issue === 'authorization' || issue === 'connector' || issue === 'doubao' && !feedback)) return beginPanel('assistant');
+      if (route) {
+        loginUpdate = feedback && feedback.issue === 'doubao_login' ? connectorUpdate.version : undefined;
+        return beginPanel(route);
+      }
+    }
+    if (issue === 'authorization') await reauthorize();
+    else if (issue === 'connector') await useMigrationHelper('latest', {repair:true});
+    else if (feedback && feedback.issue === 'doubao_login') await recoverUpdate('login',feedback.issue);
+    else await retryConnection();
+  }
+
   async function reauthorize() {
     if (downloadingHelper || linkIssue !== 'authorization') return;
     const request = createSetup();
@@ -1486,7 +1543,7 @@
     const pending = setup;
     const pairing = token;
     const current = () => !disposed && pending === setup && token === pairing && (!pairing || linkIssue === 'authorization');
-    if (!pending || !current()) return;
+    if (!pending || pending.panel || !current()) return;
     const started = Date.now();
     let timer: ReturnType<typeof setTimeout>;
     let controller: AbortController | undefined;
@@ -1810,7 +1867,7 @@
   }
 
   function windowKeydown(e: KeyboardEvent) {
-    if (minimized || e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
+    if (setup?.panel || minimized || e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
     if (drawer) { closeDrawer(); e.preventDefault(); }
     else if (popover) {
       const trigger = popover === 'run' ? runButton : popover === 'skills' ? promptInput : selectionButton;
@@ -1844,8 +1901,12 @@
       }
       else {
         connection = 'unpaired';
-        if (validSetup(m.config.setup)) setup = m.config.setup;
+        if (validSetup(m.config.setup) && (!m.config.setup.panel || mac)) setup = m.config.setup;
         else if (m.config.setup) { setupExpired = true; save(); }
+        if (setup) {
+          route = setup.panel;
+          detecting = false;
+        }
         void showView('setup', false);
       }
     } else if (!nativeSender || event.source !== nativeSender.source || event.origin !== nativeSender.origin) return;
@@ -2062,16 +2123,15 @@
   });
 
   async function detectConnector() {
+    let service;
     try {
-      const response = await fetch(base + '/health', {signal:AbortSignal.timeout(syncReadTimeout)});
-      const service = await response.json();
-      if (response.ok && service.product === 'vizzie-deskmate') {
-        detectedVersion = service.version;
-        return true;
-      }
-    } catch { /* The installation action remains available when the service is down. */ }
-    detectedVersion = '';
-    return false;
+      const response = await fetch(base + '/health', {signal:AbortSignal.timeout(1800),redirect:'error',credentials:'omit'});
+      if (response.ok) service = await response.json();
+    } catch { /* The independent setup agent may still be available. */ }
+    detectedVersion = service?.product === 'vizzie-deskmate' ? service.version : '';
+    if (mac) route = await setupRoute(service) ?? (MAC_INSTALLER ? 'install' : undefined);
+    detecting = false;
+    return !!detectedVersion;
   }
 
   async function refreshFrom(label: string) {
@@ -2207,7 +2267,9 @@
   {#if token || installed.connector}
     <div class="vd-service">
       {#if linkIssue === 'doubao' && !feedback}
-        {#if !updating && !autoTarget && canRepair}
+        {#if mac && !updating && !autoTarget && connectorUpdate.startupIssue !== 'doubao_upgrade'}
+          <button type="button" class="vd-action is-compact" disabled={downloadingHelper} onclick={recoverPanel}>登录豆包工作</button>
+        {:else if !updating && !autoTarget && canRepair}
           <button type="button" class="vd-action is-compact" onclick={() => updateConnector(installed.connector)}>修复连接</button>
         {:else if !updating && !canAutoUpdate && availableUpdate && updater === 'available'}
           <button type="button" class="vd-action is-compact" onclick={() => updateConnector(availableUpdate!.version)}>更新并重新连接</button>
@@ -2222,10 +2284,10 @@
         {/if}
         {#if recoveryNeeded}
           <button type="button" class="vd-action is-compact" disabled={downloadingHelper}
-            onclick={() => useMigrationHelper('latest', {repair:true})}>{downloadingHelper ? '正在准备…' : '下载修复助手'}</button>
+            onclick={recoverPanel}>{downloadingHelper ? '正在准备…' : mac ? '修复连接' : '下载修复助手'}</button>
         {/if}
       {:else if linkIssue === 'authorization'}
-        <p role="status">{setup ? `解压后双击「${approvalFile}」并允许连接。完成后会自动返回对话。` :
+        <p role="status">{setup && !setup.panel ? `解压后双击「${approvalFile}」并允许连接。完成后会自动返回对话。` :
           setupExpired ? '授权已过期，请重试。' : '重新授权会保留原账号的草稿，无需重新安装。'}</p>
       {:else if linkIssue === 'account'}
         <p role="status">请切回原账号，或重启本机连接器并重新打开插件。</p>
@@ -2241,7 +2303,7 @@
               <button type="button" class="vd-action is-compact" disabled={actionBusy} onclick={() => recoverUpdate('retry', feedback!.issue)}>腾出空间后重试</button>
             {:else}
               <button type="button" class="vd-action is-compact" disabled={actionBusy}
-                onclick={() => recoverUpdate(feedback!.action, feedback!.issue)}>{feedback.label}</button>
+                onclick={() => mac && feedback!.action === 'login' ? recoverPanel() : recoverUpdate(feedback!.action, feedback!.issue)}>{feedback.label}</button>
             {/if}
             {#if feedback.issue === 'access_denied' && recoveryVersion}
               <button type="button" class="vd-action is-compact" disabled={actionBusy || downloadingHelper}
@@ -2292,7 +2354,7 @@
     {#if setup}
       <button type="button" class="vd-action is-compact" onclick={() => setup = undefined}>取消授权申请</button>
     {:else}
-      <button type="button" class="vd-action is-compact" disabled={downloadingHelper} onclick={reauthorize}>{downloadingHelper ? '正在准备…' : '重新授权'}</button>
+      <button type="button" class="vd-action is-compact" disabled={downloadingHelper} onclick={recoverPanel}>{downloadingHelper ? '正在准备…' : '重新授权'}</button>
     {/if}
   {:else if token}
     {#if !(linkIssue === 'connector' && recoveryNeeded || linkIssue === 'doubao' && (canRepair || availableUpdate || feedback))}
@@ -2336,6 +2398,15 @@
 
 <main id="vd-frame" class="vd-frame vd-theme-dark" class:is-minimized={minimized} class:is-busy={processing}
   bind:this={panel} style:--mini-tone={mini.color} tabindex="-1">
+  {#if setup?.panel}
+    {@const pending = setup}
+    {#key pending}
+      <PanelSetup {base} team={teamConfig} setup={pending} pairing={linkIssue === 'authorization' ? '' : token}
+        cancel={cancelPanel} download={downloadInstaller} alternate={() => beginPanel('assistant')}
+        retry={() => beginPanel(pending.panel!, false)}
+        connected={(value:string) => { if (!disposed && pending === setup) void finishPanel(value); }} />
+    {/key}
+  {/if}
   <button id="restore-btn" type="button" bind:this={restoreButton} disabled={resizingPanel} onclick={togglePanel}
     aria-label={'展开设计同桌，' + mini.label} data-mode={mini.mode}>
     <span class="vd-status-dot" class:is-waiting={mini.mode.startsWith('waiting')} aria-hidden="true"></span>
@@ -2519,7 +2590,8 @@
   </div>
 
   {#if view === 'setup'}
-    <DoubaoSetup bind:canvas={setupCanvas} team={teamConfig} {installTeam} {setup} {saveSetup}
+    <DoubaoSetup {detecting} route={alternateSetup ? undefined : route} beginPanel={beginPanel} alternate={() => alternateSetup = true}
+      bind:canvas={setupCanvas} team={teamConfig} {installTeam} {setup} {saveSetup}
       existing={!!detectedVersion} connecting={!!token} ready={setupReady} expired={setupExpired} {syncDelayed} {retrySetupSync} />
   {:else if view === 'skills'}
     <div id="view-skills" class="vd-skills-page">

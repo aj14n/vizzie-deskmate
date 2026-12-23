@@ -5,7 +5,7 @@
   import { copyInstruction } from '../doubao-update-help.js';
 
   let { canvas = $bindable(), team, installTeam, setup, saveSetup, existing, connecting, ready, expired,
-    syncDelayed, retrySetupSync } = $props();
+    syncDelayed, retrySetupSync, detecting, route, beginPanel, alternate } = $props();
   const modifier = /Mac/i.test(navigator.platform) ? '⌘' : 'Ctrl';
   let copying = $state(false), manual = $state(''), message = $state(''), recopied = $state(false);
   let field = $state<HTMLTextAreaElement>();
@@ -79,6 +79,23 @@
       <h2 id={ready ? undefined : 'setup-title'} aria-live="polite">
         {expired ? '准备指令已过期' : syncDelayed ? '连接超时' : existing ? '授权本机连接器' : '开始使用设计同桌'}
       </h2>
+      {#if detecting && !waiting}
+        <p class="center" role="status">正在检查本机连接…</p>
+      {:else if (route || setup?.panel) && (!setup || setup.panel)}
+        {#if connecting}
+          {#if syncDelayed}
+            <button class="action" type="button" onclick={retrySetupSync}>重新连接</button>
+          {:else}
+            <p class="center" role="status">正在同步对话…</p>
+          {/if}
+        {:else}
+          <button class="action" type="button" onclick={() => beginPanel(route)} disabled={!!setup}>
+            {route === 'install' ? '下载 Mac 安装包' : existing ? '允许连接' : '连接设计同桌'}
+          </button>
+          {#if route === 'install'}<p class="center">适用于 Apple 芯片的 Mac。安装后自动连接。</p>{/if}
+          <button class="alternate" type="button" onclick={alternate}>通过豆包工作连接</button>
+        {/if}
+      {:else}
       <ol aria-label="首次连接步骤">
         {#if team?.enterpriseOnly}
           <li class="optional">
@@ -126,11 +143,14 @@
       {:else if syncDelayed}
         <button class="action" type="button" onclick={retrySetupSync}>{@html icon('refresh', 15)}重新连接</button>
       {/if}
+      {/if}
     </div>
   </div>
 </section>
 
 <style>
+  .center { text-align:center; margin-top:12px; }
+  .alternate { display:block; margin:12px auto; padding:8px; font-size:12px; color:var(--vd-muted); }
   .vd-setup { min-height:0; flex:1; overflow:auto; padding:clamp(4px, 13vh, 95px) 0 24px; }
   .vd-setup.enterprise { padding-top:clamp(4px, 6vh, 48px); }
   .vd-setup.manual { padding-top:12px; }

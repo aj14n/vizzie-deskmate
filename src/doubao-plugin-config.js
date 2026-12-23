@@ -1,6 +1,7 @@
 export const DEFAULT_PLUGIN_ID = 'YOUR_FIGMA_PLUGIN_ID';
 export const PLUGIN_ID = DEFAULT_PLUGIN_ID;
 export const CONNECTOR_PORT = 4322;
+export const MAC_INSTALLER = '';
 export const DEV_SETUP = null;
 
 export function resolvePluginId(env = process.env) {

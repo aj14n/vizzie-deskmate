@@ -26,7 +26,7 @@ test('Doubao generated images occupy their own Markdown paragraphs', () => {
 test('the preview accepts only the observed Doubao HTTPS origin allowed by the manifest', () => {
   const manifest = JSON.parse(fs.readFileSync(new URL('../public/manifest.json', import.meta.url)));
   assert.deepEqual(new Set(manifest.networkAccess.allowedDomains), new Set([
-    'http://localhost:4322', 'ws://localhost:4322', origin,
+    'http://localhost:4322', 'http://localhost:4324', 'ws://localhost:4322', origin,
   ]));
   for (const href of [
     'https://example.test/fixture.webp',

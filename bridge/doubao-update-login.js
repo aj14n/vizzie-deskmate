@@ -87,10 +87,10 @@ function systemViewer(bytes) {
   return viewer;
 }
 
-export async function loginForUpdate(binary, { launch = spawn, show = systemViewer } = {}) {
+export async function loginForUpdate(binary, { launch = spawn, show = systemViewer, signal, onImage } = {}) {
   const command = doubaoCommand(binary, ['login','--qr=png']);
   await new Promise((resolve, reject) => {
-    const child = launch(command.file, command.args, { windowsHide:true, timeout:300000, stdio:['ignore','pipe','pipe'] });
+    const child = launch(command.file, command.args, { signal, windowsHide:true, timeout:300000, stdio:['ignore','pipe','pipe'] });
     let showing = Promise.resolve(), viewer, finished = false;
     function dismiss() {
       const previous = viewer;
@@ -103,6 +103,7 @@ export async function loginForUpdate(binary, { launch = spawn, show = systemView
       showing = showing.then(async () => {
         const bytes = await readLoginImage(filename);
         if (finished) return;
+        if (onImage) return onImage(bytes);
         dismiss();
         const current = viewer = show(bytes);
         const cancel = () => { if (current === viewer) child.kill(); };

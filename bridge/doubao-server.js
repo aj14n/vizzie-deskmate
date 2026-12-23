@@ -6,6 +6,7 @@ import os from 'node:os';
 import { randomBytes, timingSafeEqual, randomUUID, createHash } from 'node:crypto';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
+import { panelSetup, verifyPanelLogin } from './doubao-panel-setup.js';
 import { DoubaoACP, discoverModels, defaultModel } from './doubao-acp.js';
 import { historyRecovery } from './doubao-history.js';
 import { DoubaoStore, validId, historyOnlyError, onlyRejectedPrompts } from './doubao-store.js';
@@ -266,6 +267,19 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
   let starting = true, startupIssue;
   const canAutoUpdate = () => port !== 4332 && (healthy || !!startupIssue);
   const updater = connectorUpdater({root,ready:()=>healthy,canAutoUpdate});
+  let setupApproval;
+  function grantSetup(challenge) {
+    setupApproval = {challenge,expiresAt:Date.now() + 10 * 60_000};
+  }
+  const panel = process.platform === 'darwin' && panelSetup({
+    async prepare(login,signal) {
+      if (closing || maintenanceUntil > Date.now()) throw Error('maintenance');
+      await verifyPanelLogin(binary,login,signal);
+      if (!starting) await checkAccount();
+    },
+    approve:grantSetup,
+  });
+  if (panel) server.once('close',panel.cancel);
   server.on('request', handleRequest);
   await new Promise((resolve,reject)=>{
     server.once('error',reject);
@@ -1388,7 +1402,6 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
     if(!identity&&chat.cwd)void nativeSessionForWorkspace(binary,chat.cwd).then(nativeId=>{if(nativeId){chat.nativeSessionId=nativeId;publish(chat,'session',{nativeSessionId:nativeId},requestId);}}).catch(()=>{});
   }
   // The installer approves only a digest. The verifier stays in the initiating plugin.
-  let setupApproval;
   async function handleRequest(req,res){
     const send=(status,value)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(JSON.stringify(value));};
     if (closing || !server.listening) {
@@ -1398,8 +1411,11 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
     const host=req.headers.host;const origin=req.headers.origin;
     if(!['127.0.0.1:'+server.address().port,'localhost:'+server.address().port].includes(host)||origin&&!origins.has(origin))return send(403,{error:'来源不匹配。'});
     if(origin)res.setHeader('Access-Control-Allow-Origin',origin);res.setHeader('Vary','Origin');
-    if(req.method==='OPTIONS'){res.setHeader('Access-Control-Allow-Headers',`Authorization, Content-Type, ${skillPackageHeader}`);res.setHeader('Access-Control-Allow-Methods','GET, POST, OPTIONS');res.setHeader('Access-Control-Allow-Private-Network','true');return send(200,{});}
-    if(req.url==='/health'&&req.method==='GET')return send(200,{product:'vizzie-deskmate',version:VERSION,connected:healthy,maintenance:maintenanceUntil>Date.now(),...(starting ? {starting:true,issue:startupIssue} : {})});
+    if(req.method==='OPTIONS'){res.setHeader('Access-Control-Allow-Headers',`Authorization, Content-Type, X-Vizzie-Setup, ${skillPackageHeader}`);res.setHeader('Access-Control-Allow-Methods','GET, POST, OPTIONS');res.setHeader('Access-Control-Allow-Private-Network','true');return send(200,{});}
+    if(req.url==='/health'&&req.method==='GET')return send(200,{product:'vizzie-deskmate',version:VERSION,...(panel && {panelSetup:1}),connected:healthy,maintenance:maintenanceUntil>Date.now(),...(starting ? {starting:true,issue:startupIssue} : {})});
+    if (panel && req.url.startsWith('/setup/panel/')) {
+      return panel.handle(req,send,equal(req.headers.authorization,'Bearer '+token));
+    }
     // These routes use the installation and pairing token only. Account data
     // stays unavailable until the CLI has verified the current user.
     if (starting && !['/connector-update','/connector-release','/maintenance'].includes(req.url)) {
@@ -1512,7 +1528,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
         if (typeof body?.challenge !== 'string' || !/^[0-9a-f]{64}$/.test(body.challenge)) {
           return send(400, { error: '无效的连接请求。' });
         }
-        setupApproval = { challenge: body.challenge, expiresAt: Date.now() + 10 * 60_000 };
+        grantSetup(body.challenge);
         return send(200, { approved: true });
       }
       if (url.pathname === '/team-plugin/config') {
@@ -1834,6 +1850,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
     clearInterval(heartbeat);
     knowledge?.stop();
     closing=true;
+    if (panel) panel.cancel();
     teamSync?.abort();
     const historyClosed=history.close();
     const standbyClosed=invalidatePrewarm();

@@ -9,6 +9,8 @@ import postcss from 'rollup-plugin-postcss';
 import cssnano from 'cssnano';
 import autoprefixer from 'autoprefixer';
 import htmlBundle from 'rollup-plugin-html-bundle';
+import { VERSION } from './bridge/doubao-version.js';
+import { releasesPage } from './src/doubao-updates.js';
 import { migrationPlugin } from './scripts/migration/resources.mjs';
 import { CONNECTOR_PORT, resolvePluginId, resolvePrivatePluginApi } from './src/doubao-plugin-config.js';
 
@@ -16,6 +18,8 @@ export default function buildConfigs({ development } = {}) {
   const outputDir = development?.staging ?? 'public-doubao';
   const pluginId = development?.pluginId ?? resolvePluginId();
   const enablePrivatePluginApi = !!development || resolvePrivatePluginApi();
+  const installer = !development && process.env.VIZZIE_MAC_INSTALLER === '1'
+    ? releasesPage + '/download/v' + VERSION + '/vizzie-deskmate-' + VERSION + '-darwin-arm64.pkg' : '';
   const pluginConfigModule = path.resolve('src/doubao-plugin-config.js');
   const pluginConfigPlugin = {
     name: 'vizzie-plugin-config',
@@ -23,6 +27,7 @@ export default function buildConfigs({ development } = {}) {
       if (path.resolve(id) === pluginConfigModule) {
         return `export const PLUGIN_ID = ${JSON.stringify(pluginId)};
                 export const CONNECTOR_PORT = ${development?.port ?? CONNECTOR_PORT};
+                export const MAC_INSTALLER = ${JSON.stringify(installer)};
                 export const DEV_SETUP = ${JSON.stringify(development?.setup ?? null)};`;
       }
       return null;
@@ -32,8 +37,9 @@ export default function buildConfigs({ development } = {}) {
   manifest.id = pluginId;
   if (development) {
     manifest.name = development.name;
-    manifest.networkAccess.allowedDomains = manifest.networkAccess.allowedDomains.map(domain =>
-      domain.replace('localhost:' + CONNECTOR_PORT, 'localhost:' + development.port));
+    manifest.networkAccess.allowedDomains = manifest.networkAccess.allowedDomains
+      .filter(domain => domain !== 'http://localhost:4324')
+      .map(domain => domain.replace('localhost:' + CONNECTOR_PORT, 'localhost:' + development.port));
   }
   if (enablePrivatePluginApi) manifest.enablePrivatePluginApi = true;
   else delete manifest.enablePrivatePluginApi;
@@ -78,6 +84,7 @@ function bundles(outputDir, pluginConfigPlugin) {
         name: 'code',
       },
       plugins: [
+        pluginConfigPlugin,
         typescript({ tsconfig: './tsconfig.json', sourceMap: false, declaration: false }),
         commonjs(),
         terser(),

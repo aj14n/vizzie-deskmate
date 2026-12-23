@@ -20,10 +20,10 @@ const base = process.env.VIZZIE_INSTALL_ROOT || (process.platform === 'darwin'
   ? path.join(os.homedir(), 'Library', 'Application Support', 'Vizzie Deskmate')
   : path.join(process.env.LOCALAPPDATA || os.homedir(), 'Vizzie Deskmate'));
 
-async function install(action = 'setup', progress) {
-  const child = spawn(process.execPath, [path.join(root, 'scripts/install-doubao.mjs'), action, ...(progress ? ['--agent'] : [])], {
+export async function install(action = 'setup', progress, {node = process.execPath, env = process.env} = {}) {
+  const child = spawn(node, [path.join(root, 'scripts/install-doubao.mjs'), action, ...(progress ? ['--agent'] : [])], {
     cwd: root, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true,
-    env: { ...process.env, VIZZIE_SETUP_DIALOG: '1' },
+    env: { ...env, VIZZIE_SETUP_DIALOG: '1' },
   });
   const completion = new Promise((resolve, reject) => {
     child.once('error', reject);
@@ -55,7 +55,7 @@ async function readOptional(file) {
 const installationFile = path.join(base, 'installation.json');
 const failure = issue => ({ phase: 'failed', issue });
 
-async function verifiedConnector() {
+export async function verifiedConnector() {
   const installation = JSON.parse(await readOptional(installationFile));
   if (!installation || !(await inspectInstallation(installation)).connected) return null;
   const token = (await fs.readFile(path.join(installation.data, 'pairing-token'), 'utf8')).trim();
@@ -327,7 +327,7 @@ async function setup() {
 }
 
 const agentMode = process.argv.includes('--agent', 2);
-try {
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) try {
   if (agentMode) await setupAgent(parseArgs({ options: {
     agent: { type: 'boolean' }, 'panel-config': { type: 'boolean' }, 'setup-challenge': { type: 'string' }, 'skill-package': { type: 'string' }, 'skill-version': { type: 'string' }, 'team-source': { type: 'string' },
   } }));

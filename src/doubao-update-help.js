@@ -51,7 +51,8 @@ export async function copyInstruction(text, failureMessage = '复制失败，请
   field.readOnly = true;
   field.setAttribute('aria-hidden','true');
   field.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
-  document.body.appendChild(field);
+  // Outside a modal dialog the rest of the document is inert.
+  (previous?.closest?.('dialog[open]') || document.body).appendChild(field);
   try {
     field.select();
     if (!document.execCommand('copy')) throw Error(failureMessage);

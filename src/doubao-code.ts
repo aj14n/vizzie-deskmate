@@ -1,3 +1,4 @@
+import { MAC_INSTALLER } from './doubao-plugin-config.js';
 import type { SaveExport } from './doubao-export.js';
 import { executeOperations } from './doubao-operations';
 import { CANVAS_PROTOCOL, MAX_TEXT_LENGTH, MAX_INPUT_BYTES, EXPORT_CHUNK_BYTES, receiptDeliverables } from '../bridge/doubao-operation-contract.js';
@@ -293,7 +294,9 @@ async function runCanvas(message: any) {
 }
 figma.ui.onmessage = async (message: any) => {
   try {
-    if (message.type === 'canvas_export_ack') {
+    if (message.type === 'open-mac-installer') {
+      if (MAC_INSTALLER) figma.openExternal(MAC_INSTALLER);
+    } else if (message.type === 'canvas_export_ack') {
       const pending=exportAcks.get(message.key);
       if(pending&&pending.digest===message.digest)pending.finish(message);
     } else if (message.type === 'release-page' || message.type === 'revoke_request') {

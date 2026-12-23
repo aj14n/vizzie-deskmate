@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+uid=$(/usr/bin/id -u)
+[ "$uid" -ne 0 ] || exit 1
+cd "$HOME/Library/Application Support/Vizzie Deskmate/Setup"
+exec ./prepared/node/bin/node register.cjs

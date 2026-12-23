@@ -8,8 +8,7 @@ import { prepareConnectorRelease, prepareLocalConnectorRelease } from '../../bri
 import { publicUpdateFailure, updateFailure } from '../../bridge/doubao-update-issues.js';
 import { loginForUpdate } from '../../bridge/doubao-update-login.js';
 import { installVerifiedRelease, verifiedInstallation } from '../connector-install-client.mjs';
-import { ownsService } from '../doubao-activation.mjs';
-import { portOpen, service as manageService, withServiceLock } from '../doubao-service.js';
+import { restoreService } from '../setup/restore-service.mjs';
 import { ask, chooseArchive, offerRepair, recoveryAction } from './dialogs.mjs';
 
 const helper = fileURLToPath(new URL('../../', import.meta.url));
@@ -17,23 +16,6 @@ const config = JSON.parse(await fs.readFile(path.join(helper, 'target.json'), 'u
 const base = process.env.VIZZIE_INSTALL_ROOT || (process.platform === 'darwin'
   ? path.join(os.homedir(), 'Library', 'Application Support', 'Vizzie Deskmate')
   : path.join(process.env.LOCALAPPDATA || os.homedir(), 'Vizzie Deskmate'));
-
-// A missing OS job can be restored without the network. Never restart a
-// listener that came back while the user was opening the helper.
-async function restoreService(installed) {
-  const {data:root,port,label,binary,release,version} = installed;
-  if (await portOpen(port)) return;
-  await withServiceLock(port, async maintenanceGuard => {
-    const current = JSON.parse(await fs.readFile(path.join(base,'installation.json'),'utf8'));
-    if (current.release !== release || await portOpen(port)) return;
-    const registration = await fs.readFile(path.join(root,'service-installation.json'),'utf8').then(JSON.parse).catch(error => {
-      if (error.code !== 'ENOENT') throw error;
-    });
-    if (registration && !await ownsService(installed,registration)) throw updateFailure('repair');
-    await Promise.all([path.join(release,'bridge','doubao-server.js'), binary].map(file => fs.access(file)));
-    await manageService('install', {root,port,label,binary,releaseDirectory:release,expectedVersion:version,maintenanceGuard});
-  });
-}
 
 async function migrate() {
   let installed;
@@ -60,7 +42,7 @@ async function migrate() {
   if (config.repair) {
     if (config.repair.port !== installed.port) throw updateFailure('repair');
     try {
-      await restoreService(installed);
+      await restoreService(base, installed);
       await verifiedInstallation(base, installed.data, installed.version);
       console.log('连接已恢复，请返回设计同桌。');
       return;
