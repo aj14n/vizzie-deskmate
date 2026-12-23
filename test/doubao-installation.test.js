@@ -486,7 +486,7 @@ test('one-click update waits for old and new busy replies, but refuses other mai
     if (body.active === false) { releases++; return json(200,{maintenance:false}); }
     if (foreign) return json(409,{error:'另一个维护操作正在进行，请稍后重试。'});
     count++;
-    if (count === 1) return json(409,{error:'仍有豆包任务运行，请完成或在 VD 终止后重试。'});
+    if (count === 1) return json(409,{code:'active_tasks',error:'仍有豆包任务运行，请完成或在 VD 终止后重试。'});
     if (count === 2) return json(409,{code:'active_tasks',error:'有任务等待授权'});
     json(200,{maintenance:true,instanceId:'test'});
   });
@@ -500,32 +500,27 @@ test('one-click update waits for old and new busy replies, but refuses other mai
   assert.equal(waits,1);
 });
 
-test('first upgrade from a legacy service releases maintenance during the grace period and rechecks', async t => {
+test('missing idle confirmation releases the maintenance lock and refuses switching without reading chats', async t => {
   const { createServer } = await import('node:http');
   const { acquireMaintenance } = await import('../scripts/doubao-service.js');
   const data = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-idle-'));
   t.after(() => fs.rm(data, {recursive:true, force:true}));
   await fs.writeFile(path.join(data,'pairing-token'), 'fixture');
-  let reads = 0, releases = 0, waits = 0;
+  let chatReads = 0, releases = 0;
   const server = createServer(async (req,res) => {
     const send = value => res.end(JSON.stringify(value));
     if (req.url === '/health') return send({product:'vizzie-deskmate'});
     assert.equal(req.headers.authorization, 'Bearer fixture');
-    if (req.url === '/chats') {
-      assert.equal(releases, reads);
-      reads++;
-      return send([{state:'idle', updatedAt:Date.now()}, {state:'done', updatedAt:Date.now() - (reads < 3 ? 29900 : 30000)}]);
-    }
+    if (req.url === '/chats') { chatReads++; return send([]); }
     let text = ''; for await (const bytes of req) text += bytes;
     if (JSON.parse(text).active === false) { releases++; return send({maintenance:false}); }
-    send({maintenance:true,instanceId:'legacy'});
+    send({maintenance:true,instanceId:'missing-idle'});
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => server.close(resolve)));
-  const release = await acquireMaintenance(data, server.address().port, {update:true, onWaiting:() => waits++});
-  assert.deepEqual([reads, releases, waits], [3, 2, 1]);
-  await release();
-  assert.equal(releases, 3);
+  await assert.rejects(acquireMaintenance(data, server.address().port, {update:true}), /空闲/);
+  assert.equal(chatReads, 0);
+  assert.equal(releases, 1);
 });
 
 async function registerFixture(record) {

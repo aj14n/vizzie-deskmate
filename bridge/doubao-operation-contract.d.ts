@@ -7,6 +7,8 @@ export const MAX_ASSET_BYTES: number;
 export const MAX_INPUT_BYTES: number;
 export const MAX_TEXT_LENGTH: number;
 export const CANVAS_PROTOCOL: number;
+export const ACTIVE_TASK_STATES: readonly string[];
+export function isActiveTaskState(state: string): boolean;
 export const EXPORT_FORMATS: Record<string, [string, string]>;
 export const MAX_EXPORT_BYTES: number;
 export const EXPORT_CHUNK_BYTES: number;

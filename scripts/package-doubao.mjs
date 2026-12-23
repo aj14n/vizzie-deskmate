@@ -12,7 +12,7 @@ export const connectorArchiveName = 'vizzie-deskmate-doubao-' + VERSION + '.zip'
 const runtimeFiles = [
   'bridge/doubao-acp.js', 'bridge/doubao-assets.js', 'bridge/doubao-canvas-exports.js', 'bridge/doubao-command.js',
   'bridge/doubao-connector-update.js', 'bridge/doubao-delivery.js', 'bridge/doubao-discovery.js', 'bridge/doubao-elicitation.js',
-  'bridge/doubao-history.js', 'bridge/doubao-mcp-connection.js', 'bridge/doubao-mcp-stdio.js',
+  'bridge/doubao-history.js', 'bridge/doubao-maintenance-routes.js', 'bridge/doubao-mcp-connection.js', 'bridge/doubao-mcp-stdio.js',
   'bridge/doubao-mcp.js', 'bridge/doubao-operation-contract.js', 'bridge/doubao-panel-setup.js', 'bridge/doubao-python.js',
   'bridge/doubao-release-download.js', 'bridge/doubao-reply-files.js', 'bridge/doubao-reply.js',
   'bridge/doubao-skill-visuals.js', 'bridge/doubao-server.js', 'bridge/doubao-store.js', 'bridge/doubao-update-desktop.js',

@@ -14,7 +14,7 @@
   import DoubaoTopology from './DoubaoTopology.svelte';
   import DoubaoMessages from './DoubaoMessages.svelte';
   import DoubaoUpdateInteractions from './DoubaoUpdateInteractions.svelte';
-  import { MAX_ASSET_BYTES, MAX_INPUT_BYTES } from '../../bridge/doubao-operation-contract.js';
+  import { MAX_ASSET_BYTES, MAX_INPUT_BYTES, isActiveTaskState } from '../../bridge/doubao-operation-contract.js';
   import { doubaoReplies } from '../../bridge/doubao-reply.js';
   import { blankDraft, clearInput, hasInput, hasSubmission, matchesDraft, mergeHistory,
     needsRecovery, rememberEvents, restoreInput } from '../doubao-session.js';
@@ -51,7 +51,6 @@
   const pluginName = 'Vizzie Deskmate Local 设计同桌';
   const base = `http://localhost:${CONNECTOR_PORT}`;
   const syncReadTimeout = 5000;
-  const activeStates = ['connecting', 'running', 'waiting_permission', 'waiting_input', 'cancelling', 'finishing'];
   const stateLabels: Record<string, string> = {
     connecting: '正在准备', running: '处理中', waiting_permission: '等待授权', waiting_input: '等你回答',
     cancelling: '正在停止', finishing: '处理中', failed: '处理失败', interrupted: '连接中断',
@@ -206,7 +205,7 @@
   const snapshots = new Map<string, { resolve: (s: any) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   const sendNative = (message: any) => parent.postMessage({ pluginId: PLUGIN_ID, pluginMessage: message }, 'https://www.figma.com');
 
-  const busy = $derived(activeStates.includes(state));
+  const busy = $derived(isActiveTaskState(state));
   const connected = $derived(recoveryState.connected);
   const synchronized = $derived(recoveryState.synchronized);
   const connecting = $derived(recoveryState.connecting);
@@ -227,7 +226,7 @@
   const selectionCount = $derived(selection?.total ?? selection?.nodes?.length ?? 0);
   const selectionTitle = $derived(selectionCount === 1 ? selection.nodes[0]?.name || '1 个图层' : selectionCount ? `${selectionCount} 个图层` : '未选中图层');
   const waitingElsewhere = $derived(chats.filter(chat => chat.id !== chatId && chat.state?.startsWith('waiting_')));
-  const anyBusy = $derived(busy || chats.some(chat => activeStates.includes(chat.state)));
+  const anyBusy = $derived(busy || chats.some(chat => isActiveTaskState(chat.state)));
   const chatTitle = $derived(chats.find(c => c.id === chatId)?.title || '新对话');
   const activeRequestId = $derived(busy ? events.findLast(event => event.kind === 'user')?.requestId : undefined);
   const addingFiles = $derived(!!draft?.addingFiles);
@@ -1967,9 +1966,9 @@
     const today = new Date().setHours(0,0,0,0);
     const sorted = chats.filter(c => c.seq || c.renamed || c.title !== '新对话' || hasInput(sessions[c.id]?.draft))
       .sort((a,b) => b.updatedAt - a.updatedAt);
-    const other = sorted.filter(c => !activeStates.includes(c.state));
+    const other = sorted.filter(c => !isActiveTaskState(c.state));
     return [
-      {label:'进行中', items:sorted.filter(c => activeStates.includes(c.state))
+      {label:'进行中', items:sorted.filter(c => isActiveTaskState(c.state))
         .sort((a,b) => Number(b.state.startsWith('waiting_')) - Number(a.state.startsWith('waiting_')))},
       {label:'今天', items:other.filter(c => c.updatedAt >= today)},
       {label:'更早', items:other.filter(c => c.updatedAt < today)}

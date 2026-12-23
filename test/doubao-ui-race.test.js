@@ -10,7 +10,7 @@ import { readUpdateInteractions, stopUpdateTask } from '../src/doubao-update-int
 import { hasUpdateDestination } from '../src/doubao-update-help.js';
 import { panelSkills } from '../src/v7-catalog.js';
 import { createSetup, setupChallenge, validSetup } from '../src/doubao-onboarding.js';
-import { MAX_ASSET_BYTES, MAX_INPUT_BYTES } from '../bridge/doubao-operation-contract.js';
+import { MAX_ASSET_BYTES, MAX_INPUT_BYTES, isActiveTaskState } from '../bridge/doubao-operation-contract.js';
 import * as session from '../src/doubao-session.js';
 import { doubaoReplies } from '../bridge/doubao-reply.js';
 
@@ -61,7 +61,7 @@ function view(overrides = {}) {
   });
   compiled.runInContext(context);
   Object.assign(context, {
-    MAX_ASSET_BYTES, MAX_INPUT_BYTES, doubaoReplies, panelSkills, ...session, sessions,
+    MAX_ASSET_BYTES, MAX_INPUT_BYTES, isActiveTaskState, doubaoReplies, panelSkills, ...session, sessions,
     updateFeedback, updateIssue, deriveRecoveryState, hasUpdateDestination, retryableConnectorFailure, hasNewerRelease,
     parseConnectorCatalog, createSetup, setupChallenge, validSetup, AbortSignal, AbortController, setTimeout, clearTimeout,
     window: new EventTarget(), WebSocket: { OPEN: 1 }, token: 'local', executorProtocol: 4,

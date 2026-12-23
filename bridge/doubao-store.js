@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { latestTurnOutcome } from './doubao-reply.js';
+import { isActiveTaskState } from './doubao-operation-contract.js';
 
 export const validId = value => typeof value === 'string' && /^[a-f0-9-]{36}$/i.test(value);
 
@@ -66,7 +67,7 @@ export class DoubaoStore {
         }
       }
       // Never resubmit a task after an ambiguous disconnect/restart.
-      if (['running', 'cancelling', 'connecting', 'waiting_permission', 'waiting_input', 'finishing'].includes(chat.state)) {
+      if (isActiveTaskState(chat.state)) {
         chat.state = 'interrupted'; chat.error = '连接中断，未重复发送。';
         if (request) request.state = chat.state;
       }

@@ -15,13 +15,10 @@ import { account, clearAccountSkillCache, discoverAccountSkills, nativeSessionFo
 import { figmaContext, handleMcp } from './doubao-mcp.js';
 import { mcpConfigFile } from './doubao-mcp-connection.js';
 import { VERSION } from './doubao-version.js';
-import { openUpdateDesktop } from './doubao-update-desktop.js';
-import { updateIdleDelay } from '../scripts/doubao-service.js';
-import { connectorUpdater, validRecovery } from './doubao-connector-update.js';
-import { publicUpdateFailure } from './doubao-update-issues.js';
-import { fetchConnectorCatalog } from './doubao-update-proof.js';
+import { createMaintenanceRoutes } from './doubao-maintenance-routes.js';
+import { connectorUpdater } from './doubao-connector-update.js';
 import { installedPython } from "./doubao-python.js";
-import { AXIS_SIZING_FIELDS, CANVAS_PROTOCOL, DELIVERABLE_OPERATIONS, MAX_TEXT_LENGTH, MAX_ASSET_BYTES, validateOperations, validNodeId, receiptDeliverables } from './doubao-operation-contract.js';
+import { AXIS_SIZING_FIELDS, CANVAS_PROTOCOL, DELIVERABLE_OPERATIONS, MAX_TEXT_LENGTH, MAX_ASSET_BYTES, isActiveTaskState, validateOperations, validNodeId, receiptDeliverables } from './doubao-operation-contract.js';
 import { saveAsset, publishImage, assetBytes, prepareInputs, saveInputs, imageType, attachmentBlocks } from './doubao-assets.js';
 import { listReplyFiles, readReplyFile, recordReplyFiles, verifyReplyFile } from './doubao-reply-files.js';
 import { CanvasExports } from './doubao-canvas-exports.js';
@@ -29,7 +26,6 @@ import { CanvasExports } from './doubao-canvas-exports.js';
 import { readElicitation, validateElicitationAnswer } from './doubao-elicitation.js';
 
 const turnStates = new Set(['running', 'waiting_permission', 'waiting_input']);
-const activeStates = new Set(['connecting', 'cancelling', 'finishing', ...turnStates]);
 const promptActivity = new Set(['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan']);
 const origins = new Set(['null', 'https://www.figma.com', 'https://figma.com']);
 const equal = (a,b) => { const x=Buffer.from(a||''),y=Buffer.from(b||'');return x.length===y.length&&timingSafeEqual(x,y); };
@@ -272,6 +268,21 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
     approve:grantSetup,
   });
   if (panel) server.once('close',panel.cancel);
+  const maintenanceRoutes = createMaintenanceRoutes({
+    updater,
+    port,
+    instanceId,
+    validId,
+    canAutoUpdate,
+    isStarting: () => starting,
+    getStartupIssue: () => startupIssue,
+    isClosing: () => closing,
+    hasActiveChats: () => hasActiveChats(),
+    getMaintenance: () => ({ until: maintenanceUntil, owner: maintenanceOwner }),
+    setMaintenance: (until, owner) => { maintenanceUntil = until; maintenanceOwner = owner; },
+    invalidatePrewarm: () => invalidatePrewarm(),
+    getChats: () => store.chats.values(),
+  });
   server.on('request', handleRequest);
   await new Promise((resolve,reject)=>{
     server.once('error',reject);
@@ -298,7 +309,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
     return {userId, catalog, preferred: defaultModel(catalog)};
   });
   const store=new DoubaoStore(path.join(root,'chats'),userId,{eventLimit});
-  const hasActiveChats = () => [...store.chats.values()].some(chat => activeStates.has(chat.state));
+  const hasActiveChats = () => [...store.chats.values()].some(chat => isActiveTaskState(chat.state));
   // Timing records contain only local, session-scoped aliases and fixed labels.
   const timingFile=path.join(store.root,'canvas-timing.ndjson');
   const salt=randomBytes(16);
@@ -329,7 +340,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
   function stopForQuota(chat){
     if(chat.eventLimitReached)return;
     chat.eventLimitReached=true;chat.cancelRequested=true;chat.limitError=quotaError;
-    const active=activeStates.has(chat.state);if(active)chat.state='cancelling';
+    const active=isActiveTaskState(chat.state);if(active)chat.state='cancelling';
     broadcast(chat,store.event(chat,'state',{state:chat.state,error:quotaError},chat.requestId,true));store.save(chat);
     if(active)cancelNative(turns.get(chat.id));
   }
@@ -343,7 +354,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
   const history = historyRecovery({
     delays: historyDelays,
     idle: chat => !closing && healthy && maintenanceUntil <= Date.now() &&
-      (turns.get(chat.id)?.waitingHistory || !turns.has(chat.id) && !activeStates.has(chat.state)) &&
+      (turns.get(chat.id)?.waitingHistory || !turns.has(chat.id) && !isActiveTaskState(chat.state)) &&
       store.chats.get(chat.id) === chat && !!chat.sessionId &&
       chat.cwd === path.join(store.root, 'workspaces', chat.id) && store.hasCapacity(chat),
     sameAccount: async signal => !!identity || await account(binary, false, signal) === userId,
@@ -1464,12 +1475,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
     if(!equal(req.headers.authorization,'Bearer '+token))return send(401,{error:'连接授权失效，请重新准备。'});
     try{
       const url=new URL(req.url,'http://localhost');
-      if(url.pathname==='/connector-release'){
-        if(req.method!=='GET')return send(405,{error:'此操作不可用。'});
-        if(url.search)return send(400,{error:'发行查询请求无效。'});
-        try{return send(200,await fetchConnectorCatalog());}
-        catch{return send(503,{error:'无法读取正式版本。'});}
-      }
+      if (await maintenanceRoutes.handleRelease(req, url, send)) return;
       let body={};
       if(req.method==='POST'){let size=0,chunks=[];for await(const c of req){size+=c.length;if(size>24*1024*1024)throw Error('消息内容过大，请减少附件或选中的图层再发送。');chunks.push(c);}body=JSON.parse(Buffer.concat(chunks).toString('utf8'));}
       if (req.url === '/setup/approve' && req.method === 'POST') {
@@ -1480,43 +1486,8 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
         grantSetup(body.challenge);
         return send(200, { approved: true });
       }
-      if(url.pathname==='/connector-update/open'){
-        if(req.method!=='POST')return send(405,{error:'此操作不可用。'});
-        if(!body || Object.keys(body).length!==1 || !['doubaoWork','storage'].includes(body.destination))return send(400,{error:'未知的更新操作。'});
-        try {await openUpdateDesktop(body.destination);return send(200,{opened:true});}
-        catch {return send(503,{error:body.destination==='storage'?'请从系统设置打开存储空间。':'请从电脑上打开豆包工作。'});}
-      }
-      if(url.pathname==='/connector-update'){
-        try {
-          const receipt = status => ({ ...status, updateProtocol: 2, canRepair: true, backgroundUpdate: canAutoUpdate(),
-            ...((starting || startupIssue) && { installed: { version: VERSION, releaseManifestProtocol: 1 }, startupIssue }) });
-          if(req.method==='GET')return send(200,receipt(updater.status()));
-          if(req.method!=='POST')return send(405,{error:'此操作不可用。'});
-          if(!body || typeof body.version!=='string' || Object.keys(body).some(k=>k!=='version'&&k!=='recovery'&&k!=='automatic'&&k!=='repair') ||
-             (Object.hasOwn(body,'repair') && (body.repair !== true || body.version !== VERSION || (body.automatic && !startupIssue))) ||
-             (Object.hasOwn(body,'automatic')&&(body.automatic!==true||port===4332||body.recovery)) ||
-             (Object.hasOwn(body,'recovery')&&!validRecovery(body.recovery))) return send(400,{error:'更新请求无效。'});
-          const busy = closing || maintenanceUntil > Date.now() || (!starting && hasActiveChats());
-          return send(202, receipt(updater.start(body.version, {...body, busy})));
-        } catch(error) {
-          const {issue,userMessage,missingBytes}=publicUpdateFailure(error);
-          return send(409,{phase:'failed',issue,error:userMessage,...(missingBytes?{missingBytes}:{}),updateProtocol:2});
-        }
-      }
+      if (await maintenanceRoutes.handle(req, url, body, send)) return;
       if(req.method==='GET'&&url.pathname==='/capabilities')return send(200,await capabilities());
-      if(req.method==='POST'&&url.pathname==='/maintenance'){
-        if(body.active===false){if(body.owner!==maintenanceOwner||body.instanceId!==instanceId)return send(409,{error:'维护许可不属于本实例或本次操作。'});maintenanceUntil=0;maintenanceOwner=null;return send(200,{maintenance:false});}
-        if(!validId(body.owner))return send(400,{error:'维护操作标识无效。'});
-        if(maintenanceUntil>Date.now()&&maintenanceOwner!==body.owner)return send(409,{error:'另一个维护操作正在进行，请稍后重试。'});
-        if(!starting && hasActiveChats())return send(409,{code:'active_tasks',error:'仍有豆包任务运行，请完成任务，或在设计同桌插件中将其终止，再重试。'});
-        // Check in the same turn as taking the lease so a follow-up always wins
-        // during the grace period, even if it came from a different panel.
-        if (!starting && body.update === true && updateIdleDelay(store.chats.values())) {
-          return send(409, { code: 'active_tasks', error: '等待对话空闲后更新。' });
-        }
-        maintenanceOwner=body.owner;maintenanceUntil=Date.now()+60000;void invalidatePrewarm();
-        return send(200,{maintenance:true,expiresAt:maintenanceUntil,instanceId, idleChecked:body.update === true});
-      }
       if(req.method==='POST'&&url.pathname==='/refresh')return send(200,await capabilities(true));
       if (accountIssue && (url.pathname === '/chats' || url.pathname.startsWith('/chats/') && !url.pathname.endsWith('/cancel'))) {
         return send(409,{issue:accountIssue,error:accountIssue === 'account_changed' ? '豆包账号已切换。' : '正在确认豆包账号。'});
@@ -1575,7 +1546,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
         if(body.retryOf !== undefined && (!validId(body.retryOf) || chat.requests[body.retryOf]?.state !== 'failed')) {
           return send(400,{error:'找不到要重新发送的原稿。'});
         }
-        if(activeStates.has(chat.state))return send(409,{error:'上一条任务还在进行，结束后即可发送。'});
+        if(isActiveTaskState(chat.state))return send(409,{error:'上一条任务还在进行，结束后即可发送。'});
         if(!store.hasCapacity(chat,8))return send(409,{error:quotaError});
         if(foreground().length>=4)return send(429,{error:'已有 4 个任务在运行，等一个结束后再发送。'});
         const files = prepareInputs(chat, body);
@@ -1605,7 +1576,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
       }
       if(req.method==='POST'&&match[2]==='cancel'){
         if(!validId(body?.requestId))return send(409,{error:'无法确认要停止的消息。请重新打开最新版插件再试。'});
-        if(body.requestId!==chat.requestId || !activeStates.has(chat.state))return send(409,{error:'这条消息的处理已结束。'});
+        if(body.requestId!==chat.requestId || !isActiveTaskState(chat.state))return send(409,{error:'这条消息的处理已结束。'});
         if(chat.state==='cancelling'||chat.state==='finishing')return send(202,{state:chat.state});
         if(standby?.chat===chat)void retireStandby();
         chat.cancelRequested=true;cancelNative(turns.get(chat.id));chat.state='cancelling';publish(chat,'state',{state:'cancelling'});return send(202,{state:'cancelling'});
