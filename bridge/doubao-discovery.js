@@ -95,6 +95,14 @@ export async function discoverAccountSkills(userId, commands = [], root = doubao
     return cached.skills;
   }
 
+  const [canonicalSkillsDir, canonicalUserSkillsDir] = await Promise.all([
+    fs.realpath(skillsDir).catch(() => null),
+    fs.realpath(userSkillsDir).catch(() => null),
+  ]);
+  const toPrefix = dir => dir ? (dir.endsWith(path.sep) ? dir : dir + path.sep) : null;
+  const skillsPrefix = toPrefix(canonicalSkillsDir);
+  const userSkillsPrefix = toPrefix(canonicalUserSkillsDir);
+
   const installs = await installedSkillRecords(root, workspace).catch(error => {
     if (accessDenied(error)) throw error;
     return [];
@@ -118,6 +126,7 @@ export async function discoverAccountSkills(userId, commands = [], root = doubao
       sourceId: typeof record.id === 'string' && record.id.trim() ? record.id.trim() : name,
       order: recordOrder(record.order),
       directory: path.join(skillsDir, name),
+      basePrefix: skillsPrefix,
     });
   }
   const candidates = [...readyRecords.values()];
@@ -130,13 +139,13 @@ export async function discoverAccountSkills(userId, commands = [], root = doubao
       sourceId: entry.name,
       order: 100000,
       directory: path.join(userSkillsDir, entry.name),
+      basePrefix: userSkillsPrefix,
     });
   }
-  const canonicalPrefix = canonicalRoot.endsWith(path.sep) ? canonicalRoot : canonicalRoot + path.sep;
   const resolved = await Promise.all(candidates.map(async candidate => {
     try {
       const realDir = await fs.realpath(candidate.directory);
-      if (realDir !== canonicalRoot && !realDir.startsWith(canonicalPrefix)) return null;
+      if (!candidate.basePrefix || !realDir.startsWith(candidate.basePrefix)) return null;
       const stat = await fs.lstat(realDir);
       if (!stat.isDirectory()) return null;
       const file = path.join(realDir, 'SKILL.md');

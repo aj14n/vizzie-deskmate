@@ -137,11 +137,16 @@ test('discoverAccountSkills rejects invalid userId and skips symlink escapes', a
   await assert.rejects(discoverAccountSkills('not-digits', [], root), /无效/);
 
   const workspace = path.join(root, 'agent_mode/123/workspace');
+  const otherPersonal = path.join(root, 'agent_mode/456/workspace/.user_skills/cross-account');
   await fs.mkdir(path.join(workspace, '.skills'), { recursive: true });
+  await fs.mkdir(otherPersonal, { recursive: true });
   await fs.writeFile(path.join(outside, 'SKILL.md'), '---\nname: escape\n---\n');
+  await fs.writeFile(path.join(otherPersonal, 'SKILL.md'), '---\nname: cross-account\nmetadata:\n  vd_scope: plugin\n---\n');
   await fs.symlink(outside, path.join(workspace, '.skills/escape'), process.platform === 'win32' ? 'junction' : 'dir');
+  await fs.symlink(otherPersonal, path.join(workspace, '.skills/cross-account'), process.platform === 'win32' ? 'junction' : 'dir');
   await recordInstall(root, workspace, [
     { name: 'escape', id: 'x1', skill_source_type: 'ENTERPRISE', status: 'READY', order: 0 },
+    { name: 'cross-account', id: 'x2', skill_source_type: 'ENTERPRISE', status: 'READY', order: 1 },
   ]);
   assert.deepEqual(await discoverAccountSkills('123', [], root), []);
 });

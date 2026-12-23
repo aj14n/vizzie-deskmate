@@ -265,7 +265,6 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2 ** 31 - 1) throw Error('豆包任务的等待时间配置无效。');
   }
   fs.mkdirSync(root,{recursive:true,mode:0o700});
-  cleanupLegacyTeamFiles(root);
   const tokenFile=path.join(root,'pairing-token');
   let token;
   try { token=fs.readFileSync(tokenFile,'utf8').trim(); }
@@ -614,6 +613,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
     }
   });
   healthy=true;
+  cleanupLegacyTeamFiles(root);
   let discoveryRefresh=Promise.resolve();
   const pendingDiscoveries=new Set();
   function reloadDiscovery(){
