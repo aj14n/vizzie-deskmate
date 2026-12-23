@@ -8,7 +8,6 @@ import { hasNewerRelease, parseConnectorCatalog, retryableConnectorFailure } fro
 import { readUpdateInteractions } from '../src/doubao-update-interactions.js';
 import { hasUpdateDestination } from '../src/doubao-update-help.js';
 import { panelSkills } from '../src/v7-catalog.js';
-import { applySkillMinimum, readTeamConfig } from '../src/doubao-team-config.js';
 import { createSetup, setupChallenge, validSetup } from '../src/doubao-onboarding.js';
 import { MAX_ASSET_BYTES, MAX_INPUT_BYTES } from '../bridge/doubao-operation-contract.js';
 import * as session from '../src/doubao-session.js';
@@ -55,7 +54,7 @@ function view(overrides = {}) {
   session.rememberEvents(sessions, [], 'A', []).draft.prompt = 'task';
   session.rememberEvents(sessions, [], 'B', []);
   const context = vm.createContext({
-    CONNECTOR_PORT: overrides.CONNECTOR_PORT ?? 4322, crypto, readTeamConfig,
+    CONNECTOR_PORT: overrides.CONNECTOR_PORT ?? 4322, crypto,
     document: Object.assign(new EventTarget(), { hidden: false, getElementById() {}, querySelector() {} }),
     $state: Object.assign(value => value, { raw: value => value }),
   });
@@ -63,7 +62,7 @@ function view(overrides = {}) {
   Object.assign(context, {
     MAX_ASSET_BYTES, MAX_INPUT_BYTES, doubaoReplies, panelSkills, ...session, sessions,
     updateFeedback, updateIssue, hasUpdateDestination, retryableConnectorFailure, hasNewerRelease,
-    parseConnectorCatalog, applySkillMinimum, createSetup, setupChallenge, validSetup, AbortSignal, AbortController, setTimeout, clearTimeout,
+    parseConnectorCatalog, createSetup, setupChallenge, validSetup, AbortSignal, AbortController, setTimeout, clearTimeout,
     window: new EventTarget(), WebSocket: { OPEN: 1 }, token: 'local', executorProtocol: 4,
     connection: 'online', synchronization: 'synced', minimized: true, chatId: 'A',
     model: 'sol', capabilities: liveCapabilities(),
@@ -764,235 +763,11 @@ test('a reconnected incompatible connector cannot receive canvas calls or submit
   assert.equal(panel.native.length, 0);
 });
 
-test('skill readiness follows the selected package and each skill independently', () => {
-  const { context } = view();
-  const ready = { name: 'a', available: true, verified: true };
-  const pending = { name: 'b', available: false, verified: true, reason: '豆包还未加载此技能。' };
-  const team = { status: 'partial', packages: [{ version: '0.2.3', skills: [ready, pending] }] };
-  const skills = context.teamSkills(team);
-  assert.deepEqual(skills, [ready, pending]);
-  assert.equal(context.skillReady(ready, team.status), true);
-  assert.equal(context.skillReady(pending, team.status), false);
-  assert.equal(context.skillReady({ ...pending, available: true }, 'ready'), true);
-  assert.equal(context.teamSkills({ ...team, status: 'ambiguous' }).length, 0);
-  assert.equal(context.skillReady(ready, 'version_mismatch'), false);
-});
-
-const exampleTeamConfig = { skillPackage: 'example-team', installUrl: 'https://example.invalid/install' };
-const exampleSkill = { name: 'example-skill', available: true, verified: true, packageHash: 'example-digest' };
-const teamCapabilities = (status, skills = []) => ({
-  ...liveCapabilities(),
-  teamSkillProtocol: 1,
-  team: { status, packages: skills.length ? [{ version: '0.2.3', skills }] : [] },
-});
-
-test('the panel hides outdated team skills until a refresh meets the minimum skill version', () => {
-  const { context: panel } = view({ teamConfig: { ...exampleTeamConfig, minimumSkillVersion: '0.3.10' } });
-  for (const status of ['ready', 'partial']) {
-    for (const version of ['0.3.9', undefined, '0.03.12', '0.3.10', '0.4.0']) {
-      const caps = teamCapabilities(status, [exampleSkill]);
-      caps.team.packages[0].version = version;
-      panel.validateCapabilities(caps);
-      const team = panel.capabilities.team;
-      if (version === '0.3.10' || version === '0.4.0') {
-        assert.equal(panel.teamSkills(team)[0].name, exampleSkill.name);
-        assert.equal(panel.teamGuidance(team), '');
-      } else {
-        assert.equal(panel.teamSkills(team).length, 0);
-        assert.match(panel.teamGuidance(team), /0\.3\.10/);
-        assert.equal(panel.connected, true);
-      }
-    }
-  }
-});
-
-test('the panel negotiates team scope without sending it to unsupported connectors', async () => {
-  const calls = [];
-  let legacy = true;
-  const { context: panel } = view({
-    teamConfig: exampleTeamConfig,
-    async api(route, body, signal, scoped) {
-      assert.equal(route, '/capabilities');
-      calls.push(scoped);
-      return legacy ? liveCapabilities() : teamCapabilities(scoped ? 'ready' : 'unconfigured', scoped ? [exampleSkill] : []);
-    },
-  });
-  await panel.readCapabilities(() => true, true);
-  assert.deepEqual(calls.splice(0), [false]);
-  legacy = false;
-  assert.equal((await panel.readCapabilities(() => true, true)).team.status, 'ready');
-  assert.deepEqual(calls.splice(0), [false, true]);
-  await panel.readCapabilities(() => false, true);
-  assert.deepEqual(calls.splice(0), [false]);
-  panel.teamConfig = null;
-  await panel.readCapabilities(() => true, true);
-  assert.deepEqual(calls, [false]);
-});
-
-test('nearby return events reload the native catalog once for newly installed team commands', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const calls = [];
-  const { context: panel } = view({
-    teamConfig: exampleTeamConfig, minimized: false,
-    capabilities: teamCapabilities('missing'),
-    async api(route, body, signal, scoped) {
-      calls.push({ route, scoped });
-      if (route === '/capabilities') return teamCapabilities('unavailable', [{ ...exampleSkill, available: false }]);
-      assert.equal(route, '/refresh');
-      return teamCapabilities('ready', [exampleSkill]);
-    },
-  });
-  panel.refreshTeamOnReturn();
-  t.mock.timers.tick(20);
-  panel.refreshTeamOnReturn();
-  t.mock.timers.tick(49);
-  assert.equal(calls.length, 0, 'the most recent return event resets the timer');
-  t.mock.timers.tick(1);
-  await settled();
-  assert.deepEqual(calls, [{ route: '/capabilities', scoped: true }, { route: '/refresh', scoped: true }]);
-  assert.equal(panel.capabilities.team.status, 'ready');
-  assert.equal(panel.refreshing, false);
-  panel.refreshTeamOnReturn();
-  t.mock.timers.tick(100);
-  await settled();
-  assert.equal(calls.length, 2, 'focus on a healthy team does not reread the catalog');
-  panel.teamInstallPending = true;
-  panel.refreshTeamOnReturn();
-  t.mock.timers.tick(50);
-  await settled();
-  assert.equal(calls.length, 4, 'a requested installation permits a focus refresh');
-  assert.equal(panel.teamInstallPending, false);
-});
-
-test('returning after enabling an empty enterprise catalog refreshes the native session', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const empty = teamCapabilities('unavailable');
-  Object.assign(empty.team, {nativeUpdates:true,issue:'disabled'});
-  const { context: panel } = view({
-    teamConfig: exampleTeamConfig, minimized: false, capabilities: empty,
-    async api(route) {
-      if (route === '/capabilities') return empty;
-      assert.equal(route, '/refresh');
-      return teamCapabilities('ready', [exampleSkill]);
-    },
-  });
-  panel.refreshTeamOnReturn();
-  t.mock.timers.tick(50);
-  await settled();
-  assert.equal(panel.capabilities.team.status,'ready');
-  assert.equal(panel.capabilities.team.packages[0].skills[0].name, exampleSkill.name);
-});
-
-function nativeTeam(status, issue) {
-  const caps = teamCapabilities(status, status === 'ready' ? [exampleSkill] : []);
-  Object.assign(caps.team, {nativeUpdates: true, issue});
-  return caps;
-}
-
-function installingPanel(api) {
-  return view({ teamConfig: exampleTeamConfig, minimized: false, capabilities: nativeTeam('missing'), api }).context;
-}
-
-test('a late enterprise install appears after refresh even if settings read the catalog in between', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const calls = [], notices = [];
-  let installed = false;
-  const panel = installingPanel(async (route, body, signal, scoped) => {
-    if (route === '/chats') return [];
-    assert.equal(scoped, true);
-    calls.push(route);
-    return installed ? nativeTeam('ready') : nativeTeam('missing');
-  });
-  panel.toast = message => notices.push(message);
-  await panel.refreshFrom('技能列表');
-  await panel.syncInstalled(); // opening settings must not cancel the delayed checks
-  for (let second = 1; second <= 35; second++) {
-    if (second === 18) installed = true;
-    t.mock.timers.tick(1000);
-    await settled();
-  }
-  assert.equal(panel.capabilities.team.status, 'ready');
-  assert.equal(calls.filter(route => route === '/refresh').length, 1);
-  assert.ok(calls.every(route => route === '/refresh' || route === '/capabilities'));
-  assert.ok(!notices.includes('技能列表已刷新'));
-  const reads = calls.length;
-  t.mock.timers.tick(60000);
-  await settled();
-  assert.equal(calls.length, reads);
-});
-
-test('background install checks stop on a source conflict or a new connection and are bounded when missing', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  for (const scenario of ['source_conflict', 'reconnect', 'missing']) {
-    let reads = 0;
-    const panel = installingPanel(async route => {
-      if (route === '/refresh') return nativeTeam('unavailable', 'syncing');
-      assert.equal(route, '/capabilities');
-      reads++;
-      return scenario === 'source_conflict' ? nativeTeam('unavailable', scenario) : nativeTeam('missing');
-    });
-    await panel.refreshConnection(true);
-    if (scenario === 'reconnect') panel.closeSocket();
-    for (let second = 0; second < 65; second++) {
-      t.mock.timers.tick(1000);
-      await settled();
-    }
-    if (scenario === 'missing') assert.ok(reads > 1 && reads <= 8);
-    else assert.equal(reads, scenario === 'reconnect' ? 0 : 1);
-    assert.equal(panel.nativeSettleTimer, undefined);
-  }
-});
-
-test('a second refresh supersedes an in-flight install check, and hiding the panel stops further reads', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  let finish, reads = 0;
-  const panel = installingPanel(async route => {
-    if (route === '/refresh') return nativeTeam('missing');
-    reads++;
-    if (reads === 1) return new Promise(resolve => { finish = resolve; });
-    return nativeTeam('unavailable', 'syncing');
-  });
-  await panel.refreshConnection(true);
-  t.mock.timers.tick(2000);
-  await settled();
-  await panel.refreshConnection(true);
-  finish(nativeTeam('ready'));
-  await settled();
-  assert.equal(panel.capabilities.team.status, 'missing');
-  t.mock.timers.tick(2000);
-  await settled();
-  assert.equal(panel.capabilities.team.issue, 'syncing');
-  panel.document.hidden = true;
-  t.mock.timers.tick(10000);
-  await settled();
-  assert.equal(panel.nativeSettleTimer, undefined);
-  assert.equal(reads, 2);
-});
-
-test('unusable team states have actionable guidance without exposing connector diagnostics', () => {
-  const { context: panel } = view();
-  assert.match(panel.teamGuidance({ status: 'ambiguous' }), /只保留一个团队插件版本/);
-  assert.match(panel.teamGuidance({ status: 'incompatible' }), /更新团队插件/);
-  assert.match(panel.teamGuidance({ status: 'version_mismatch' }), /新建对话/);
-  assert.match(panel.teamGuidance({ status: 'unavailable' }), /启用团队插件/);
-  assert.equal(panel.teamGuidance({ status: 'unavailable', issue: 'account_unavailable', message: 'private fixture' }),
-    '暂时无法确认豆包账号。请确认已登录豆包工作，再点「刷新」。');
-  assert.match(panel.teamGuidance({ status: 'missing' }), /启用团队插件.*全部技能.*同步/);
-  for (const [issue, action] of [['permission',/管理员/],['syncing',/正在同步/],['disabled',/启用/],
-      ['local_access',/读取权限/],['source_conflict',/来源/]]) {
-    assert.match(panel.teamGuidance({status:'unavailable', issue, message:'private fixture'}),action);
-  }
-  for (const status of ['ready', 'unconfigured']) assert.equal(panel.teamGuidance({ status }), '');
-  panel.teamConfig = exampleTeamConfig;
-  panel.connection = 'reconnecting';
-  assert.match(panel.teamGuidance(undefined), /重连后会自动加载/);
-});
-
 test('a confirmed account switch discards visible and cached state and ignores older reads', async () => {
   const previous = Promise.withResolvers();
   let closed = false, failure;
   const { context: panel } = view({
-    teamConfig: exampleTeamConfig, capabilities: teamCapabilities('ready', [exampleSkill]),
+    capabilities: { ...liveCapabilities(), accountSkillProtocol: 1, skills: [{ name: 'example-skill', key: 'plugin:example-skill', scope: 'plugin', available: true, verified: true }] },
     chats: [row('A', 1, 'running')], selection: { pageId: 'previous' },
     fileIndex: { chatId: 'A' },
     socket: { close: () => { closed = true; } },
@@ -1002,7 +777,7 @@ test('a confirmed account switch discards visible and cached state and ignores o
       throw Object.assign(Error('账号已切换'), { issue: 'account_changed' });
     },
   });
-  panel.draft.skill = exampleSkill.name;
+  panel.draft.skill = 'example-skill';
   session.rememberEvents(panel.sessions, panel.chats, 'A', [user]);
   const opening = panel.openChat('B');
   await panel.syncInstalled();
@@ -1020,53 +795,53 @@ test('a confirmed account switch discards visible and cached state and ignores o
   assert.equal(Object.keys(panel.sessions).length, 0);
 });
 
-test('initial organization pairing verifies the account before fetching any chat history', async () => {
+test('initial pairing verifies the account before fetching any chat history', async () => {
   const calls = [];
   let failure;
   const { context: panel } = view({
-    teamConfig: exampleTeamConfig, connection: 'offline', chatId: 'previous-chat',
+    connection: 'offline', chatId: 'previous-chat',
     fail: error => { failure = error.message; },
-    async api(route, body, signal, scoped) {
-      calls.push({ route, scoped });
+    async api(route) {
+      calls.push(route);
       assert.equal(route, '/capabilities');
-      if (!scoped) return teamCapabilities('unconfigured');
       throw Object.assign(Error('账号已切换'), { issue: 'account_changed' });
     },
     refreshHistory: () => assert.fail('previous account history must not be fetched'),
   });
   await panel.connect();
-  assert.deepEqual(calls, [{ route: '/capabilities', scoped: false }, { route: '/capabilities', scoped: true }]);
+  assert.deepEqual(calls, ['/capabilities']);
   assert.equal(failure, '账号已切换');
   assert.equal(panel.connection, 'offline');
   assert.equal(panel.chatId, '');
 });
 
-test('an older focus read cannot restore a missing team over the newly installed catalog', async () => {
+test('an older focus read cannot overwrite a newer skill catalog', async () => {
   const complete = [];
+  const caps = skills => ({ ...liveCapabilities(), accountSkillProtocol: 1, skills });
   const { context: panel } = view({
-    teamConfig: exampleTeamConfig, capabilities: teamCapabilities('missing'),
+    capabilities: caps([]),
     api: () => new Promise(resolve => complete.push(resolve)),
   });
-  const older = panel.syncInstalled(true), newer = panel.syncInstalled(true);
-  complete[1](teamCapabilities('ready', [exampleSkill]));
-  await newer;
-  complete[0](teamCapabilities('missing'));
-  await older;
-  assert.equal(panel.capabilities.team.status, 'ready');
+  const older = panel.syncInstalled(), newer = panel.syncInstalled();
+  assert.equal(complete.length, 1);
+  complete[0](caps([{ name: 's1', key: 'plugin:s1', scope: 'plugin', available: true, verified: true }]));
+  await Promise.all([older, newer]);
+  assert.equal(panel.capabilities.skills.length, 1);
 });
 
 test('the result of an automatic catalog refresh cannot overwrite the next connection', async () => {
   let finish;
+  const caps = skills => ({ ...liveCapabilities(), accountSkillProtocol: 1, skills });
   const { context: panel } = view({
-    teamConfig: exampleTeamConfig, capabilities: teamCapabilities('unavailable', [{ ...exampleSkill, available: false }]),
+    capabilities: caps([]),
     api: () => new Promise(resolve => { finish = resolve; }),
   });
   const refresh = panel.refreshConnection(true);
   panel.socketGeneration++;
-  panel.validateCapabilities(teamCapabilities('ready', [exampleSkill]));
-  finish(teamCapabilities('missing'));
+  panel.validateCapabilities(caps([{ name: 's1', key: 'plugin:s1', scope: 'plugin', available: true, verified: true }]));
+  finish(caps([]));
   await refresh;
-  assert.equal(panel.capabilities.team.status, 'ready');
+  assert.equal(panel.capabilities.skills.length, 1);
   assert.equal(panel.refreshing, false);
 });
 
@@ -1080,7 +855,10 @@ test('collapse leaves the native message relay live and expansion opens the same
     restoreButton: { focus: () => actions.push('focus-restore') },
     minimizeButton: { focus: () => actions.push('focus-minimize') },
     scrollToLatest: async () => actions.push('scroll'),
-    api: async (route, body) => actions.push({ route, body }),
+    api: async (route, body) => {
+      if (route === '/capabilities') return liveCapabilities();
+      actions.push({ route, body });
+    },
   });
 
   context.togglePanel();
@@ -1244,73 +1022,6 @@ test('a compact native receipt preserves its named deliverables for retries', as
   assert.deepEqual(sent.at(-1).result.deliverables, deliverables);
 });
 
-function knowledgeCapabilities(checkedAt) {
-  return { ...teamCapabilities('ready', [exampleSkill]), teamUpdateProtocol: 1, teamUpdate: { phase: 'idle', checkedAt } };
-}
-
-test('a late knowledge check cannot change the newly paired panel', async () => {
-  let resolve;
-  const { context } = view({
-    teamConfig: exampleTeamConfig, capabilities: knowledgeCapabilities(),
-    api: () => new Promise(done => { resolve = done; }),
-  });
-  const pending=context.syncKnowledge('check');
-  context.token='other'; context.capabilities={teamUpdate:{phase:'idle',installedVersion:'2.0.0'}};
-  resolve({phase:'done',installedVersion:'1.0.0'});
-  await pending;
-  assert.equal(context.capabilities.teamUpdate.installedVersion,'2.0.0');
-});
-
-test('background status reads and manual knowledge checks never request installation or login', async () => {
-  const calls = [];
-  const { context } = view({
-    teamConfig: exampleTeamConfig, capabilities: knowledgeCapabilities(Date.now()),
-    api: async (route, body) => { calls.push({ route, body }); return { latestVersion:'1.0.0' }; },
-  });
-  await context.syncKnowledge('check');
-  assert.equal(calls.length, 0);
-  await context.syncKnowledge('status');
-  await context.syncKnowledge('refresh');
-  assert.deepEqual(calls.map(c => c.route), ['/team-plugin/update', '/team-plugin/check']);
-  assert.equal(calls[0].body, undefined);
-  assert.deepEqual(Object.keys(calls[1].body), []);
-});
-
-test('knowledge install requires permission and sends only the chosen version with team scope', async t => {
-  for (const [name, result, shouldInstall] of [
-    ['allowed', { latestVersion: '1.0.0' }, true],
-    ['denied with a cached version', { latestVersion: '1.0.0', checkIssue: 'permission' }, false],
-    ['missing version', {}, false],
-  ]) await t.test(name, async () => {
-    const calls = [];
-    const { context } = view({
-      teamConfig: exampleTeamConfig, capabilities: knowledgeCapabilities(),
-      async api(route, body, signal, scoped) {
-        calls.push({ route, body: { ...body }, scoped });
-        if (route === '/team-plugin/check') return result;
-        return { phase: 'downloading' };
-      },
-    });
-    await context.syncKnowledge('install');
-    const check = { route: '/team-plugin/check', body: { login: true }, scoped: true };
-    const update = { route: '/team-plugin/update', body: { version: '1.0.0', login: true }, scoped: true };
-    assert.deepEqual(calls, shouldInstall ? [check, update] : [check]);
-  });
-});
-
-test('first verified connection checks knowledge immediately without waiting for the interval', async () => {
-  const panel = reconnectingPanel(noNewEvents, knowledgeCapabilities);
-  const original=panel.context.api, calls=[];
-  panel.context.teamConfig = exampleTeamConfig;
-  panel.context.api=(route,body,signal,scoped)=>{
-    if(route==='/team-plugin/check'){calls.push({body,scoped});return {phase:'idle',latestVersion:'1.0.0'};}
-    return original(route,body,signal,scoped);
-  };
-  panel.ws.message({type:'ready'});
-  await settled();
-  assert.equal(calls.length,1);assert.equal(calls[0].scoped,true);assert.deepEqual(Object.keys(calls[0].body),[]);
-});
-
 test('favorites survive a host restart independently of connection changes', async () => {
   const { figma, sent } = nativeHost();
   figma.currentPage.selection = [];
@@ -1459,46 +1170,6 @@ test('the ready scene only hands off to chat while still synchronized', () => {
   assert.deepEqual(shown, ['chat']);
 });
 
-test('enterprise panels refuse managed copies and reload a healthy native catalog on return', async t => {
-  t.mock.timers.enable({ apis:['setTimeout'] });
-  const released = version => {
-    const caps = teamCapabilities('ready', [exampleSkill]);
-    caps.team.nativeUpdates = true;
-    Object.assign(caps.team.packages[0], { version, source:'native' });
-    return caps;
-  };
-  const { context:panel } = view({
-    teamConfig: { skillPackage: exampleTeamConfig.skillPackage, enterpriseOnly:true }, minimized:false,
-    api: async route => { assert.equal(route,'/capabilities'); return released('0.3.5'); },
-  });
-  panel.validateCapabilities({ ...teamCapabilities('ready', [exampleSkill]), teamUpdateProtocol:1 });
-  assert.equal(panel.capabilities.team.status,'missing');
-  assert.equal(panel.capabilities.teamUpdateProtocol,undefined);
-  panel.validateCapabilities(released('0.3.4'));
-  panel.refreshTeamOnReturn();
-  t.mock.timers.tick(50);
-  await settled();
-  assert.equal(panel.capabilities.team.packages[0].version,'0.3.5');
-});
-
-test('the paired panel syncs policy on negotiation, keeps chat available on conflict and directs legacy users to update', async () => {
-  const calls = [];
-  const teamConfig = { enterpriseOnly: true, skillPackage: 'demo', native: { name: 'demo' } };
-  const caps = { ...teamCapabilities('ready', [exampleSkill]), teamConfigProtocol: 1 };
-  const { context } = view({ teamConfig, connection: 'connecting', api: async (route, body, signal, scoped) => {
-    calls.push([route, scoped]);
-    if (route === '/capabilities') return caps;
-    assert.equal(body, teamConfig);
-    throw Object.assign(Error(), { status: 409 });
-  } });
-  context.validateCapabilities(await context.readCapabilities(() => true, true));
-  assert.deepEqual(calls, [['/capabilities', false], ['/team-plugin/config', true]]);
-  assert.equal(context.capabilities.team.issue, 'config_conflict');
-  context.validateCapabilities({ ...caps, teamConfigProtocol: undefined });
-  assert.equal(context.capabilities.team.issue, 'connector_update');
-  assert.equal(context.capabilities.team.packages.length, 0);
-});
-
 test('attachment picker rejects empty and over-budget files before reading, allowing exactly 16 MiB', async () => {
   const errors = [], reads = [];
   const { context } = view({
@@ -1539,61 +1210,6 @@ test('new attachments scroll into view only in the draft that received them', as
   context.tick = async () => { context.chatId = 'B'; };
   await pick();
   assert.equal(list.scrollTop, 0);
-});
-
-test('only an explicit paired sync action can request the greeting, even during focus or repeated clicks', async t => {
-  t.mock.timers.enable({apis:['setTimeout']});
-  const calls = [];
-  let complete;
-  const caps = { ...nativeTeam('missing'), teamSyncProtocol:1 };
-  const {context: panel} = view({
-    teamConfig: {skillPackage:'demo', enterpriseOnly:true}, minimized:false, capabilities:caps,
-    api: async (route, body, signal, scoped) => {
-      calls.push([route, JSON.stringify(body), scoped]);
-      if (route === '/team-plugin/sync') return new Promise(resolve => { complete = resolve; });
-      return caps;
-    },
-  });
-  await panel.refreshConnection(true);
-  assert.deepEqual(calls.splice(0), [['/refresh','{}',true]]);
-  const operation = panel.syncTeamAfterInstall();
-  await panel.syncTeamAfterInstall();
-  panel.refreshTeamOnReturn();
-  t.mock.timers.tick(3000);
-  await settled();
-  assert.equal(panel.refreshing, true);
-  assert.deepEqual(calls, [['/team-plugin/sync','{}',true]]);
-  complete(nativeTeam('ready'));
-  await operation;
-  assert.equal(panel.capabilities.team.status,'ready');
-  assert.equal(panel.draft.prompt,'task');
-  assert.equal(panel.skillSyncRequest, undefined);
-  assert.equal(panel.skillSyncError, '');
-});
-
-test('legacy and blocked panels never request a prompt, and late manual sync cannot replace the new account', async () => {
-  const calls = [];
-  let complete;
-  const caps = { ...nativeTeam('missing'), teamSyncProtocol:1 };
-  const {context: panel} = view({
-    teamConfig: {skillPackage:'demo', enterpriseOnly:true}, capabilities:nativeTeam('missing'),
-    api: route => { calls.push(route); return new Promise(resolve => { complete = resolve; }); },
-  });
-  await panel.syncTeamAfterInstall();
-  panel.capabilities = { ...nativeTeam('unavailable','source_conflict'), teamSyncProtocol:1 };
-  await panel.syncTeamAfterInstall();
-  assert.deepEqual(calls,[]);
-  panel.capabilities = caps;
-  const first = panel.syncTeamAfterInstall();
-  complete(caps);
-  await first;
-  assert.match(panel.skillSyncError,/未同步成功/);
-  const retry = panel.syncTeamAfterInstall();
-  panel.socketGeneration++;
-  complete(nativeTeam('ready'));
-  await retry;
-  assert.equal(panel.capabilities.team.status, 'missing');
-  assert.equal(calls.length,2);
 });
 
 test('the editor ignores a trailing IME caret break but preserves spaces and intentional line breaks',()=>{
@@ -1757,22 +1373,6 @@ test('a missing placement acknowledgement triggers a single lookup without sendi
   api.receivePlacement({requestId:'1', existing:false});
   api.receivePlacement({requestId:'2', existing:true});
   assert.equal((await pending).existing,true);
-});
-
-test('only explicit retry after a passive sync may opt in to a compatibility greeting', async () => {
-  const calls = [];
-  const capabilities = {...nativeTeam('missing'),teamSyncProtocol:1,passiveTeamSync:true};
-  const {context:panel} = view({
-    teamConfig:{skillPackage:'demo',enterpriseOnly:true},capabilities,
-    api:async (route,body)=>{
-      calls.push([route,JSON.stringify(body)]);
-      return {...capabilities,canRetryTeamSync:true};
-    },
-  });
-  await panel.syncTeamAfterInstall();
-  assert.deepEqual(calls,[['/team-plugin/sync','{}']]);
-  await panel.syncTeamAfterInstall();
-  assert.deepEqual(calls[1],['/team-plugin/sync','{"allowGreeting":true}']);
 });
 
 test('a new or reused blank conversation does not silently enable broad tool access', async () => {
@@ -2002,13 +1602,11 @@ test('wake probes recover a legacy CLI outage and tolerate one missed HTTP respo
 
 test('a temporary login check failure defers history until the paired account is verified', async () => {
   const {context} = view({
-    teamConfig: exampleTeamConfig, connection: 'offline', chatId: '', cachePairing: undefined,
-    api: async (route, body, signal, scoped) => {
+    connection: 'offline', chatId: '', cachePairing: undefined,
+    api: async (route) => {
       if (route === '/connector-update') return {phase:'idle'};
       assert.equal(route,'/capabilities');
-      const next = teamCapabilities('unconfigured');
-      if (scoped) next.team = {status:'unavailable',issue:'account_unavailable'};
-      return next;
+      return { ...liveCapabilities(), accountSkillProtocol: 1, skills: [], accountStatus: 'unavailable' };
     },
     refreshHistory: () => assert.fail('must not load prior account data')
   });

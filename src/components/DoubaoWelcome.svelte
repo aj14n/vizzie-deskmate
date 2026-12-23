@@ -1,11 +1,11 @@
 <script lang="ts">
-  import { featuredSkills } from '../v7-catalog.js';
+  import { featuredSkills, isSkillFavorited } from '../v7-catalog.js';
   import { icon } from '../v7-icons.js';
   import DoubaoSkillRow from './DoubaoSkillRow.svelte';
 
-  let { canvas = $bindable(), skills, skill, favorites, favorite, choose, preview, expand, visible,
+  let { canvas = $bindable(), skills, skill, selectedKey = '', accountScope = '', favorites, favorite, choose, preview, expand, visible,
     showSkills, suggest, disabled } = $props();
-  const featured = $derived(featuredSkills(skills));
+  const featured = $derived(featuredSkills(skills, favorites, accountScope));
   const examples = [
     ['inspect', '帮我重新整理图层结构'],
     ['buttons', '帮我创建一组不同状态的按钮'],
@@ -31,8 +31,8 @@
       {/if}
     </div>
     <div class="vd-welcome-cards">
-      {#each featured as item (item.name)}
-        <DoubaoSkillRow {item} selected={item.name === skill} liked={favorites.includes(item.name)} {choose} {favorite} {preview} />
+      {#each featured as item (item.key)}
+        <DoubaoSkillRow {item} selected={selectedKey ? selectedKey === item.key : item.name === skill} liked={isSkillFavorited(item, favorites, accountScope)} {choose} {favorite} {preview} />
       {:else}
         {#each examples as [symbol, text]}
           <button type="button" class="vd-welcome-card vd-example" {disabled} onclick={() => suggest(text)}>

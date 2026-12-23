@@ -8,9 +8,8 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { panelSetup, verifyPanelLogin } from '../../bridge/doubao-panel-setup.js';
 import { inspectInstallation } from '../install-doubao.mjs';
-import { requestConnector } from '../install-team-package.mjs';
 import { stagePreparedNode } from './prepared-runtime.mjs';
-import { install, verifiedConnector } from './first-install.mjs';
+import { install, requestConnector, verifiedConnector } from './first-install.mjs';
 
 const source = fileURLToPath(new URL('../../',import.meta.url));
 const base = process.env.VIZZIE_INSTALL_ROOT || path.join(os.homedir(),'Library','Application Support','Vizzie Deskmate');

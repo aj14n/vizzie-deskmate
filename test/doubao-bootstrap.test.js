@@ -20,11 +20,8 @@ test('Mac runs the copied command once, rejecting a changed launcher, tag or pac
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vd quick setup '));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const setup = createSetup();
-  const team = { skillPackage:'example', enterpriseOnly:true, configRevision:1,
-    native:{ name:'example', version:'1.0.0', skills:{ example:'a'.repeat(64) },
-      updates:{ anchor:'example', ids:{ example:'123456789' }, publicKey:'b'.repeat(64) } } };
   const url = releasesPage + '/download/v' + VERSION;
-  const command = preparationInstruction({ setup, team, platform:'MacIntel' }).split('\n')
+  const command = preparationInstruction({ setup, platform:'MacIntel' }).split('\n')
     .find(line => line.includes(url + '/vizzie-setup.sh'));
   const archive = await zipFiles({ 'Install.command':'echo "$@" >> "$FIXTURE/calls"\n' });
   const assets = setupAssets(archive, Buffer.from('windows'));
@@ -59,6 +56,6 @@ esac
   await assert.rejects(fs.stat(path.join(dir,'calls')), {code:'ENOENT'});
   await execute();
   const challenge = createHash('sha256').update(setup.verifier).digest('hex');
-  assert.equal(await fs.readFile(path.join(dir,'calls'),'utf8'), '--agent --setup-challenge '+challenge+' --panel-config\n');
+  assert.equal(await fs.readFile(path.join(dir,'calls'),'utf8'), '--agent --setup-challenge '+challenge+'\n');
   assert.deepEqual((await fs.readdir(dir)).filter(name => name.startsWith('tmp.')), []);
 });

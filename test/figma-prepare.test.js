@@ -5,7 +5,7 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import JSZip from 'jszip';
-import { figmaArtifactFiles, pluginId, readExternalTeamConfig, readPanel, teamPanel, writeArtifact, writeTeamArtifact } from '../scripts/figma-prepare.mjs';
+import { assertGenericPanel, figmaArtifactFiles, pluginId, readPanel, versionedPanel, writeArtifact } from '../scripts/figma-prepare.mjs';
 import { DEFAULT_PLUGIN_ID, resolvePluginId, resolvePrivatePluginApi } from '../src/doubao-plugin-config.js';
 import { connectorArchive } from '../scripts/package-doubao.mjs';
 import { setupAssets } from '../scripts/prepare-release.mjs';
@@ -110,86 +110,22 @@ test('unrelated files at the output path are preserved', async t => {
   assert.deepEqual(await fs.readdir(existing), ['unrelated.txt']);
 });
 
-test('team configuration must come from an external file with a valid package and HTTPS link', async t => {
-  const root = await fs.realpath(await directory(t));
-  const filename = path.join(root, 'team.json');
-  const config = { skillPackage: 'example.private-skill', installUrl: 'https://example.test/install' };
-  await fs.writeFile(filename, JSON.stringify(config));
-  assert.deepEqual(await readExternalTeamConfig(filename), { config, directory: path.join(root, 'figma-team-release') });
-  for (const value of [
-    { ...config, installUrl: 'http://example.test/install' },
-    { ...config, installUrl: 'https://user:password@example.test/install' },
-    { ...config, skillPackage: '../examples' },
-    { ...config, unexpected: true },
-  ]) {
-    await fs.writeFile(filename, JSON.stringify(value));
-    await assert.rejects(readExternalTeamConfig(filename), /有效的 skillPackage/);
-  }
-  const malformed = 'fixture-private-value'.repeat(10);
-  await fs.writeFile(filename, malformed);
-  await assert.rejects(readExternalTeamConfig(filename), { message: '无法读取团队配置 JSON。' });
-  await fs.writeFile(filename, ' '.repeat(16 * 1024 + 1));
-  await assert.rejects(readExternalTeamConfig(filename), /16 KiB/);
-  const repoFile = new URL('../package.json', import.meta.url);
-  await assert.rejects(readExternalTeamConfig(repoFile), /源码目录之外/);
-});
-
-test('Figma release numbers are scoped to the numbered team panel', () => {
-  const html = '<head></head><body>vizzie-team-config</body>';
+test('Figma release numbers are stamped cleanly without mutating the source panel', async () => {
+  const html = '<head></head><body>panel</body>';
   const { panel } = artifact(html);
-  const config = { skillPackage: 'example.skill', enterpriseOnly: true };
-  const numbered = teamPanel(panel, config, 12);
-  const named = teamPanel(panel, config, 12, 'Demo "Tools" & <Beta>')['index.html'].toString();
-  assert.ok(named.includes('name="vizzie-team-plugin" content="Demo &quot;Tools&quot; &amp; &lt;Beta>"'));
-  assert.ok(!numbered['index.html'].includes('vizzie-team-plugin'));
+  const numbered = versionedPanel(panel, 12);
   assert.match(numbered['index.html'].toString(), /<meta\s+name="vizzie-panel-version"\s+content="Ver\.12"\s*\/?\s*>/);
   assert.equal(panel['index.html'].toString(), html);
-  assert.ok(!teamPanel(panel, config)['index.html'].includes('vizzie-panel-version'));
   for (const value of [0, -1, 1.5, '0.2.21', '12', null, NaN, Number.MAX_SAFE_INTEGER + 1]) {
-    assert.throws(() => teamPanel(panel, config, value), /发布序号/);
+    assert.throws(() => versionedPanel(panel, value), /发布序号/);
   }
   const stale = artifact(html.replace('</head>', '<meta name="vizzie-panel-version" content="Ver.1"></head>'));
-  assert.throws(() => teamPanel(stale.panel, config, 12), /已包含版本/);
-});
-
-test('only the isolated team artifact receives the private config and its revised checksum', async t => {
-  const root = await fs.realpath(await directory(t));
-  const base = path.join(root, 'figma-team-release');
-  const html = `<!doctype html><html><head></head><body><script>const configId = "vizzie-team-config"; const feed = "${online}";</script></body></html>`;
-  const bundle = artifact(html);
-  const input = { skillPackage: 'example.private-skill', installUrl: 'https://example.test/install#</script><script>bad</script>' };
-  const [output, repeated] = await Promise.all([
-    writeTeamArtifact(base, commit, bundle, input), writeTeamArtifact(base, commit, bundle, input),
-  ]);
-  assert.equal(output, repeated);
-  const updated = await writeTeamArtifact(base, commit, bundle, { ...input, installUrl: 'https://example.test/next' });
-  assert.notEqual(updated, output);
-  assert.deepEqual((await fs.readdir(base)).sort(), [path.basename(output), path.basename(updated)].sort());
-  const teamHtml = await fs.readFile(path.join(output, 'index.html'), 'utf8');
-  const tag = teamHtml.match(/<script\s+id="vizzie-team-config"\s+type="application\/json">([^<]*)<\/script>\s*<\/head>/);
-  assert.deepEqual(JSON.parse(tag[1]), { skillPackage: input.skillPackage, installUrl: new URL(input.installUrl).href });
-  assert.equal(teamHtml.replace(tag[0], '</head>'), html);
-  assert.equal(bundle.panel['index.html'].toString(), html);
-  const sums = await fs.readFile(path.join(output, 'SHA256SUMS'), 'utf8');
-  assert.ok(sums.split('\n').includes(createHash('sha256').update(teamHtml).digest('hex') + '  index.html'));
-  const teamBuild = JSON.parse(await fs.readFile(path.join(output, 'BUILD.json'), 'utf8'));
-  assert.deepEqual(teamBuild, { commit, pluginId, name: manifest.name, updateFeed: online, variant: 'team' });
-  for (const name of await fs.readdir(output)) {
-    const file = path.join(output, name);
-    if (process.platform !== 'win32') assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
-    if (name !== 'index.html') assert.ok(!(await fs.readFile(file, 'utf8')).includes(input.skillPackage));
-  }
-  if (process.platform !== 'win32') assert.equal((await fs.stat(base)).mode & 0o777, 0o700);
-  await assert.rejects(readPanel(output, online), /通用制品不能包含团队配置/);
-  const team = artifact(teamHtml);
-  await assert.rejects(figmaArtifactFiles(commit, team), /通用制品不能包含团队配置/);
-  await assert.rejects(connectorArchive(team.panel), /通用制品不能包含团队配置/);
-  const archive = await JSZip.loadAsync(await connectorArchive(bundle.panel));
+  assert.throws(() => versionedPanel(stale.panel, 12), /已包含版本/);
+  assert.throws(() => versionedPanel(artifact('<body>no head</body>').panel, 12), /<\/head>/);
+  assert.throws(() => assertGenericPanel(artifact('<meta name="vizzie-development">').panel), /开发面板/);
+  const archive = await JSZip.loadAsync(await connectorArchive(panel));
   assert.equal(await archive.file('public-doubao/index.html').async('string'), html);
-  for (const entry of Object.values(archive.files)) {
-    assert.ok(!(await entry.async('string')).includes(input.skillPackage));
-  }
-  await assert.rejects(writeTeamArtifact(base, commit, artifact(html.replace('vizzie-team-config', 'legacy')), input), /未支持团队配置/);
+  assert.deepEqual(Object.keys(await figmaArtifactFiles(commit, artifact(html))).includes('SHA256SUMS'), true);
 });
 
 test('plugin ID and private plugin API flags resolve safely from environment', () => {
@@ -199,44 +135,4 @@ test('plugin ID and private plugin API flags resolve safely from environment', (
   assert.equal(resolvePrivatePluginApi({}), false);
   assert.equal(resolvePrivatePluginApi({ VIZZIE_ENABLE_PRIVATE_PLUGIN_API: '1' }), true);
   assert.equal(resolvePrivatePluginApi({ VIZZIE_ENABLE_PRIVATE_PLUGIN_API: 'true' }), true);
-});
-
-test('organization builds require a public verification policy and keep it out of the setup instruction', async t => {
-  const { preparationInstruction, createSetup } = await import('../src/doubao-onboarding.js');
-  const dir = await directory(t), file = path.join(dir, 'team.json');
-  const catalog = path.join(dir, 'native-skills.json');
-  const team = { enterpriseOnly: true, skillPackage: 'private-example' };
-  const native = { name: team.skillPackage, version: '1.0.0', skills: { example: 'a'.repeat(64) },
-    updates: { anchor: 'example', ids: { example: '123456789' }, publicKey: 'b'.repeat(64) } };
-  await fs.writeFile(file, JSON.stringify(team));
-  await assert.rejects(readExternalTeamConfig(file), /native-skills/);
-  await fs.writeFile(catalog, JSON.stringify({ ...native, privateKey: 'never' }));
-  await assert.rejects(readExternalTeamConfig(file), /native-skills/);
-  await fs.writeFile(catalog, JSON.stringify(native));
-  const { config } = await readExternalTeamConfig(file);
-  assert.deepEqual(config, { ...team, configRevision: 1, native });
-  const setup = createSetup();
-  const assets = setupAssets(Buffer.from('mac'), Buffer.from('windows'));
-  const challenge = createHash('sha256').update(setup.verifier).digest('hex');
-  for (const [platform, file] of [['MacIntel', 'vizzie-setup.sh'], ['Win32', 'vizzie-setup.ps1']]) {
-    const text = preparationInstruction({ setup, team: config, platform });
-    assert.ok(text.includes('https://github.com/aj14n/vizzie-deskmate/releases/download/v' + VERSION + '/' + file));
-    assert.ok(text.includes(createHash('sha256').update(assets[file]).digest('hex')));
-    assert.equal(text.split(challenge).length, 2);
-    assert.equal(text.match(/curl(?:\.exe)? -qfsSL/g).length, 1);
-    assert.doesNotMatch(text, /<版本>|<平台>|api\.github\.com|vizzie-setup\.json/);
-    const launcher = assets[file].toString();
-    assert.ok(launcher.includes(setupFeed));
-    assert.match(launcher, /--agent\s+--setup-challenge\s+\S+\s+--panel-config\s*$/m);
-    assert.match(text, /知识包.*可选/);
-    assert.match(text, /knowledge\.phase.*pending.*无需等待/);
-    assert.match(text, /扫码.*手机.*确认/);
-    assert.match(text, /重试.*完整安装命令/);
-    assert.match(text, /仅当.*approved.*true.*10\s*分钟.*Figma/);
-    assert.doesNotMatch(text, /提醒我.*启用团队插件/);
-    for (const secret of [setup.verifier, team.skillPackage, native.updates.publicKey, '--skill-package', '--skill-version']) {
-      assert.ok(!(text + launcher).includes(secret));
-    }
-  }
-  assert.throws(() => preparationInstruction({ setup, team: config, platform: 'Linux' }), /桌面版/);
 });

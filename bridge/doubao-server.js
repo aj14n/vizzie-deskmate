@@ -11,18 +11,12 @@ import { DoubaoACP, discoverModels, defaultModel } from './doubao-acp.js';
 import { historyRecovery } from './doubao-history.js';
 import { DoubaoStore, validId, historyOnlyError, onlyRejectedPrompts } from './doubao-store.js';
 import { deliverySummary, invalidateDelivery, deliveryWrite, selectDelivery, trackDelivery } from './doubao-delivery.js';
-import { previewDirectory, syncNativeConfig } from './doubao-native-release.js';
-import { account, discoverTeamPackage, nativeSessionForWorkspace } from './doubao-discovery.js';
+import { account, clearAccountSkillCache, discoverAccountSkills, nativeSessionForWorkspace } from './doubao-discovery.js';
 import { figmaContext, handleMcp } from './doubao-mcp.js';
 import { mcpConfigFile } from './doubao-mcp-connection.js';
 import { VERSION } from './doubao-version.js';
 import { openUpdateDesktop } from './doubao-update-desktop.js';
-import { teamPackageManager, discoverManagedTeam, bindTeamWorkspace } from './doubao-team-package.js';
-import { syncTeamSkills } from './doubao-team-sync.js';
-import { loadTeamProvider } from './doubao-team-provider.js';
-import { applySkillMinimum } from '../src/doubao-team-config.js';
 import { updateIdleDelay } from '../scripts/doubao-service.js';
-import { isVersion } from '../src/doubao-updates.js';
 import { connectorUpdater, validRecovery } from './doubao-connector-update.js';
 import { publicUpdateFailure } from './doubao-update-issues.js';
 import { fetchConnectorCatalog } from './doubao-update-proof.js';
@@ -38,8 +32,6 @@ const turnStates = new Set(['running', 'waiting_permission', 'waiting_input']);
 const activeStates = new Set(['connecting', 'cancelling', 'finishing', ...turnStates]);
 const promptActivity = new Set(['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan']);
 const origins = new Set(['null', 'https://www.figma.com', 'https://figma.com']);
-const skillPackageHeader = 'X-Vizzie-Skill-Package';
-const skillPackagePattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const equal = (a,b) => { const x=Buffer.from(a||''),y=Buffer.from(b||'');return x.length===y.length&&timingSafeEqual(x,y); };
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const jsonDigest = value => sha256(JSON.stringify(value));
@@ -208,7 +200,6 @@ export function validateTurn(body) {
   if (body.skill && (typeof body.skill !== 'string' || !body.skill.trim())) throw Error('所选技能无效。');
   if (body.skill && body.skillOffset !== undefined &&
     (!Number.isSafeInteger(body.skillOffset) || body.skillOffset < 0 || body.skillOffset > body.prompt?.length)) throw Error('技能位置无效。');
-  if (body.skill && body.minimumSkillVersion !== undefined && !isVersion(body.minimumSkillVersion)) throw Error('最低技能包版本无效。');
   if (typeof body.prompt !== 'string' || (!body.prompt.trim() && !body.skill && !body.attachments?.length)) throw Error('请先输入消息。');
   if (body.prompt.length > 32000) throw Error('消息太长，请缩短到 32,000 字符以内。');
   if (!body.selection || !body.selection.fileKey || !body.selection.pageId || !Array.isArray(body.selection.nodes)) throw Error('未能读取当前 Figma 页面，请在设计文件中重新打开插件。');
@@ -246,12 +237,35 @@ export async function createDoubaoBridge(options) {
   }
 }
 
-async function initializeBridge(server, { root, retryStartup = false, binary='doubao', port=4322, acpFactory=options=>new DoubaoACP(options), models, identity, discoverTeam=discoverTeamPackage, teamPackageOptions, eventLimit=40000, prewarm=true, prewarmTtlMs=60000, historyDelays,
+function cleanupLegacyTeamFiles(root) {
+  const legacyPackageDir = path.join(root, 'team-package');
+  const legacyPrefix = legacyPackageDir + path.sep;
+  try {
+    const doubaoSkillsDir = path.join(os.homedir(), 'Doubao', 'skills');
+    for (const entry of fs.readdirSync(doubaoSkillsDir, { withFileTypes: true })) {
+      if (!entry.isSymbolicLink()) continue;
+      const linkPath = path.join(doubaoSkillsDir, entry.name);
+      try {
+        const target = path.resolve(doubaoSkillsDir, fs.readlinkSync(linkPath));
+        if (target === legacyPackageDir || target.startsWith(legacyPrefix)) {
+          fs.unlinkSync(linkPath);
+        }
+      } catch { /* Best-effort cleanup of stale legacy symlinks. */ }
+    }
+  } catch { /* Directory may not exist. */ }
+  for (const name of ['native-skills.json', 'team-provider.json', 'team-providers', 'team-package']) {
+    try { fs.rmSync(path.join(root, name), { recursive: true, force: true }); }
+    catch { /* Best-effort cleanup of legacy VD team files. */ }
+  }
+}
+
+async function initializeBridge(server, { root, retryStartup = false, binary='doubao', port=4322, acpFactory=options=>new DoubaoACP(options), models, identity, discoverSkills=discoverAccountSkills, eventLimit=40000, prewarm=true, prewarmTtlMs=60000, historyDelays,
   promptIdleTimeoutMs = 5 * 60_000, toolIdleTimeoutMs = 15 * 60_000, cancelGraceMs = 8_000, canvasReconnectMs = 8_000, heartbeatMs = 20_000 }={}) {
   for (const timeout of [promptIdleTimeoutMs, toolIdleTimeoutMs, cancelGraceMs, canvasReconnectMs, heartbeatMs]) {
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2 ** 31 - 1) throw Error('豆包任务的等待时间配置无效。');
   }
   fs.mkdirSync(root,{recursive:true,mode:0o700});
+  cleanupLegacyTeamFiles(root);
   const tokenFile=path.join(root,'pairing-token');
   let token;
   try { token=fs.readFileSync(tokenFile,'utf8').trim(); }
@@ -325,17 +339,6 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
   const unresolvedCanvasWrites=new Map();
   const waitingForCanvas = new Set();
   const operationKey=(binding,callId)=>`${userId}/${binding.chatId}/${binding.requestId}/${callId}`;
-  const previewRoot = previewDirectory(root, port);
-  const nativeFile = path.join(root, 'native-skills.json');
-  let teamSync, retrySyncPackage;
-  let enterpriseConfigured = !!previewRoot;
-  const nativeOnly = () => enterpriseConfigured ||= fs.existsSync(nativeFile);
-  const provider = nativeOnly() ? null : teamPackageOptions ?? await loadTeamProvider(root);
-  const knowledge = provider ? teamPackageManager({root, ...provider,
-    busy:()=>hasActiveChats() || maintenanceUntil>Date.now(),
-    reload:async installed=>{ await checkAccount(); await invalidatePrewarm(); return reloadDiscovery(installed); },
-  }) : null;
-  const isManaged = name => !!knowledge && !nativeOnly() && name === knowledge.paths.name;
   let accountIssue, accountCheck;
   function broadcast(chat,event) {
     if (!event || !peers.size || accountIssue) return event;
@@ -595,7 +598,6 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
     return () => disconnected;
   }
   // A dedicated unprompted session refreshes the installed-skill catalog without importing task history.
-  try{if(knowledge && !nativeOnly())await bindTeamWorkspace(cwd,await knowledge.installed(),knowledge.paths);}catch{/* Surface a broken knowledge install in capabilities without stopping the connector. */}
   let discovery = await prepareCLI(async () => {
     if (discoveryClient) await checkAccount();
     discoveryClient=acpFactory({binary,cwd,...preferred,sessionSetupTimeoutMs:60_000});
@@ -614,25 +616,16 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
   healthy=true;
   let discoveryRefresh=Promise.resolve();
   const pendingDiscoveries=new Set();
-  function reloadDiscovery(expected){
+  function reloadDiscovery(){
     const operation=discoveryRefresh.catch(()=>{}).then(async()=>{
       if(closing)return false;
-      const installed=nativeOnly()?null:await knowledge?.installed();
-      if(expected!==undefined && (expected?.version||null)!==(installed?.version||null))return false;
-      if(knowledge && !nativeOnly())await bindTeamWorkspace(cwd,installed,knowledge.paths);
-      if (closing) return false;
       const candidate=acpFactory({binary,cwd,...preferred,sessionSetupTimeoutMs:60_000});
       pendingDiscoveries.add(candidate);
       const disconnected = attachDiscovery(candidate);
       let session;
       try{
         await candidate.start();session=await candidate.create(cwd);
-        const deadline=Date.now()+15000;
-        const loaded = () => !installed || installed.skills.every(name => commands.get(session.sessionId)?.some(c => c.name === name));
-        while (!closing && !disconnected() && !loaded() && Date.now() < deadline) {
-          await new Promise(resolve => setTimeout(resolve, 50));
-        }
-        if (closing || disconnected() || !loaded()) return false;
+        if (closing || disconnected()) return false;
         const oldClient=discoveryClient,old=discovery;
         discoveryClient=candidate;discovery=session;healthy=true;
         await oldClient.close();commands.delete(old.sessionId);
@@ -642,54 +635,51 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
     discoveryRefresh=operation;return operation;
   }
   function nativePermissionOption(){return discovery.configOptions?.find(option=>option.id==='_permissions');}
-  const nativeCatalog = () => fs.promises.readFile(nativeFile, 'utf8')
-    .then(JSON.parse).catch(error => { if (error.code !== 'ENOENT') throw error; });
-  async function teamCatalog(skillPackage) {
-    const native = await nativeCatalog();
-    const currentCommands = commands.get(discovery.sessionId) || [];
-    const useNative = native?.name === skillPackage;
-    if (useNative) enterpriseConfigured = true;
-    if (!useNative && (previewRoot || native?.configRevision || (!native && nativeOnly()))) return { managed: false, team: { status: 'missing', packages: [] } };
-    const managed = !useNative && isManaged(skillPackage);
-    const installed = managed ? await discoverManagedTeam(knowledge.paths, currentCommands) : null;
-    const team = installed ?? await discoverTeam(userId, currentCommands, undefined, skillPackage, native, previewRoot);
-    const minimum = useNative ? native.minimumSkillVersion : managed ? provider.minimumSkillVersion : undefined;
-    const result = applySkillMinimum(team, minimum);
-    return { team: useNative && native.updates ? { ...result, nativeUpdates: true } : result, managed };
-  }
-  async function capabilities(skillPackage, refresh = false) {
-    let team = { status: 'unconfigured', packages: [], message: '' };
-    let managed = false;
+  async function capabilities(refresh = false) {
+    if (refresh) clearAccountSkillCache();
+    let skills = [];
+    let accountUnavailable = false;
     try {
       if (!healthy) await recoverDiscovery(refresh);
       else if (refresh) await refreshDiscovery();
-      if (skillPackage || accountIssue) await checkAccount();
-      if (skillPackage) {
-        ({ team, managed } = await teamCatalog(skillPackage));
-      }
+      await checkAccount();
     } catch (error) {
-      if (!skillPackage || error.accountIssue !== 'account_unavailable') throw error;
-      team = { status: 'unavailable', packages: [], issue: 'account_unavailable', message: error.message };
+      if (error.accountIssue !== 'account_unavailable') throw error;
+      accountUnavailable = true;
+    }
+    if (healthy && !accountUnavailable) {
+      skills = await discoverSkills(userId, commands.get(discovery.sessionId) || []).catch(() => []);
     }
     const permissionOptions = nativePermissionOption()?.options || [];
-    return { version: VERSION, accountScope:createHash('sha256').update(token).update(userId).digest('hex').slice(0,24), detachedSelection:true, connected: healthy, models: catalog, preferred, permissionOptions, releaseManifestProtocol: 1, teamSkillProtocol: 1, teamConfigProtocol: 1, team,
-      ...(team.nativeUpdates && !previewRoot ? { teamSyncProtocol: 1, passiveTeamSync:true } : {}),
-      ...(managed && !team.issue ? { teamUpdateProtocol: 1, teamUpdate: knowledge.status() } : {}),
-      canvas: { protocol: CANVAS_PROTOCOL, backgroundWrites: false, message: '关闭 Figma 插件后画布工具尚不可用。' } };
+    return {
+      version: VERSION,
+      accountScope: createHash('sha256').update(token).update(userId).digest('hex').slice(0, 24),
+      detachedSelection: true,
+      connected: healthy,
+      models: catalog,
+      preferred,
+      permissionOptions,
+      releaseManifestProtocol: 1,
+      accountSkillProtocol: 1,
+      skills,
+      ...(accountUnavailable ? { accountStatus: 'unavailable' } : {}),
+      canvas: { protocol: CANVAS_PROTOCOL, backgroundWrites: false, message: '关闭 Figma 插件后画布工具尚不可用。' },
+    };
   }
   async function refreshDiscovery() {
+    clearAccountSkillCache();
     await checkAccount();
     await invalidatePrewarm();
-    if(closing || knowledge?.switching())return;
-    if((!knowledge || nativeOnly()) && healthy){
+    if (closing) return;
+    if (healthy) {
       const client = discoveryClient;
       const next = await client.create(cwd);
       if (!healthy || client !== discoveryClient) { commands.delete(next.sessionId); return; }
-      const old=discovery; discovery=next;
-      if(old.sessionId!==discovery.sessionId)commands.delete(old.sessionId);
+      const old = discovery; discovery = next;
+      if (old.sessionId !== discovery.sessionId) commands.delete(old.sessionId);
       return;
     }
-    if(!await reloadDiscovery())throw Error(knowledge ? '知识包尚未被豆包加载，请重试刷新。' : '豆包尚未就绪，请稍后刷新。');
+    if (!await reloadDiscovery()) throw Error('豆包尚未就绪，请稍后刷新。');
   }
   // Only authenticated panel requests and new tasks may restart discovery.
   // Coalesce simultaneous reconnects and keep /health strictly observational.
@@ -1224,25 +1214,10 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
     throw Object.assign(Error(current ? '豆包账号已切换。请重启本机连接器，再重新打开插件。'
       : '无法确认豆包当前登录身份。请在豆包工作中确认已登录后重试。'), {accountIssue:issue});
   }
-  async function resolveTurnSkill(skillPackage, body) {
-    const { team: discovered, managed } = await teamCatalog(skillPackage);
-    const team = applySkillMinimum(discovered, body.minimumSkillVersion);
-    if (team.status === 'outdated') throw Error(team.message);
-    const pkg = team.packages[0], selected = pkg?.skills.find(item => item.name === body.skill);
-    if (!['ready', 'partial'].includes(team.status) || !selected?.available || !selected.verified) {
-      throw Error(selected?.reason || team.message || '所选技能暂不可用，请刷新后重新选择。');
-    }
-    if ((body.expectedSkillSource && body.expectedSkillSource !== pkg.source) ||
-        (body.expectedTeamVersion && body.expectedTeamVersion !== pkg.version) ||
-        (body.expectedSkillHash && body.expectedSkillHash !== selected.packageHash)) {
-      throw Error('所选技能已更新，请刷新后重新发送。');
-    }
-    return { managed, pkg, selected };
-  }
   const foreground = () => [...turns.values()].filter(turn => !turn.waitingHistory);
   async function run(turn,body,files){
     let result,error,rejected=false,canPrewarm=false;
-    const {chat,requestId,skillPackage,selection}=turn;
+    const {chat,requestId,selection}=turn;
     const checkCancelled=()=>{if(chat.cancelRequested||chat.requestId!==requestId)throw Object.assign(Error('会话准备期间已终止，本轮没有发送给豆包。'),{cancelledBeforePrompt:true});};
     try{
       const cancelled = new Promise(resolve => { turn.stopWaiting = resolve; });
@@ -1289,18 +1264,16 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
         : undefined;
       if(efforts.length && !efforts.includes(effort))throw Error('这个模型不支持所选思考深度，请在运行设置中重新选择。');
       const mode=body.permissionMode||chat.permissionMode||'ask_always';
-      // Pasting a known enterprise command must go through the same checks as
-      // picking it. The pasted text itself is forwarded unchanged.
-      const typed = !body.skill && /^\s*\/([\w.-]+)(?=\s|$)/.exec(body.prompt)?.[1];
-      const catalogEntry = typed && await nativeCatalog();
-      const pasted = typed && Object.hasOwn(catalogEntry?.skills ?? {}, typed);
-      const requested = pasted ? { ...body, skill:typed } : body;
-      const teamName = pasted ? catalogEntry.name : skillPackage;
-      let selectionSource;
-      if(requested.skill){
-        const { managed, pkg, selected } = await resolveTurnSkill(teamName, requested);
-        selectionSource={source:pkg.source,snapshot:pkg.snapshot,version:pkg.version,hash:selected.packageHash};
-        if (managed) await bindTeamWorkspace(chatWorkspace, await knowledge.installed(), knowledge.paths);
+      let selectedSkill;
+      if (body.skill) {
+        const currentSkills = await discoverSkills(userId, commands.get(discovery.sessionId) || []);
+        const match = currentSkills.find(item => item.name === body.skill && item.available && item.verified);
+        if (!match ||
+            (body.expectedSkillKey && match.key !== body.expectedSkillKey) ||
+            (body.expectedSkillScope && match.scope !== body.expectedSkillScope)) {
+          throw Error('所选技能已变化或已停用，请刷新后重新选择。');
+        }
+        selectedSkill = { key: match.key, scope: match.scope };
       }
       checkCancelled();
       const waitingSince=performance.now();
@@ -1325,11 +1298,11 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
         await configureTurn(turn,prepared.info,modelId,effort,mode,checkCancelled);
       }
       // Opening a session can refresh or remove embedded skills.
-      if (selectionSource) {
-        const { pkg, selected } = await resolveTurnSkill(teamName, requested);
-        if (pkg.source !== selectionSource.source || pkg.snapshot !== selectionSource.snapshot ||
-            pkg.version !== selectionSource.version || selected.packageHash !== selectionSource.hash) {
-          throw Error('所选技能已更新，请刷新后重新发送。');
+      if (selectedSkill) {
+        const currentSkills = await discoverSkills(userId, commands.get(discovery.sessionId) || []);
+        const match = currentSkills.find(item => item.name === body.skill && item.available && item.verified);
+        if (!match || match.key !== selectedSkill.key || match.scope !== selectedSkill.scope) {
+          throw Error('所选技能已变化或已停用，请刷新后重新选择。');
         }
         checkCancelled();
       }
@@ -1411,7 +1384,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
     const host=req.headers.host;const origin=req.headers.origin;
     if(!['127.0.0.1:'+server.address().port,'localhost:'+server.address().port].includes(host)||origin&&!origins.has(origin))return send(403,{error:'来源不匹配。'});
     if(origin)res.setHeader('Access-Control-Allow-Origin',origin);res.setHeader('Vary','Origin');
-    if(req.method==='OPTIONS'){res.setHeader('Access-Control-Allow-Headers',`Authorization, Content-Type, X-Vizzie-Setup, ${skillPackageHeader}`);res.setHeader('Access-Control-Allow-Methods','GET, POST, OPTIONS');res.setHeader('Access-Control-Allow-Private-Network','true');return send(200,{});}
+    if(req.method==='OPTIONS'){res.setHeader('Access-Control-Allow-Headers',`Authorization, Content-Type, X-Vizzie-Setup`);res.setHeader('Access-Control-Allow-Methods','GET, POST, OPTIONS');res.setHeader('Access-Control-Allow-Private-Network','true');return send(200,{});}
     if(req.url==='/health'&&req.method==='GET')return send(200,{product:'vizzie-deskmate',version:VERSION,...(panel && {panelSetup:1}),connected:healthy,maintenance:maintenanceUntil>Date.now(),...(starting ? {starting:true,issue:startupIssue} : {})});
     if (panel && req.url.startsWith('/setup/panel/')) {
       return panel.handle(req,send,equal(req.headers.authorization,'Bearer '+token));
@@ -1509,10 +1482,6 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
       return;
     }
     if(!equal(req.headers.authorization,'Bearer '+token))return send(401,{error:'连接授权失效，请重新准备。'});
-    const skillPackage = req.headers[skillPackageHeader.toLowerCase()];
-    if (skillPackage !== undefined && (typeof skillPackage !== 'string' || !skillPackagePattern.test(skillPackage))) {
-      return send(400, { error: '团队技能包标识无效。' });
-    }
     try{
       const url=new URL(req.url,'http://localhost');
       if(url.pathname==='/connector-release'){
@@ -1531,68 +1500,6 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
         grantSetup(body.challenge);
         return send(200, { approved: true });
       }
-      if (url.pathname === '/team-plugin/config') {
-        if (req.method !== 'POST' || !skillPackage) return send(400, { error: '缺少团队插件配置。' });
-        try { syncNativeConfig(nativeFile, skillPackage, body); }
-        catch { return send(409, { error: '团队配置同步失败，请联系管理员检查组织插件版本。' }); }
-        enterpriseConfigured = true;
-        return send(200, await capabilities(skillPackage));
-      }
-      if (url.pathname === '/team-plugin/sync') {
-        if (req.method !== 'POST' || !skillPackage || !body || Object.getPrototypeOf(body) !== Object.prototype ||
-            Object.keys(body).some(key=>key!=='allowGreeting' || body[key]!==true)) {
-          return send(400, {error:'技能同步请求无效。'});
-        }
-        if (teamSync || closing || maintenanceUntil > Date.now() || knowledge?.switching() || updater.status().phase === 'installing') {
-          return send(409, {error:'连接器正在同步或更新，请稍后重试。'});
-        }
-        const controller = teamSync = new AbortController();
-        const abort = () => controller.abort();
-        res.once('close', abort);
-        const timeout = setTimeout(abort, 75_000);
-        try {
-          const initial = await capabilities(skillPackage);
-          if (initial.team.issue === 'account_unavailable') return send(200, initial);
-          if (!initial.teamSyncProtocol) return send(404, {error:'当前团队不支持自动同步。'});
-          if (initial.team.status !== 'missing' && !(initial.team.status === 'unavailable' &&
-              (!initial.team.issue || ['disabled','syncing'].includes(initial.team.issue)))) return send(200, initial);
-          controller.signal.throwIfAborted();
-          const allowGreeting=body.allowGreeting===true && retrySyncPackage===skillPackage;
-          retrySyncPackage=undefined;
-          const result=await syncTeamSkills({
-            allowGreeting,
-            client: acpFactory({binary, cwd, ...preferred, sessionSetupTimeoutMs:30_000}), cwd,
-            readTeam: async () => (await teamCatalog(skillPackage)).team,
-            checkAccount: () => checkAccount(controller.signal), signal: controller.signal,
-          });
-          controller.signal.throwIfAborted();
-          const next=await capabilities(skillPackage);
-          if (result?.canRetryTeamSync && next.team.status==='missing' && !next.team.issue) {
-            retrySyncPackage=skillPackage;
-            next.canRetryTeamSync=true;
-          }
-          return send(200,next);
-        } catch (error) {
-          if (res.destroyed) return;
-          if (error.accountIssue) throw error;
-          return send(503, {error:'未能完成技能同步，请稍后重试。'});
-        } finally {
-          res.off('close', abort);
-          clearTimeout(timeout);
-          teamSync = undefined;
-        }
-      }
-      if(url.pathname==='/team-plugin/check' || url.pathname==='/team-plugin/update'){
-        if(!isManaged(skillPackage))return send(404,{error:'此团队尚未配置知识服务。'});
-        await checkAccount();
-        if(url.pathname==='/team-plugin/check'){
-          if(req.method!=='POST' || !body || Object.keys(body).some(k=>k!=='login') || body.login!==undefined&&typeof body.login!=='boolean')return send(400,{error:'知识包检查请求无效。'});
-          return send(200,await knowledge.check(body.login===true));
-        }
-        if(req.method==='GET')return send(200,knowledge.status());
-        if(req.method!=='POST' || !body || typeof body.version!=='string' || Object.keys(body).some(k=>!['version','login'].includes(k)) || body.login!==undefined&&typeof body.login!=='boolean')return send(400,{error:'知识包更新请求无效。'});
-        return send(202,knowledge.start(body.version,{login:body.login===true}));
-      }
       if(url.pathname==='/connector-update/open'){
         if(req.method!=='POST')return send(405,{error:'此操作不可用。'});
         if(!body || Object.keys(body).length!==1 || !['doubaoWork','storage'].includes(body.destination))return send(400,{error:'未知的更新操作。'});
@@ -1609,19 +1516,16 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
              (Object.hasOwn(body,'repair') && (body.repair !== true || body.version !== VERSION || (body.automatic && !startupIssue))) ||
              (Object.hasOwn(body,'automatic')&&(body.automatic!==true||port===4332||body.recovery)) ||
              (Object.hasOwn(body,'recovery')&&!validRecovery(body.recovery))) return send(400,{error:'更新请求无效。'});
-          const busy = closing || maintenanceUntil > Date.now() ||
-            (!starting && (!!teamSync || hasActiveChats() || knowledge?.switching()));
+          const busy = closing || maintenanceUntil > Date.now() || (!starting && hasActiveChats());
           return send(202, receipt(updater.start(body.version, {...body, busy})));
         } catch(error) {
           const {issue,userMessage,missingBytes}=publicUpdateFailure(error);
           return send(409,{phase:'failed',issue,error:userMessage,...(missingBytes?{missingBytes}:{}),updateProtocol:2});
         }
       }
-      if(req.method==='GET'&&url.pathname==='/capabilities')return send(200,await capabilities(skillPackage));
+      if(req.method==='GET'&&url.pathname==='/capabilities')return send(200,await capabilities());
       if(req.method==='POST'&&url.pathname==='/maintenance'){
         if(body.active===false){if(body.owner!==maintenanceOwner||body.instanceId!==instanceId)return send(409,{error:'维护许可不属于本实例或本次操作。'});maintenanceUntil=0;maintenanceOwner=null;return send(200,{maintenance:false});}
-        if(!starting && teamSync)return send(409,{code:'active_tasks',error:'团队技能正在同步，请稍后重试。'});
-        if(!starting && knowledge?.switching())return send(409,{code:'active_tasks',error:'知识包正在切换，请稍后重试。'});
         if(!validId(body.owner))return send(400,{error:'维护操作标识无效。'});
         if(maintenanceUntil>Date.now()&&maintenanceOwner!==body.owner)return send(409,{error:'另一个维护操作正在进行，请稍后重试。'});
         if(!starting && hasActiveChats())return send(409,{code:'active_tasks',error:'仍有豆包任务运行，请完成任务，或在设计同桌插件中将其终止，再重试。'});
@@ -1633,7 +1537,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
         maintenanceOwner=body.owner;maintenanceUntil=Date.now()+60000;void invalidatePrewarm();
         return send(200,{maintenance:true,expiresAt:maintenanceUntil,instanceId, idleChecked:body.update === true});
       }
-      if(req.method==='POST'&&url.pathname==='/refresh')return send(200,await capabilities(skillPackage,true));
+      if(req.method==='POST'&&url.pathname==='/refresh')return send(200,await capabilities(true));
       if (accountIssue && (url.pathname === '/chats' || url.pathname.startsWith('/chats/') && !url.pathname.endsWith('/cancel'))) {
         return send(409,{issue:accountIssue,error:accountIssue === 'account_changed' ? '豆包账号已切换。' : '正在确认豆包账号。'});
       }
@@ -1676,24 +1580,21 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
         return send(200,{title});
       }
       if(req.method==='POST'&&match[2]==='turn'){
-        if(closing||maintenanceUntil>Date.now()||updater.status().phase==='installing'||knowledge?.switching())return send(503,{error:'连接程序正在维护，请稍后重试。'});
+        if(closing||maintenanceUntil>Date.now()||updater.status().phase==='installing')return send(503,{error:'连接程序正在维护，请稍后重试。'});
         const selection=validateTurn(body);
         const fingerprint=jsonDigest({
           prompt:body.prompt,selection,previews:body.selection.nodes.map(n=>n.previewDataUrl||''),attachments:body.attachments||[],
           model:body.model||'',effort:body.effort||'',permissionMode:body.permissionMode||'',skill:body.skill||'',
           ...(body.skill && body.skillOffset ? {skillOffset:body.skillOffset}:{}),
           ...(body.retryOf ? {retryOf:body.retryOf}:{}),
-          ...(body.expectedSkillSource?{expectedSkillSource:body.expectedSkillSource}:{}),
-          expectedTeamVersion:body.expectedTeamVersion||'',...(body.expectedSkillHash?{expectedSkillHash:body.expectedSkillHash}:{}),
-          ...(body.skill && body.minimumSkillVersion ? { minimumSkillVersion: body.minimumSkillVersion } : {}),
-          ...(body.skill&&skillPackage?{skillPackage}:{}),
+          ...(body.expectedSkillScope?{expectedSkillScope:body.expectedSkillScope}:{}),
+          ...(body.expectedSkillKey?{expectedSkillKey:body.expectedSkillKey}:{}),
         });
         if(chat.requests[body.requestId])return chat.requests[body.requestId].fingerprint===fingerprint?send(200,{chatId:chat.id,requestId:body.requestId,state:chat.requestId===body.requestId?chat.state:chat.requests[body.requestId].state}):send(409,{error:'这条消息与之前发送的内容冲突，请先查看对话记录。'});
         if(chat.historyOnly)return send(409,{historyOnly:true,error:'请在新对话中继续。'});
         if(body.retryOf !== undefined && (!validId(body.retryOf) || chat.requests[body.retryOf]?.state !== 'failed')) {
           return send(400,{error:'找不到要重新发送的原稿。'});
         }
-        if(body.skill&&!skillPackage)return send(400,{error:'当前面板未配置团队技能。'});
         if(activeStates.has(chat.state))return send(409,{error:'上一条任务还在进行，结束后即可发送。'});
         if(!store.hasCapacity(chat,8))return send(409,{error:quotaError});
         if(foreground().length>=4)return send(429,{error:'已有 4 个任务在运行，等一个结束后再发送。'});
@@ -1706,7 +1607,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
         chat.requestId=body.requestId;chat.cancelRequested=false;chat.state='connecting';chat.requests[body.requestId]={state:'connecting',fingerprint};
         focusChat(chat.id);
         const priorTarget=chat.events.findLast(e=>e.kind==='canvas_started' && e.data.writes)?.data.binding ?? chat.delivery;
-        const turn={chat,requestId:body.requestId,prewarmEpoch,skillPackage,selection,panelId:panelId(body.panelId),priorTarget,
+        const turn={chat,requestId:body.requestId,prewarmEpoch,selection,panelId:panelId(body.panelId),priorTarget,
           permissions:new Map(),questions:new Map(),runningTools:new Map(),canvasPeers:new Set(),
           checkedOutputs:new WeakSet(),outputDecisions:new Map()};
         trace('turn',body.requestId,{page:alias(canvasTargetKey(selection))});
@@ -1848,10 +1749,8 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
   heartbeat.unref();
   return {server,store,get client(){return discoveryClient;},capabilities,close:async()=>{
     clearInterval(heartbeat);
-    knowledge?.stop();
     closing=true;
     if (panel) panel.cancel();
-    teamSync?.abort();
     const historyClosed=history.close();
     const standbyClosed=invalidatePrewarm();
     const activeTurns=[...turns.values()];
@@ -1868,9 +1767,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
     wss.close();
     await Promise.all([historyClosed,standbyClosed,discoveryClient.close(),...[...pendingDiscoveries].map(client=>client.close()),...activeTurns.map(turn=>closeConnection(turn.connection))]);
     await Promise.all(activeTurns.map(turn=>turn.done));
-    await knowledge?.wait();
-    // A panel may race shutdown with a poll on a reused HTTP connection.
-    // Turns and knowledge writes have drained. Bound the remaining socket wait.
+    // Turns have drained. Bound the remaining socket wait.
     await new Promise(resolve => {
       const deadline = setTimeout(() => {
         for (const peer of peers) peer.terminate();

@@ -37,7 +37,7 @@ echo "$hash  package.zip" | /usr/bin/shasum -a 256 -c --status || fail '安装�
 mkdir app
 /usr/bin/tar -xf package.zip -C app
 cd app
-/bin/bash ./Install.command --agent --setup-challenge "$1" --panel-config
+/bin/bash ./Install.command --agent --setup-challenge "$1"
 `;
 
 // UTF-8 BOM for Windows PowerShell 5.1.
@@ -69,7 +69,7 @@ try {
   $null = New-Item -ItemType Directory -Path app
   tar.exe -xf package.zip -C app
   if ($LASTEXITCODE) { throw '无法解压安装包。' }
-  & .\app\Install.cmd --agent --setup-challenge $Challenge --panel-config
+  & .\app\Install.cmd --agent --setup-challenge $Challenge
   exit $LASTEXITCODE
 } finally {
   Pop-Location

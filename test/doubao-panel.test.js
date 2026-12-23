@@ -3,17 +3,10 @@ import { runPanel } from './doubao-panel-browser.js';
 
 // Only the Figma host and connector are simulated. Exercise the shipped editor and controls.
 async function session({ $, tick, native, check }) {
-  const config = document.createElement('script');
-  config.id = 'vizzie-team-config';
-  config.type = 'application/json';
-  config.textContent = JSON.stringify({ skillPackage: 'team', enterpriseOnly: true, minimumSkillVersion: '1.0.0' });
-  document.head.append(config);
   const capabilities = {
     connected: true, canvas: { protocol: 4 }, detachedSelection: true, models: [{ id: 'model' }],
-    permissionOptions: [{ value: 'ask_risky' }, { value: 'ask_always' }], teamSkillProtocol: 1,
-    team: { nativeUpdates: true, status: 'ready', packages: [{ source: 'enterprise', version: '2.0.0', skills: [
-      { name: 'poster', available: true, verified: true, packageHash: 'digest' },
-    ] }] },
+    permissionOptions: [{ value: 'ask_risky' }, { value: 'ask_always' }], accountSkillProtocol: 1,
+    skills: [{ name: 'poster', key: 'plugin:poster', scope: 'plugin', sourceType: 'plugin', available: true, verified: true }],
   };
   const [a, b, c] = ['A', 'B', 'C'].map(id => ({ id, title: id, state: 'idle', seq: 0, events: [], updatedAt: Date.now() }));
   Object.assign(a, { state: 'failed', permissionMode: 'always_allow', seq: 2, events: [
@@ -78,7 +71,7 @@ test('selection and retry belong to the original draft across chats and pages', 
   await click('[data-run-perm=ask_risky]');
   await click('#run-close-btn');
   await click('#composer-skill-btn');
-  await click('[data-select=poster]');
+  await click('[data-select="plugin:poster"]');
   await type($('[data-skill=poster]'), ' design');
   const drop = new DataTransfer(), input = $('input[type=file]');
   drop.items.add(new File(['abc'], 'brief.txt'));
@@ -106,8 +99,7 @@ test('selection and retry belong to the original draft across chats and pages', 
   check(first?.path === '/chats/A/turn' && first.panelId === figma.panelId && first.requestId === snapshot.requestId &&
     snapshot.chatId === a.id && snapshot.previewBudget === 16 * 1024 * 1024 - 3, 'snapshot owner or budget');
   check(first.skill === 'poster' && first.prompt === ' design' && first.permissionMode === 'ask_risky' &&
-    first.expectedTeamVersion === '2.0.0' && first.minimumSkillVersion === '1.0.0' && first.expectedSkillHash === 'digest' &&
-    first.scope === 'team' && first.attachments[0].data === 'YWJj', 'lost the original skill, attachment or permission');
+    first.expectedSkillScope === 'plugin' && first.expectedSkillKey === 'plugin:poster' && first.attachments[0].data === 'YWJj', 'lost the original skill, attachment or permission');
   first.resolve(Response.json({}));
   emit(a, first, 'user', { text: first.prompt });
   await tick();

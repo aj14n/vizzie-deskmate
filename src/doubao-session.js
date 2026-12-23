@@ -10,7 +10,7 @@ export function hasInput(value) {
 
 export function matchesDraft(value, attempt) {
   return value.prompt === attempt.prompt && (value.skill || '') === (attempt.skill || '') &&
-    (!value.skill || (value.skillOffset || 0) === (attempt.skillOffset || 0)) &&
+    (!value.skill || ((value.skillKey || '') === (attempt.skillKey || '') && (value.skillOffset || 0) === (attempt.skillOffset || 0))) &&
     !!value.detached === attempt.detached && value.attachments.length === attempt.attachments.length &&
     value.attachments.every((file, index) => file.id === attempt.attachments[index].id);
 }
@@ -19,6 +19,7 @@ export function clearInput(value) {
   value.prompt = '';
   value.skill = '';
   value.attachments = [];
+  delete value.skillKey;
   delete value.skillOffset;
   delete value.detached;
   delete value.retry;
@@ -27,6 +28,8 @@ export function clearInput(value) {
 export function restoreInput(value, source) {
   value.prompt = source.prompt;
   value.skill = source.skill;
+  if (source.skillKey !== undefined) value.skillKey = source.skillKey;
+  else delete value.skillKey;
   value.skillOffset = source.skillOffset;
   value.detached = source.detached;
   value.attachments = [...source.attachments];

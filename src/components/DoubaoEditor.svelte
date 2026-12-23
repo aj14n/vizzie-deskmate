@@ -6,11 +6,12 @@
   let composing = $state(false);
   let caret: Range | null = null, prefix: Range | null = null;
 
-  function tokenFor(name: string, label: string) {
+  function tokenFor(name: string, label: string, key = '') {
     const token = document.createElement('span');
     token.className = 'vd-inline-token';
     token.contentEditable = 'false';
     token.dataset.skill = name;
+    if (key) token.dataset.skillKey = key;
     token.innerHTML = icon('skill') + '<span></span>';
     token.lastElementChild!.textContent = token.title = label;
     return token;
@@ -30,7 +31,7 @@
       node.replaceChildren(text);
       if (draft?.skill) {
         const at = draft.skillOffset || 0;
-        node.replaceChildren(text.slice(0, at), tokenFor(draft.skill, selected?.displayName || draft.skill), text.slice(at));
+        node.replaceChildren(text.slice(0, at), tokenFor(draft.skill, selected?.displayName || draft.skill, draft.skillKey || ''), text.slice(at));
       }
     }
     const label = node.querySelector<HTMLElement>('.vd-inline-token');
@@ -66,6 +67,7 @@
     collect(node);
     draft.prompt = text.replace(/\u00a0/g, ' ').replace(/\u200b/g, '');
     draft.skill = token?.dataset.skill || '';
+    draft.skillKey = token?.dataset.skillKey || '';
     remember();
   }
 
@@ -103,7 +105,7 @@
   }
 
   export function insert(item: any) {
-    const token = tokenFor(item.name, item.displayName);
+    const token = tokenFor(item.name, item.displayName, item.key || '');
     if (prefix && node.contains(prefix.startContainer)) {
       prefix.deleteContents();
       caret = prefix;

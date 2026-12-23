@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import ts from 'typescript';
 import {randomUUID} from 'node:crypto';
 import {executeOperations} from '../src/doubao-operations.ts';
+import * as pluginConfig from '../src/doubao-plugin-config.js';
 import * as contract from '../bridge/doubao-operation-contract.js';
 
 const code=ts.transpileModule(fs.readFileSync(new URL('../src/doubao-code.ts',import.meta.url),'utf8'),{
@@ -54,7 +55,7 @@ export function runtime(limits){
     createComponentFromNode(source){const component=copy(source,'COMPONENT');source.remove();return component;},
     loadFontAsync:f=>fontWait(f),listAvailableFontsAsync:async()=>[{fontName:{family:'Inter',style:'Regular'}}]};
   Object.freeze(host);
-  vm.runInNewContext(code,{figma:host,__html__:'',exports:{},require:name=>{if(name==='../bridge/doubao-operation-contract.js')return contract;assert.equal(name,'./doubao-operations');return{executeOperations:(host,binding,ops,revoked,deadline,save)=>executeOperations(host,binding,ops,revoked,{...limits,...deadline},save)};},setTimeout,clearTimeout});
+  vm.runInNewContext(code,{figma:host,__html__:'',exports:{},require:name=>{if(name==='./doubao-plugin-config.js')return pluginConfig;if(name==='../bridge/doubao-operation-contract.js')return contract;assert.equal(name,'./doubao-operations');return{executeOperations:(host,binding,ops,revoked,deadline,save)=>executeOperations(host,binding,ops,revoked,{...limits,...deadline},save)};},setTimeout,clearTimeout});
   const message=operations=>{const callId=randomUUID();return{type:'canvas_call',callId,expiresAt:Date.now()+45000,operationKey:'user/chat/request/'+callId,digest:callId,binding:{requestId:'request',chatId:'chat',fileKey:'file-a',pageId:'4:2',nodes:[]},operations};};
   return{host,sent,message,foreign,create,storage,setStorageRead:f=>storageRead=f,setPage:p=>page=p,setFontWait:f=>fontWait=f,creations:()=>creations};
 }

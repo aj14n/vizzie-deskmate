@@ -4,12 +4,12 @@
   import { copyInstruction } from '../doubao-update-help.js';
   import { watchPanel } from '../doubao-panel-setup.js';
 
-  let {base, setup, pairing, team, alternate, connected, cancel, retry, download} = $props();
+  let {base, setup, pairing, alternate, connected, cancel, retry, download} = $props();
   let dialog: HTMLDialogElement;
   let copied = $state(false), copyError = $state(false);
   async function copy() {
     try {
-      await copyInstruction(preparationInstruction({team,setup}));
+      await copyInstruction(preparationInstruction({setup}));
       copied = true;
       copyError = false;
     } catch { copyError = true; }
