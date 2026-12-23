@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { setTimeout as delay } from 'node:timers/promises';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -234,7 +235,17 @@ function userText({prompt, skill, skillOffset = 0}) {
   return before + (/\S$/.test(before) ? ' ' : '') + '/' + skill + (/^\S/.test(after) ? ' ' : '') + after;
 }
 
-export async function createDoubaoBridge({ root, binary='doubao', port=4322, acpFactory=options=>new DoubaoACP(options), models, identity, discoverTeam=discoverTeamPackage, teamPackageOptions, eventLimit=40000, prewarm=true, prewarmTtlMs=60000, historyDelays,
+export async function createDoubaoBridge(options) {
+  const server = http.createServer();
+  try {
+    return await initializeBridge(server, options);
+  } catch (error) {
+    server.close();
+    throw error;
+  }
+}
+
+async function initializeBridge(server, { root, retryStartup = false, binary='doubao', port=4322, acpFactory=options=>new DoubaoACP(options), models, identity, discoverTeam=discoverTeamPackage, teamPackageOptions, eventLimit=40000, prewarm=true, prewarmTtlMs=60000, historyDelays,
   promptIdleTimeoutMs = 5 * 60_000, toolIdleTimeoutMs = 15 * 60_000, cancelGraceMs = 8_000, canvasReconnectMs = 8_000, heartbeatMs = 20_000 }={}) {
   for (const timeout of [promptIdleTimeoutMs, toolIdleTimeoutMs, cancelGraceMs, canvasReconnectMs, heartbeatMs]) {
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2 ** 31 - 1) throw Error('豆包任务的等待时间配置无效。');
@@ -242,9 +253,41 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
   fs.mkdirSync(root,{recursive:true,mode:0o700});
   const tokenFile=path.join(root,'pairing-token');
   let token;
-  try { token=fs.readFileSync(tokenFile,'utf8').trim(); } catch { token=randomBytes(32).toString('hex');fs.writeFileSync(tokenFile,token,{mode:0o600}); }
+  try { token=fs.readFileSync(tokenFile,'utf8').trim(); }
+  catch (error) {
+    if (error.code !== 'ENOENT') throw Error('无法读取本机连接授权，请检查数据目录权限。');
+    token=randomBytes(32).toString('hex');
+    fs.writeFileSync(tokenFile,token,{mode:0o600,flag:'wx'});
+  }
   if(!/^[a-f0-9]{64}$/.test(token))throw Error('本地配对数据损坏。');
-  const userId=identity||await account(binary,true);
+  let healthy=false,closing=false,maintenanceUntil=0,maintenanceOwner=null;
+  let recentChatId, prewarmEpoch=0, standby;
+  const instanceId=randomUUID();
+  let starting = true;
+  server.on('request', handleRequest);
+  await new Promise((resolve,reject)=>{
+    server.once('error',reject);
+    server.listen(port,'127.0.0.1',()=>{server.off('error',reject);resolve();});
+  });
+
+  // Login and the network may come up long after the OS starts the service.
+  // Keep the authenticated status endpoint alive without serving account data.
+  async function prepareCLI(run) {
+    let wait = 2000;
+    for (;;) {
+      try { return await run(); }
+      catch (error) {
+        if (!retryStartup || error.accountIssue === 'account_changed') throw error;
+        await delay(wait);
+        wait = Math.min(wait * 2, 30000);
+      }
+    }
+  }
+  const {userId, catalog, preferred} = await prepareCLI(async () => {
+    const userId = identity || await account(binary,true);
+    const catalog = models || await discoverModels(binary);
+    return {userId, catalog, preferred: defaultModel(catalog)};
+  });
   const store=new DoubaoStore(path.join(root,'chats'),userId,{eventLimit});
   const hasActiveChats = () => [...store.chats.values()].some(chat => activeStates.has(chat.state));
   // Timing records contain only local, session-scoped aliases and fixed labels.
@@ -258,16 +301,12 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     } catch { /* Diagnostics must not prevent a canvas operation. */ }
   }
   const cwd=path.join(store.root,'workspace');fs.mkdirSync(cwd,{recursive:true,mode:0o700});
-  const catalog=models||await discoverModels(binary);const preferred=defaultModel(catalog);
-  let discoveryClient=acpFactory({binary,cwd,...preferred,sessionSetupTimeoutMs:60_000});
+  let discoveryClient;
   const mcpRoot=path.resolve(store.root,'mcp');
   const turns=new Map(),commands=new Map(),peers=new Set(),mcpScopes=new Map(),canvasCalls=new Map(),revocations=new Map();
   const unresolvedCanvasWrites=new Map();
   const waitingForCanvas = new Set();
   const operationKey=(binding,callId)=>`${userId}/${binding.chatId}/${binding.requestId}/${callId}`;
-  let healthy=false,closing=false,maintenanceUntil=0,maintenanceOwner=null;
-  let recentChatId, prewarmEpoch=0, standby;
-  const instanceId=randomUUID();
   const updater=connectorUpdater({root,ready:()=>healthy});
   const previewRoot = previewDirectory(root, port);
   const nativeFile = path.join(root, 'native-skills.json');
@@ -527,24 +566,34 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       disconnected = true;
       if (client === discoveryClient) {
         healthy = false;
+        if (!starting && !closing) {
+          for (const peer of peers) if (peer.authenticated && peer.readyState === 1) {
+            peer.send(JSON.stringify({type:'doubao_disconnected'}));
+          }
+        }
         void invalidatePrewarm();
       }
     });
     return () => disconnected;
   }
-  const initialDisconnected = attachDiscovery(discoveryClient);
   // A dedicated unprompted session refreshes the installed-skill catalog without importing task history.
-  let discovery;
-  try{
-    try{if(knowledge && !nativeOnly())await bindTeamWorkspace(cwd,await knowledge.installed(),knowledge.paths);}catch{/* Surface a broken knowledge install in capabilities without stopping the connector. */}
-    await discoveryClient.start();
-    discovery=await discoveryClient.create(cwd);
-    if (initialDisconnected()) throw Error('豆包在初始化期间断开连接，请重试。');
-    healthy=true;
-  }catch(error){
-    await discoveryClient.close();
-    throw error;
-  }
+  try{if(knowledge && !nativeOnly())await bindTeamWorkspace(cwd,await knowledge.installed(),knowledge.paths);}catch{/* Surface a broken knowledge install in capabilities without stopping the connector. */}
+  let discovery = await prepareCLI(async () => {
+    if (discoveryClient) await checkAccount();
+    discoveryClient=acpFactory({binary,cwd,...preferred,sessionSetupTimeoutMs:60_000});
+    const disconnected=attachDiscovery(discoveryClient);
+    try {
+      await discoveryClient.start();
+      const session=await discoveryClient.create(cwd);
+      if (disconnected()) throw Error('豆包在初始化期间断开连接，请重试。');
+      return session;
+    } catch (error) {
+      await discoveryClient.close();
+      commands.clear();
+      throw error;
+    }
+  });
+  healthy=true;
   let discoveryRefresh=Promise.resolve();
   const pendingDiscoveries=new Set();
   function reloadDiscovery(expected){
@@ -632,7 +681,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     if (closing || maintenanceUntil > Date.now() || (!force && Date.now() < retryDiscoveryAt)) return;
     recoveringDiscovery = refreshDiscovery().catch(error => {
       if (error.accountIssue) throw error;
-      throw Error('豆包尚未就绪，请确认已登录后刷新。');
+      throw Object.assign(Error('豆包尚未就绪，请确认已登录后刷新。'), {issue:'doubao_unavailable'});
     }).finally(() => {
       retryDiscoveryAt = healthy ? 0 : Date.now() + 5_000;
       recoveringDiscovery = undefined;
@@ -1325,13 +1374,21 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
   }
   // The installer approves only a digest. The verifier stays in the initiating plugin.
   let setupApproval;
-  const server=http.createServer(async(req,res)=>{
+  async function handleRequest(req,res){
     const send=(status,value)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(JSON.stringify(value));};
+    if (closing || !server.listening) {
+      res.setHeader('Connection','close');
+      return send(503,{error:'本机连接器正在重启。'});
+    }
     const host=req.headers.host;const origin=req.headers.origin;
     if(!['127.0.0.1:'+server.address().port,'localhost:'+server.address().port].includes(host)||origin&&!origins.has(origin))return send(403,{error:'来源不匹配。'});
     if(origin)res.setHeader('Access-Control-Allow-Origin',origin);res.setHeader('Vary','Origin');
     if(req.method==='OPTIONS'){res.setHeader('Access-Control-Allow-Headers',`Authorization, Content-Type, ${skillPackageHeader}`);res.setHeader('Access-Control-Allow-Methods','GET, POST, OPTIONS');res.setHeader('Access-Control-Allow-Private-Network','true');return send(200,{});}
-    if(req.url==='/health'&&req.method==='GET')return send(200,{product:'vizzie-deskmate',version:VERSION,connected:healthy,maintenance:maintenanceUntil>Date.now()});
+    if(req.url==='/health'&&req.method==='GET')return send(200,{product:'vizzie-deskmate',version:VERSION,connected:healthy,maintenance:maintenanceUntil>Date.now(),...(starting ? {starting:true} : {})});
+    if (starting && !(req.url === '/maintenance' && req.method === 'POST')) {
+      if (!equal(req.headers.authorization,'Bearer '+token)) return send(401,{error:'请确认本机连接授权。'});
+      return send(503,{issue:'doubao_starting',error:'连接器正在等待豆包工作就绪，请检查网络和登录状态。'});
+    }
     if (req.url === '/setup/claim' && req.method === 'POST') {
       const verifier = /^Setup ([0-9a-f]{64})$/.exec(req.headers.authorization || '')?.[1];
       if (!verifier) return send(401, { error: '无效的连接请求。' });
@@ -1527,14 +1584,14 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
       if(req.method==='GET'&&url.pathname==='/capabilities')return send(200,await capabilities(skillPackage));
       if(req.method==='POST'&&url.pathname==='/maintenance'){
         if(body.active===false){if(body.owner!==maintenanceOwner||body.instanceId!==instanceId)return send(409,{error:'维护许可不属于本实例或本次操作。'});maintenanceUntil=0;maintenanceOwner=null;return send(200,{maintenance:false});}
-        if(teamSync)return send(409,{code:'active_tasks',error:'团队技能正在同步，请稍后重试。'});
-        if(knowledge?.switching())return send(409,{code:'active_tasks',error:'知识包正在切换，请稍后重试。'});
+        if(!starting && teamSync)return send(409,{code:'active_tasks',error:'团队技能正在同步，请稍后重试。'});
+        if(!starting && knowledge?.switching())return send(409,{code:'active_tasks',error:'知识包正在切换，请稍后重试。'});
         if(!validId(body.owner))return send(400,{error:'维护操作标识无效。'});
         if(maintenanceUntil>Date.now()&&maintenanceOwner!==body.owner)return send(409,{error:'另一个维护操作正在进行，请稍后重试。'});
-        if(hasActiveChats())return send(409,{code:'active_tasks',error:'仍有豆包任务运行，请完成任务，或在设计同桌插件中将其终止，再重试。'});
+        if(!starting && hasActiveChats())return send(409,{code:'active_tasks',error:'仍有豆包任务运行，请完成任务，或在设计同桌插件中将其终止，再重试。'});
         // Check in the same turn as taking the lease so a follow-up always wins
         // during the grace period, even if it came from a different panel.
-        if (body.update === true && updateIdleDelay(store.chats.values())) {
+        if (!starting && body.update === true && updateIdleDelay(store.chats.values())) {
           return send(409, { code: 'active_tasks', error: '等待对话空闲后更新。' });
         }
         maintenanceOwner=body.owner;maintenanceUntil=Date.now()+60000;void invalidatePrewarm();
@@ -1661,14 +1718,15 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         return send(200,{ok:true});
       }
       send(404,{error:'入口不存在。'});
-    }catch(error){
-      if(error.code==='history_full')return send(409,{code:error.code,error:error.message});
-      send(400,{error:error.message,...(error.accountIssue==='account_changed'?{issue:error.accountIssue}:{})});
+    } catch (error) {
+      if (error.code === 'history_full') return send(409, { code: error.code, error: error.message });
+      const issue = error.accountIssue || (error.issue === 'doubao_unavailable' ? error.issue : undefined);
+      send(400, { error: error.message, issue });
     }
-  });
+  }
   const wss=new WebSocketServer({noServer:true,maxPayload:12*1024*1024});
   server.on('upgrade',(req,socket,head)=>{
-    if(req.url!=='/events'||!['localhost:'+server.address().port,'127.0.0.1:'+server.address().port].includes(req.headers.host)||req.headers.origin&&!origins.has(req.headers.origin)){socket.destroy();return;}
+    if(closing || !server.listening || req.url!=='/events'||!['localhost:'+server.address().port,'127.0.0.1:'+server.address().port].includes(req.headers.host)||req.headers.origin&&!origins.has(req.headers.origin)){socket.destroy();return;}
     wss.handleUpgrade(req,socket,head,peer=>wss.emit('connection',peer));
   });
   wss.on('connection',peer=>{
@@ -1739,13 +1797,7 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
         msg.error?call.reject(Error(msg.error)):call.resolve(msg.result);
       }else if(msg.type==='received'&&validId(msg.chatId)&&Number.isSafeInteger(msg.seq)){const chat=store.get(msg.chatId);if(msg.seq>0&&msg.seq<=chat.seq)fs.appendFileSync(path.join(store.root,'delivery.ndjson'),JSON.stringify({at:Date.now(),connectionId:peer.connectionId,chatId:chat.id,seq:msg.seq})+'\n',{mode:0o600});}}catch{peer.close();}});
   });
-  try{
-    await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(port,'127.0.0.1',resolve);});
-  }catch(error){
-    wss.close();
-    await discoveryClient.close();
-    throw error;
-  }
+  starting = false;
   // Native WebSocket control frames work with older panels and do not count
   // as agent progress. Allow a missed ping during system sleep.
   const heartbeat=setInterval(()=>{
@@ -1777,14 +1829,22 @@ export async function createDoubaoBridge({ root, binary='doubao', port=4322, acp
     await Promise.all([historyClosed,standbyClosed,discoveryClient.close(),...[...pendingDiscoveries].map(client=>client.close()),...activeTurns.map(turn=>closeConnection(turn.connection))]);
     await Promise.all(activeTurns.map(turn=>turn.done));
     await knowledge?.wait();
-    await new Promise(resolve=>server.close(resolve));
+    // A panel may race shutdown with a poll on a reused HTTP connection.
+    // Turns and knowledge writes have drained. Bound the remaining socket wait.
+    await new Promise(resolve => {
+      const deadline = setTimeout(() => {
+        for (const peer of peers) peer.terminate();
+        server.closeAllConnections();
+      }, 1000);
+      server.close(() => { clearTimeout(deadline); resolve(); });
+    });
   }};
 }
 
 // Node resolves the entry module through symlinks, including macOS /var.
 if(process.argv[1] && import.meta.url===pathToFileURL(await fs.promises.realpath(process.argv[1]).catch(()=>path.resolve(process.argv[1]))).href){
   const root=process.env.VIZZIE_DOUBAO_DATA||path.join(os.homedir(),'.vizzie-deskmate');
-  createDoubaoBridge({root,port:Number(process.env.VIZZIE_DOUBAO_PORT)||4322,binary:process.env.VIZZIE_DOUBAO_BIN||'doubao'})
+  createDoubaoBridge({root,retryStartup:true,port:Number(process.env.VIZZIE_DOUBAO_PORT)||4322,binary:process.env.VIZZIE_DOUBAO_BIN||'doubao'})
     .then(bridge=>{console.log('Vizzie Deskmate 本地连接已启动（127.0.0.1）。');for(const signal of ['SIGTERM','SIGINT'])process.on(signal,()=>void bridge.close().then(()=>process.exit()));})
     .catch(error=>{console.error(error.message);process.exitCode=1;});
 }

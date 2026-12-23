@@ -122,6 +122,7 @@ async function reconnectingPanel({ native }) {
   };
   const reply = data => ({ ok: true, json: async () => structuredClone(data) });
   const read = path => {
+    if (path === '/health') return reply({ product: 'vizzie-deskmate', connected: true });
     if (path === '/capabilities') return reply({ connected: true, canvas: { protocol: 4 },
       models: [{ id: 'test', efforts: ['medium'] }], preferred: { model: 'test', effort: 'medium' } });
     if (path === '/chats') return reply([a, b]);

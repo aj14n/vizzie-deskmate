@@ -168,14 +168,20 @@ export async function service(action,{root=process.env.VIZZIE_DOUBAO_DATA||path.
     run('schtasks.exe', ['/Create', '/TN', taskName, '/XML', taskFile, '/F']);
     run('schtasks.exe', ['/Run', '/TN', taskName]);
   }
-  for (let i = 0; i < 30; i++) {
+  // A cold CLI session alone may take 60 s. Only extend the wait for the
+  // expected connector while it explicitly reports startup in progress.
+  const started = Date.now();
+  do {
     const state = await health(port);
     if (ready(state)) {
       await writeServiceFile(marker, JSON.stringify(cfg, null, 2));
       return {installed:true,health:state,root,label};
     }
+    const starting = state?.product === 'vizzie-deskmate' && state.starting === true &&
+      (!expectedVersion || state.version === expectedVersion);
+    if (!starting && Date.now() - started >= 15_000) break;
     await delay(500);
-  }
+  } while (Date.now() - started < 90_000);
   throw Error('连接程序启动后未能确认目标版本可用。');
   }finally{await releaseMaintenance();}
 }

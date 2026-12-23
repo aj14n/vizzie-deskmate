@@ -91,6 +91,14 @@ const liveCapabilities = () => ({
 const noNewEvents = route => route === '/chats' ? [] : { seq: 2, state: 'done', events: [] };
 
 function reconnectingPanel(read, readCapabilities = liveCapabilities) {
+  const timers = new Map();
+  let nextId = 1, now = 0;
+  const fakeSetTimeout = (fn, ms = 0) => {
+    const id = nextId++;
+    timers.set(id, { fn, at: now + ms, ms });
+    return id;
+  };
+  const fakeClearTimeout = id => { timers.delete(id); };
   const native = [];
   class Socket {
     static OPEN = 1;
@@ -101,6 +109,7 @@ function reconnectingPanel(read, readCapabilities = liveCapabilities) {
   }
   const { context } = view({
     WebSocket: Socket, executorReceiptLookup: 1,
+    setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout,
     connection: 'reconnecting', synchronization: 'syncing',
     chats: [row('A', 2, 'running')],
     api(route, body, signal) {
@@ -114,7 +123,20 @@ function reconnectingPanel(read, readCapabilities = liveCapabilities) {
   });
   session.rememberEvents(context.sessions, context.chats, 'A', [user, started]);
   context.connectEvents();
-  return { context, native, ws: context.socket };
+  const delays = () => [...timers.values()].map(t => t.ms);
+  async function advance(ms) {
+    const target = now + ms;
+    while (timers.size) {
+      const next = [...timers.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+      if (!next || next[1].at > target) break;
+      timers.delete(next[0]);
+      now = next[1].at;
+      next[1].fn();
+      await settled();
+    }
+    now = target;
+  }
+  return { context, native, ws: context.socket, advance, delays };
 }
 
 test('each update issue offers its own recovery and unclassified receipts never imply a permission problem', () => {
@@ -567,7 +589,7 @@ test('both an accepted and an unacknowledged update expose recovery after a stal
 test('cold offline startup with no catalog offers repair without inventing an installer version', async () => {
   let now = 1_000, copied;
   const { context } = view({
-    Date: { now: () => now }, connection: 'offline', releases: {},
+    Date: { now: () => now }, connection: 'offline', linkIssue: 'connector', releases: {},
     api: async () => { throw Object.assign(Error('unreachable'), { network: true }); },
     copyRepairInstruction: async info => { copied = info; },
   });
@@ -691,6 +713,7 @@ test('copy can be repeated, including after a clipboard failure, without launchi
 
 test('reconnecting during a repeated copy clears the offline acknowledgment', async () => {
   const { context, ws } = reconnectingPanel(noNewEvents);
+  context.linkIssue = 'connector';
   context.releases = {};
   context.copyRepairInstruction = async () => {};
   await context.recoverUpdate('copy','repair');
@@ -698,6 +721,7 @@ test('reconnecting during a repeated copy clears the offline acknowledgment', as
   context.copyRepairInstruction = () => new Promise(resolve => { finish = resolve; });
   const copying = context.recoverUpdate('copy', 'repair');
   assert.equal(context.copyMessage, context.copiedUpdateHelp);
+  context.linkIssue = '';
   ws.message({ type: 'ready' });
   await settled();
   assert.equal(context.connected, true);
@@ -1862,4 +1886,123 @@ test('an attachment read owns the blank chat and delivers late errors only to it
   assert.equal(panel.sessions.A.draft.attachments[0].name,'first');
   assert.equal(panel.sessions.B.draft.attachments.length,0);
   assert.equal(panel.error,'');
+});
+
+test('an explicit disconnect ignores DOM events, honours explicit confirmation, and allows expired auth reset while busy', () => {
+  const { context: panel } = view({ chats: [row('B', 2, 'done')] });
+  panel.draft.prompt = '';
+  panel.sessions.B.draft.attachments.push({ id: 'file', data: 'content' });
+  panel.disconnect({});
+  assert.equal(panel.confirmDiscard, true);
+  assert.equal(panel.token, 'local');
+  panel.confirmDiscard = false;
+  panel.disconnect(true);
+  assert.equal(panel.token, '');
+  assert.equal(panel.sessions.B, undefined);
+
+  const expired = view({ chats: [row('B', 1, 'running')], linkIssue: 'authorization' }).context;
+  expired.draft.prompt = '';
+  expired.disconnect(true);
+  assert.equal(expired.token, '');
+  assert.equal(expired.linkIssue, '');
+});
+
+test('a paired panel bounds a stalled socket handshake and retries without dropping the draft', async () => {
+  const panel = reconnectingPanel(() => []);
+  await panel.advance(8000);
+  assert.equal(panel.ws.readyState, 3);
+  assert.equal(panel.context.connection, 'reconnecting');
+  assert.equal(panel.context.token, 'local');
+  assert.equal(panel.context.sessions.A.draft.prompt, 'task');
+  assert.deepEqual(panel.delays(), [2000]);
+});
+
+test('failed CLI discovery on a cold open keeps the pairing and retries even with a release catalog', async () => {
+  const { context } = view({
+    connection: 'offline', chatId: '', cachePairing: undefined,
+    api: async route => route === '/capabilities' ? { ...liveCapabilities(), connected: false } : { phase: 'idle' },
+    fail: e => { context.error = e.message; },
+    showView: async next => { context.view = next; },
+  });
+  await context.connect();
+  assert.equal(context.connection, 'offline');
+  assert.equal(context.awaitingService, true);
+  assert.equal(context.token, 'local');
+  assert.equal(context.view, 'settings');
+});
+
+test('an expired pairing during an event outage stops the loop and waits for explicit authorization', async () => {
+  const panel = reconnectingPanel(() => assert.fail('no history before authorization'),
+    () => { throw Object.assign(Error('expired'),{status:401}); });
+  panel.context.connectorUpdate = {phase:'installing'};
+  panel.ws.close();
+  await panel.advance(2000);
+  assert.equal(panel.context.updating,false);
+  assert.equal(panel.context.view, 'settings');
+  assert.equal(panel.context.linkIssue, 'authorization');
+  assert.equal(panel.context.awaitingService, false);
+  assert.equal(panel.context.token, 'local');
+  assert.deepEqual(panel.delays(), []);
+});
+
+test('recovering CLI discovery preserves the active socket and never sends a task', async () => {
+  let healthy = true;
+  const panel = reconnectingPanel(route => route === '/chats' ? [] : {seq:2,state:'running',events:[]},
+    () => ({...liveCapabilities(), connected:healthy}));
+  panel.ws.message({type:'ready'});
+  await settled();
+  healthy = false;
+  panel.ws.message({type:'doubao_disconnected'});
+  await settled();
+  assert.equal(panel.context.linkIssue,'doubao');
+  assert.equal(panel.context.socket,panel.ws);
+  healthy = true;
+  await panel.context.syncInstalled();
+  assert.equal(panel.context.linkIssue,'');
+  assert.equal(panel.context.synchronized,true);
+  assert.equal(panel.context.sessions.A.draft.prompt,'task');
+});
+
+test('wake probes recover a legacy CLI outage and tolerate one missed HTTP response', async () => {
+  const panel = reconnectingPanel(route => route === '/chats' ? [] : {seq:2,state:'running',events:[]});
+  const {context, ws} = panel;
+  ws.message({type:'ready'});
+  await settled();
+  let checks = 0;
+  context.base = 'http://localhost:12345';
+  context.fetch = async url => {
+    assert.equal(url,context.base+'/health');
+    return {ok:true,json:async () => ({product:'vizzie-deskmate',connected:false})};
+  };
+  context.syncInstalled = () => checks++;
+  await context.checkHealth();
+  assert.equal(checks,1);
+  assert.equal(context.linkIssue,'doubao');
+  context.fetch = async () => {throw Error('unresponsive');};
+  await context.checkHealth();
+  assert.equal(context.socket,ws);
+  await context.checkHealth();
+  assert.notEqual(context.socket,ws);
+  assert.equal(context.connection,'reconnecting');
+  assert.equal(context.sessions.A.draft.prompt,'task');
+  assert.equal(context.token,'local');
+});
+
+test('a temporary login check failure defers history until the paired account is verified', async () => {
+  const {context} = view({
+    teamConfig: exampleTeamConfig, connection: 'offline', chatId: '', cachePairing: undefined,
+    api: async (route, body, signal, scoped) => {
+      if (route === '/connector-update') return {phase:'idle'};
+      assert.equal(route,'/capabilities');
+      const next = teamCapabilities('unconfigured');
+      if (scoped) next.team = {status:'unavailable',issue:'account_unavailable'};
+      return next;
+    },
+    refreshHistory: () => assert.fail('must not load prior account data')
+  });
+  await context.connect();
+  assert.equal(context.connection,'offline');
+  assert.equal(context.linkIssue,'doubao');
+  assert.equal(context.awaitingService,true);
+  assert.equal(context.token,'local');
 });
