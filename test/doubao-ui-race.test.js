@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { updateFeedback, updateIssue } from '../src/components/connector-update-feedback.js';
+import { deriveRecoveryState } from '../src/doubao-recovery-state.js';
 import { hasNewerRelease, parseConnectorCatalog, retryableConnectorFailure } from '../src/doubao-updates.js';
 import { readUpdateInteractions, stopUpdateTask } from '../src/doubao-update-interactions.js';
 import { hasUpdateDestination } from '../src/doubao-update-help.js';
@@ -61,7 +62,7 @@ function view(overrides = {}) {
   compiled.runInContext(context);
   Object.assign(context, {
     MAX_ASSET_BYTES, MAX_INPUT_BYTES, doubaoReplies, panelSkills, ...session, sessions,
-    updateFeedback, updateIssue, hasUpdateDestination, retryableConnectorFailure, hasNewerRelease,
+    updateFeedback, updateIssue, deriveRecoveryState, hasUpdateDestination, retryableConnectorFailure, hasNewerRelease,
     parseConnectorCatalog, createSetup, setupChallenge, validSetup, AbortSignal, AbortController, setTimeout, clearTimeout,
     window: new EventTarget(), WebSocket: { OPEN: 1 }, token: 'local', executorProtocol: 4,
     connection: 'online', synchronization: 'synced', minimized: true, chatId: 'A',
@@ -154,7 +155,7 @@ test('each update issue offers its own recovery and unclassified receipts never 
   for (const issue of ['doubao_login', 'network', 'disk_full', 'policy_blocked', 'access_denied']) {
     assert.equal(updateFeedback({ issue, failureCount: 3 }, () => true).action, expected[issue]);
   }
-  assert.equal(updateIssue({ error: '更新未完成，已恢复之前的连接器，可以重试。' }), 'restored');
+  assert.equal(updateIssue({ error: '更新未完成，已恢复之前的连接器，可以重试。' }), 'local_problem');
   assert.equal(updateIssue({ issue: 'unknown', error: '403 access denied at a proxy' }), 'local_problem');
   assert.equal(updateIssue({ error: '下载没有完成。' }), 'local_problem');
 });
@@ -255,7 +256,7 @@ test('unpaired panels and unknown legacy versions do not query the release endpo
 });
 
 test('launch schedules background downloads across paired versions, even with the former preference disabled', async () => {
-  for (const version of ['0.2.20', '0.2.21', '0.2.22', '0.2.24', '0.2.25']) {
+  for (const version of ['0.2.22', '0.2.24', '0.2.25']) {
     const next = '0.2.26';
     const posts = [], lookups = [];
     const { context } = view({
@@ -270,11 +271,11 @@ test('launch schedules background downloads across paired versions, even with th
         assert.equal(route, '/connector-update');
         if (body) posts.push(JSON.parse(JSON.stringify(body)));
         return { phase: posts.length ? 'preparing' : 'idle', version: next, updateProtocol: 2,
-          ...(version === '0.2.20' ? {} : version === '0.2.25' ? {backgroundUpdate:true} : {autoUpdate:false}) };
+          ...(version === '0.2.25' ? {backgroundUpdate:true} : {autoUpdate:false}) };
       },
       downloadMigrationHelper: () => assert.fail('unexpected helper'),
     });
-    context.recordInstalled({ version, releaseManifestProtocol: version >= '0.2.22' ? 1 : undefined });
+    context.recordInstalled({ version, releaseManifestProtocol: 1 });
     await settled();
     assert.deepEqual(lookups, ['/connector-release']);
     assert.equal(context.releases.connector?.version, next);
@@ -312,43 +313,6 @@ test('a paired protocol mismatch updates without a synced socket, then returns t
   await context.syncInstalled();
   assert.deepEqual(connections, [true]);
   assert.equal(context.draft.prompt, 'task');
-});
-
-test('background jobs avoid dev, newer protocols and duplicate work, and defer transient retries', () => {
-  for (const overrides of [{CONNECTOR_PORT:4332}, {connectorAhead:true}, {updater:'legacy'},
-    {connectorUpdate:{phase:'installing'}}, {connectorUpdate:{phase:'idle',backgroundUpdate:false}}]) {
-    const { context } = view({updater:'available', ...overrides});
-    assert.equal(context.canAutoUpdate, false);
-  }
-  const failure = {phase:'failed', issue:'network', failureCount:1, version:'0.2.16'};
-  const { context } = view({updater:'available', installed:{connector:'0.2.15'}, releases:releaseCatalog,
-    connectorUpdate:failure, setTimeout: (_, ms) => { assert.equal(ms, 60_000); return 1; }});
-  assert.equal(context.retryPending, true);
-  assert.equal(typeof context.scheduleConnectorUpdate(), 'function');
-  failure.failureCount++;
-  assert.equal(context.retryPending, false);
-});
-
-test('older versions without a release lookup use the standalone helper only when idle', async () => {
-  for (const phase of ['idle', 'waiting', 'installing']) {
-    const downloads = [];
-    const { context } = view({
-      installed: { connector: '0.2.19', manifest: false },
-      api: async (route, body) => {
-        assert.equal(route, '/connector-update');
-        assert.equal(body, undefined);
-        return { phase, version: '0.2.22', updateProtocol: 2, autoUpdate: true };
-      },
-      downloadMigrationHelper: async version => { downloads.push(version); return '更新助手'; },
-    });
-    await context.migrateLegacy();
-    assert.equal(context.canAutoUpdate, false);
-    assert.equal(context.updater, 'legacy');
-    assert.equal(context.reachedVersion('latest', '0.2.21'), false);
-    context.installed = { connector: '0.2.22', manifest: true };
-    assert.equal(context.reachedVersion('latest', '0.2.22'), true);
-    assert.deepEqual(downloads, phase === 'idle' ? ['latest'] : []);
-  }
 });
 
 test('empty or malformed paired release data replaces stale recommendations and refreshes are throttled', async () => {
@@ -466,48 +430,6 @@ test('updating from settings works during a turn without accessing the chat or s
   assert.equal(context.connectorUpdate.error, state.error);
   await context.updateConnector('0.2.15');
   assert.equal(context.connectorUpdate.phase, 'waiting');
-});
-
-test('older download protocols use the helper only when idle', async t => {
-  for (const [status, expected] of [
-    [{ phase: 'idle', version: '0.2.14' }, ['0.2.15']],
-    [{ phase: 'failed', version: '0.2.14' }, ['0.2.15']],
-    [{ phase: 'waiting', version: '0.2.14' }, []],
-    [{ phase: 'installing', version: '0.2.14' }, []],
-    [{ ready: true }, ['0.2.15']],
-  ]) await t.test(status.phase ?? 'unrecognized receipt', async () => {
-    const downloads = [];
-    const { context } = view({
-      ...(status.version && { installed: { connector: status.version } }),
-      async api(route, body) {
-        assert.equal(route, '/connector-update');
-        assert.equal(body, undefined);
-        return status;
-      },
-      downloadMigrationHelper: async version => { downloads.push(version); return '更新助手'; },
-    });
-    await context.updateConnector('0.2.15');
-    assert.equal(context.updater, 'legacy');
-    assert.deepEqual(downloads, expected);
-  });
-});
-
-test('only a known paired legacy connector switches an update click to the migration helper', async () => {
-  for (const [installed, status, support] of [['0.2.13', 404, 'legacy'], ['0.2.13', 401, 'unknown'], ['', 404, 'unknown']]) {
-    const downloads = [];
-    const { context } = view({
-      installed: { connector: installed }, connection: 'incompatible',
-      async api(route, body) {
-        assert.equal(route, '/connector-update');
-        assert.equal(body, undefined);
-        throw Object.assign(Error('unavailable'), { status });
-      },
-      downloadMigrationHelper: async version => { downloads.push(version); return '更新助手'; },
-    });
-    await context.updateConnector('0.2.15');
-    assert.equal(context.updater, support);
-    assert.deepEqual(downloads, support === 'legacy' ? ['0.2.15'] : []);
-  }
 });
 
 test('upgrade settings recover only unresolved prompts in actually waiting tasks, including legacy summaries', async () => {
@@ -852,7 +774,7 @@ test('the result of an automatic catalog refresh cannot overwrite the next conne
     capabilities: caps([]),
     api: () => new Promise(resolve => { finish = resolve; }),
   });
-  const refresh = panel.refreshConnection(true);
+  const refresh = panel.refreshConnection();
   panel.socketGeneration++;
   panel.validateCapabilities(caps([{ name: 's1', key: 'plugin:s1', scope: 'plugin', available: true, verified: true }]));
   finish(caps([]));

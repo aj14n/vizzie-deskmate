@@ -23,9 +23,10 @@
   import { setupRoute } from '../doubao-panel-setup.js';
   import DoubaoSetup from './DoubaoSetup.svelte';
   import { claimSetup, createSetup, setupChallenge, validSetup } from '../doubao-onboarding.js';
-  import { updateFeedback, updateIssue } from './connector-update-feedback.js';
+  import { updateIssue } from './connector-update-feedback.js';
+  import { deriveRecoveryState } from '../doubao-recovery-state.js';
   import { downloadMigrationHelper } from '../doubao-migration.js';
-  import { hasNewerRelease, parseConnectorCatalog, retryableConnectorFailure } from '../doubao-updates.js';
+  import { hasNewerRelease, parseConnectorCatalog } from '../doubao-updates.js';
   import { PLUGIN_ID, CONNECTOR_PORT, MAC_INSTALLER } from '../doubao-plugin-config.js';
 
   type View = 'setup' | 'chat' | 'skills' | 'settings';
@@ -108,7 +109,7 @@
   type Recovery = { issue: 'doubao_login'; attemptId: string };
   type RecoveryScope = { pairing: string; version?: string; offline?: boolean; receiptError?: boolean; missingBytes?: number };
   let connectorUpdate = $state<UpdateStatus>({ phase: 'idle' });
-  let updater = $state<'unknown' | 'available' | 'legacy'>('unknown');
+  let updater = $state<'unknown' | 'available'>('unknown');
   let submittingUpdate = $state(false), awaitingUpdateReceipt = $state(false), updateNotice = $state('');
   let migrationHint = $state(''), migrationTarget = $state(''), downloadingHelper = $state(false);
   let statusUnavailableSince = 0, recoveryNeeded = $state(false);
@@ -122,37 +123,54 @@
   let releaseError = $state(false), checkingReleases = $state(false);
   let checkedAt = 0, inventoryRevision = 0, readingInventory = 0;
   let linkIssue = $state<'' | 'connector' | 'doubao' | 'authorization' | 'account'>('');
-  const awaitingService = $derived(linkIssue === 'connector' || linkIssue === 'doubao');
-  let catalogRequest: AbortController | undefined;
-  let catalogPairing: string | undefined;
   const updateInterval = 30 * 60 * 1000;
   const updateRetryInterval = 60 * 1000;
-  const availableUpdate = $derived(releases.connector && hasNewerRelease(installed.connector, releases.connector.version)
-    ? releases.connector : undefined);
-  const updating = $derived(submittingUpdate || awaitingUpdateReceipt || ['preparing', 'waiting', 'installing'].includes(connectorUpdate.phase));
-  const targetReached = $derived(!!connectorUpdate.version && (installed.connector === connectorUpdate.version || hasNewerRelease(connectorUpdate.version, installed.connector)));
-  const verifyingUpdate = $derived(connectorUpdate.phase === 'done' && !connected && connection !== 'incompatible');
-  const updateIncomplete = $derived(connectorUpdate.phase === 'done' && connected && !targetReached);
-  const needsMigration = $derived(!!token && !!installed.connector && !canCheckReleases() && !connectorAhead);
-  const connectorOffline = $derived(!!token && linkIssue === 'connector' && (connection === 'offline' || connection === 'reconnecting'));
-  const recoveryVersion = $derived(releases.connector?.version);
-  const failure = $derived.by(() => {
-    if (updating) return null;
-    if (helperFailed || actionIssue || updateIncomplete) return { phase: 'failed', version: repairFor?.version || recoveryVersion, issue: helperFailed ? 'repair' : actionIssue || 'local_problem', missingBytes: repairFor?.missingBytes };
-    if (migrationTarget || updater === 'legacy' || connectorUpdate.phase !== 'failed') return null;
-    if (reviewedCatalog && connectorUpdate.version !== releases.connector?.version) return null;
-    return connectorUpdate;
-  });
-  const canRepair = $derived(connectorUpdate.canRepair === true && !!installed.connector && recoveryVersion === installed.connector);
-  const needsCliUpdate = $derived(linkIssue === 'doubao' && connectorUpdate.startupIssue === 'doubao_upgrade');
-  const autoTarget = $derived(availableUpdate?.version || (canRepair && needsCliUpdate ? recoveryVersion : undefined));
-  const autoEnabled = $derived(CONNECTOR_PORT === 4322 && connectorUpdate.backgroundUpdate !== false && !connectorAhead);
-  const retryPending = $derived(autoEnabled && !!autoTarget && failure === connectorUpdate && retryableConnectorFailure(connectorUpdate));
-  const feedback = $derived(!retryPending && failure && updateFeedback(failure, hasUpdateDestination));
-  const assistantFallback = $derived(token && recoveryVersion && !feedback && recoveryNeeded);
-  const needsHelper = $derived(needsMigration || updater === 'legacy' && !!availableUpdate);
-  const hasUpdate = $derived(needsHelper || recoveryNeeded || !!feedback || !!updateNotice || connectorAhead);
-  const switching = $derived(connectorUpdate.phase === 'installing' || verifyingUpdate);
+  const recoveryState = $derived(deriveRecoveryState({
+    token,
+    connection,
+    synchronization,
+    linkIssue,
+    connectorPort: CONNECTOR_PORT,
+    installed,
+    releases,
+    reviewedCatalog,
+    releaseError,
+    checkingReleases,
+    connectorUpdate,
+    updater,
+    submittingUpdate,
+    awaitingUpdateReceipt,
+    updateNotice,
+    connectorAhead,
+    recoveryNeeded,
+    migrationTarget,
+    downloadingHelper,
+    helperFailed,
+    actionIssue,
+    repairFor,
+    hasDraft: !!draft,
+    hasSetup: !!setup,
+    detectedVersion,
+    hasDestination: hasUpdateDestination,
+  }));
+  const awaitingService = $derived(recoveryState.awaitingService);
+  const availableUpdate = $derived(recoveryState.availableUpdate);
+  const updating = $derived(recoveryState.updating);
+  const targetReached = $derived(recoveryState.targetReached);
+  const verifyingUpdate = $derived(recoveryState.verifyingUpdate);
+  const updateIncomplete = $derived(recoveryState.updateIncomplete);
+  const connectorOffline = $derived(recoveryState.connectorOffline);
+  const recoveryVersion = $derived(recoveryState.recoveryVersion);
+  const failure = $derived(recoveryState.failure);
+  const canRepair = $derived(recoveryState.canRepair);
+  const needsCliUpdate = $derived(recoveryState.needsCliUpdate);
+  const autoTarget = $derived(recoveryState.autoTarget);
+  const autoEnabled = $derived(recoveryState.autoEnabled);
+  const retryPending = $derived(recoveryState.retryPending);
+  const feedback = $derived(recoveryState.feedback);
+  const assistantFallback = $derived(recoveryState.assistantFallback);
+  const hasUpdate = $derived(recoveryState.hasUpdate);
+  const switching = $derived(recoveryState.switching);
   let minimized = $state(false), resizingPanel = $state(false);
   let openingChat = $state(''), creatingChat = $state(false);
   const awayFromLatest = $derived(draft?.readTop !== undefined);
@@ -189,18 +207,15 @@
   const sendNative = (message: any) => parent.postMessage({ pluginId: PLUGIN_ID, pluginMessage: message }, 'https://www.figma.com');
 
   const busy = $derived(activeStates.includes(state));
-  const connected = $derived(connection === 'online');
-  const synchronized = $derived(connected && synchronization === 'synced');
-  const connecting = $derived(connection === 'connecting' || connection === 'initial');
-  const upgradeRequired = $derived((connection === 'incompatible' && !connectorAhead) || needsCliUpdate);
-  const upgradeBlocked = $derived(!updating && (hasUpdate || releaseError || reviewedCatalog && !autoTarget ||
-    !!autoTarget && updater === 'available' && !autoEnabled));
-  const inlineRecovery = $derived(upgradeRequired || (!draft && awaitingService && !connected));
-  const coldRecovery = $derived(inlineRecovery && !draft);
-  const upgradingToConnect = $derived(upgradeRequired && !upgradeBlocked);
-  const connectionLabel = $derived(upgradingToConnect ? '正在更新' : upgradeRequired ? '需要更新' : linkIssue === 'doubao' ? '等待豆包' : connection === 'incompatible' ? '版本不兼容' : connected
-    ? synchronization === 'synced' ? '已连接' : '正在同步'
-    : awaitingService || connection === 'reconnecting' ? '正在重连' : connecting ? '正在连接' : setup ? '等待连接' : '未连接');
+  const connected = $derived(recoveryState.connected);
+  const synchronized = $derived(recoveryState.synchronized);
+  const connecting = $derived(recoveryState.connecting);
+  const upgradeRequired = $derived(recoveryState.upgradeRequired);
+  const upgradeBlocked = $derived(recoveryState.upgradeBlocked);
+  const inlineRecovery = $derived(recoveryState.inlineRecovery);
+  const coldRecovery = $derived(recoveryState.coldRecovery);
+  const upgradingToConnect = $derived(recoveryState.upgradingToConnect);
+  const connectionLabel = $derived(recoveryState.connectionLabel);
   const selectedModel = $derived(capabilities?.models?.find((m: any) => m.id === model));
   const skills = $derived(connected && capabilities?.accountSkillProtocol === 1 && Array.isArray(capabilities.skills)
     ? panelSkills(capabilities.skills.map((s: any) => ({ ...s, ready: s.available === true && s.verified === true })))
@@ -226,7 +241,7 @@
   const selectionOverflow = $derived(selectionCount > 12 && !draft?.detached);
   const skill = $derived(draft?.skill || '');
   const permissionMode = $derived(draft?.permissionMode ?? savedPermissionMode);
-  const readyToSend = $derived(synchronized && !linkIssue && !switching);
+  const readyToSend = $derived(recoveryState.readyToSend);
   const canSend = $derived(!draft?.historyOnly && readyToSend && !busy && !sending && !addingFiles && !openingChat && !selectionOverflow && (!skill || !!selectedSkill) && !!selectedModel &&
     !!draft && !!(draft.prompt.trim() || skill || draft.attachments.length));
 
@@ -247,17 +262,9 @@
   const miniLabel = $derived(upgradeRequired ? connectionLabel : mini.label);
   const modelTitle = $derived((selectedModel?.name || selectedModel?.id || '暂无模型') +
     (selectedModel?.efforts?.includes(effort) ? ' · ' + (effortLabels[effort] || effort) : ''));
-  const pending = $derived(upgradingToConnect || awaitingService || connecting || connection === 'reconnecting' || switching || (connected && !synchronized));
-  const upgradeMessage = $derived(retryPending ? '更新暂时中断，稍后会自动重试。' :
-    connectorUpdate.phase === 'waiting' ? '等进行中的任务结束后自动更新。' :
-    connectorUpdate.phase === 'installing' ? '正在安装更新，完成后会自动恢复对话。' :
-    updating ? '正在准备更新，已有任务会继续运行。' : '正在检查更新…');
-  const topoLabel = $derived(upgradingToConnect ? '正在更新设计同桌…' : verifyingUpdate ? '正在重新连接' :
-    linkIssue === 'account' ? '豆包账号已切换' : linkIssue === 'authorization' ? '连接授权已失效' :
-    linkIssue === 'doubao' ? '等待豆包工作就绪' : linkIssue === 'connector' ? '正在重连本机连接器' :
-    switching ? '正在更新连接器' :
-    pending ? '正在连接豆包工作' : connected ? '已连接豆包工作' : connection === 'incompatible' ? '版本不兼容' :
-    detectedVersion ? '等待授权' : '未检测到连接器');
+  const pending = $derived(recoveryState.pending);
+  const upgradeMessage = $derived(recoveryState.upgradeMessage);
+  const topoLabel = $derived(recoveryState.topoLabel);
   const pageTitle = $derived([selection?.fileName, selection?.pageName].filter(Boolean).join(' / '));
   const interactionTurnActive = $derived(['running', 'waiting_permission', 'waiting_input'].includes(state));
   const filesThrough = $derived(messages.some((turn: any) => turn.fileReferences.length)
@@ -808,8 +815,9 @@
     }
   }
 
+  let catalogRequest: AbortController | undefined;
+  let catalogPairing: string | undefined;
   function recordInstalled(next: any) {
-    if (updater === 'legacy' && next.version !== installed.connector) updater = 'unknown';
     const manifest = next.releaseManifestProtocol === 1;
     const changed = manifest !== installed.manifest || next.version !== installed.connector;
     installed = { connector: next.version || '', manifest };
@@ -818,7 +826,7 @@
       catalogPairing = undefined;
       releases = {};
       reviewedCatalog = releaseError = false;
-      if (canCheckReleases()) void checkReleases();
+      if (installed.manifest) void checkReleases();
     }
   }
 
@@ -866,7 +874,6 @@
   }
 
   function reachedVersion(target: string, version: string) {
-    if (target === 'latest') return installed.manifest;
     return version === target || hasNewerRelease(target, version);
   }
 
@@ -900,11 +907,12 @@
         const status = await api('/connector-update', undefined, AbortSignal.timeout(syncReadTimeout));
         if (!current()) return;
         if (!connected && status?.installed?.version) recordInstalled(status.installed);
-        const legacy = needsMigration || status?.updateProtocol !== 2;
-        // Observe an older updater's active job before offering migration.
-        const next: UpdateStatus = legacy && !['preparing', 'waiting', 'installing'].includes(status?.phase)
-          ? { phase: 'idle' } : decodeUpdate(status);
-        updater = legacy ? 'legacy' : 'available';
+        if (status?.updateProtocol !== 2) {
+          updater = 'unknown';
+          return false;
+        }
+        const next = decodeUpdate(status);
+        updater = 'available';
         const changed = connectorUpdate.phase !== next.phase || connectorUpdate.version !== next.version
           || connectorUpdate.attemptId !== next.attemptId;
         connectorUpdate = next;
@@ -931,8 +939,8 @@
         }
         if (updating || verifyingUpdate || connectorOffline || upgradeRequired) noteUpdateDelay();
         if ([404, 405].includes(e?.status) && installed.connector) {
-          updater = 'legacy';
-          return true;
+          updater = 'unknown';
+          return false;
         }
         return false;
       } finally {
@@ -943,10 +951,7 @@
   }
 
   // Downloads may overlap a turn. The installer owns the cross-file idle check.
-  const canAutoUpdate = $derived(autoEnabled && (connected || connection === 'incompatible' ||
-    needsCliUpdate)
-    && !updating && !feedback && !recoveryNeeded && !migrationTarget && !checkingReleases
-    && !updateNotice && !downloadingHelper && updater === 'available');
+  const canAutoUpdate = $derived(recoveryState.canAutoUpdate);
 
   $effect(scheduleConnectorUpdate);
   function scheduleConnectorUpdate() {
@@ -971,10 +976,6 @@
     if (recovery && (!fresh || connectorUpdate.phase !== 'failed' || connectorUpdate.version !== version ||
       connectorUpdate.attemptId !== recovery.attemptId || connectorUpdate.issue !== recovery.issue)) {
       if (!fresh) updateNotice = '暂时无法检查更新状态，请稍后再试。';
-      return;
-    }
-    if (fresh && updater === 'legacy') {
-      if (!updating) return useMigrationHelper(version);
       return;
     }
     if (!fresh || updating || updater !== 'available') {
@@ -1078,14 +1079,10 @@
     } finally { actionBusy = false; }
   }
 
-  async function migrateLegacy() {
-    const pairing = token;
-    const canMigrate = () => (needsMigration || updater === 'legacy' || (releaseError && !installed.manifest)) && !updating && !downloadingHelper;
-    if (!canMigrate()) return;
-    const fresh = await readConnectorUpdate();
-    if (disposed || token !== pairing || !canMigrate()) return;
-    if (!fresh) return setLocalIssue('repair', 'latest');
-    await useMigrationHelper('latest');
+  async function retryUpgrade() {
+    if (checkingReleases || updating) return;
+    checkedAt = 0;
+    await Promise.all([checkReleases(true), readConnectorUpdate()]);
   }
 
   async function useMigrationHelper(version: string, { selectArchive = false, repair = false } = {}) {
@@ -1111,20 +1108,8 @@
     }
   }
 
-  function canCheckReleases() {
-    // These two releases already support the paired catalog and fall back to the
-    // release manifest on rate limits. New connectors advertise it explicitly.
-    return installed.manifest || installed.connector === '0.2.20' || installed.connector === '0.2.21';
-  }
-
-  async function retryUpgrade() {
-    if (checkingReleases || updating) return;
-    checkedAt = 0;
-    await Promise.all([checkReleases(true), readConnectorUpdate()]);
-  }
-
   async function checkReleases(force = false) {
-    if (!token || !canCheckReleases()) return;
+    if (!token || !installed.manifest) return;
     const pairing = token, now = Date.now();
     if (catalogPairing === pairing && (checkingReleases || now - checkedAt < (force ? updateRetryInterval : updateInterval))) return;
     catalogRequest?.abort();
@@ -1144,7 +1129,7 @@
       catalogMessage = '';
       return true;
     } catch {
-      if (!disposed && canCheckReleases() && token === pairing && catalogRequest === controller) {
+      if (!disposed && installed.manifest && token === pairing && catalogRequest === controller) {
         releases = {};
         releaseError = true;
         reviewedCatalog = false;
@@ -1200,16 +1185,16 @@
     return true;
   }
 
-  async function refreshConnection(automatic = false) {
+  async function refreshConnection() {
     if (refreshing) return;
-    if (!connected) { if (!automatic) await retryConnection(); return; }
+    if (!connected) { await retryConnection(); return; }
     const { current } = beginInventory();
     refreshing = true;
-    if (!automatic) error = '';
+    error = '';
     try {
-      const next = await api('/refresh', {}, AbortSignal.timeout(automatic ? 15000 : 75000));
+      const next = await api('/refresh', {}, AbortSignal.timeout(75000));
       if (!current()) return;
-      if (!validateCapabilities(next) || automatic) return;
+      if (!validateCapabilities(next)) return;
       if (!selectedModel) changeModel(capabilities.preferred?.model);
       else if (!selectedModel.efforts?.includes(effort)) changeModel(model);
       await refreshHistory();
@@ -1217,7 +1202,7 @@
     } catch (e: any) {
       if (!current()) return;
       if (e?.issue || e?.status === 401) connectionFailure(e);
-      else if (!automatic) fail(e);
+      else fail(e);
     } finally {
       refreshing = false;
     }
@@ -2027,7 +2012,7 @@
 {#snippet recovery()}
   {#if token || installed.connector}
     <div class="vd-service">
-      {#if upgradeRequired && !feedback && !needsHelper && !migrationTarget && !recoveryNeeded}
+      {#if upgradeRequired && !feedback && !migrationTarget && !recoveryNeeded}
         {#if upgradingToConnect}
           <p role="status">{upgradeMessage}</p>
         {:else if releaseError || !autoTarget}
@@ -2092,13 +2077,6 @@
         {#if assistantFallback}
           <button type="button" class="vd-action is-compact" disabled={downloadingHelper} onclick={() => useMigrationHelper(recoveryVersion!)}>使用更新助手</button>
         {/if}
-      {:else if (needsHelper || (releaseError && !installed.manifest)) && !updating}
-        <div class="vd-repair">
-          <p>{releaseError ? '暂时无法检查更新。' : '此版本需要更新助手。'}</p>
-          <button type="button" class="vd-action is-compact is-signal" disabled={downloadingHelper} onclick={migrateLegacy}>
-            {@html icon('download', 13)}{downloadingHelper ? '正在准备…' : '下载一次性更新助手'}
-          </button>
-        </div>
       {:else if releaseError}
         <p role="status">未能检查更新，请稍后刷新。</p>
       {:else if canRepair && connected && !updating}

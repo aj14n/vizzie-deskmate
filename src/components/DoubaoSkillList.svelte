@@ -4,7 +4,7 @@
   import { isSkillFavorited } from '../v7-catalog.js';
   import DoubaoSkillRow from './DoubaoSkillRow.svelte';
 
-  let { skills, skill, selectedKey = '', accountScope = '', favorites, favorite, choose, query, compact = false, tier = 'all', notice = '', otherExpanded = $bindable(false) } = $props();
+  let { skills, skill, selectedKey = '', accountScope = '', favorites, favorite, choose, query, compact = false, tier = 'all', otherExpanded = $bindable(false) } = $props();
   let list: HTMLElement, index = $state(0), searchExpanded = $state(true);
   const hasTeamInCatalog = $derived(skills.some(s => s.scope === 'plugin'));
   const expanded = $derived(search ? searchExpanded : (!hasTeamInCatalog || otherExpanded));
@@ -52,7 +52,6 @@
 
 <div bind:this={list} id={compact ? 'popover-list' : 'page-list'} class="vd-scroll"
   class:vd-popover-list={compact} class:vd-skills-list={!compact}>
-  {#if notice}<p class="vd-empty is-inline">{notice}</p>{/if}
   {#each groups as group (group.key)}
     {@const collapsible = group.key === 'other' && hasTeamInCatalog}
     <section class={collapsible ? 'vd-other-wrap' : 'vd-sec-block'} data-group={group.key}>
@@ -79,6 +78,6 @@
       {/if}
     </section>
   {:else}
-    {#if !notice || skills.length}<div class="vd-empty">没有找到匹配的技能，试试换个关键词</div>{/if}
+    <div class="vd-empty">没有找到匹配的技能，试试换个关键词</div>
   {/each}
 </div>

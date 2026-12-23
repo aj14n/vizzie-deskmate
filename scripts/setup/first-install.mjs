@@ -162,7 +162,7 @@ async function setup() {
 const agentMode = process.argv.includes('--agent', 2);
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) try {
   if (agentMode) await setupAgent(parseArgs({ options: {
-    agent: { type: 'boolean' }, 'panel-config': { type: 'boolean' }, 'setup-challenge': { type: 'string' }, 'skill-package': { type: 'string' }, 'skill-version': { type: 'string' }, 'team-source': { type: 'string' },
+    agent: { type: 'boolean' }, 'panel-config': { type: 'boolean' }, 'setup-challenge': { type: 'string' },
   } }));
   else await setup();
 } catch (error) {

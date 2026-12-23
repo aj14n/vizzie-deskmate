@@ -1,0 +1,155 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { deriveRecoveryState } from '../src/doubao-recovery-state.js';
+import { updateFeedback, updateIssue } from '../src/components/connector-update-feedback.js';
+
+const base = (overrides = {}) => ({
+  token: 'paired',
+  connection: 'online',
+  synchronization: 'synced',
+  linkIssue: '',
+  connectorPort: 4322,
+  installed: { connector: '0.2.25', manifest: true },
+  releases: { connector: { version: '0.2.26' } },
+  reviewedCatalog: true,
+  releaseError: false,
+  checkingReleases: false,
+  connectorUpdate: { phase: 'idle', backgroundUpdate: true },
+  updater: 'available',
+  submittingUpdate: false,
+  awaitingUpdateReceipt: false,
+  updateNotice: '',
+  connectorAhead: false,
+  recoveryNeeded: false,
+  migrationTarget: '',
+  downloadingHelper: false,
+  helperFailed: false,
+  actionIssue: '',
+  repairFor: undefined,
+  hasDraft: false,
+  hasSetup: false,
+  detectedVersion: '',
+  hasDestination: () => true,
+  ...overrides,
+});
+
+test('protocol 5 incompatible upgrade stays in place and distinguishes cold vs warm draft', () => {
+  const cold = deriveRecoveryState(base({ connection: 'incompatible', synchronization: 'syncing', hasDraft: false }));
+  assert.equal(cold.upgradeRequired, true);
+  assert.equal(cold.upgradeBlocked, false);
+  assert.equal(cold.upgradingToConnect, true);
+  assert.equal(cold.coldRecovery, true);
+  assert.equal(cold.inlineRecovery, true);
+  assert.equal(cold.canAutoUpdate, true);
+  assert.equal(cold.readyToSend, false);
+  assert.equal(cold.stage, 'upgrading');
+  assert.equal(cold.connectionLabel, '正在更新');
+
+  const warm = deriveRecoveryState(base({ connection: 'incompatible', synchronization: 'syncing', hasDraft: true }));
+  assert.equal(warm.coldRecovery, false);
+  assert.equal(warm.inlineRecovery, true);
+  assert.equal(warm.readyToSend, false);
+  assert.equal(warm.canAutoUpdate, true);
+});
+
+test('auto update stays off for dev port, newer connector protocol, disabled flag, active update, or unknown updater', () => {
+  for (const overrides of [
+    { connectorPort: 4332 },
+    { connectorAhead: true },
+    { connectorUpdate: { phase: 'idle', backgroundUpdate: false } },
+    { connectorUpdate: { phase: 'installing', version: '0.2.26' } },
+    { submittingUpdate: true },
+    { awaitingUpdateReceipt: true },
+    { downloadingHelper: true },
+    { updater: 'unknown' },
+  ]) {
+    assert.equal(deriveRecoveryState(base(overrides)).canAutoUpdate, false);
+  }
+  const ahead = deriveRecoveryState(base({ connection: 'incompatible', connectorAhead: true }));
+  assert.equal(ahead.upgradeRequired, false);
+  assert.equal(ahead.stage, 'connector_ahead');
+  assert.equal(ahead.connectionLabel, '版本不兼容');
+});
+
+test('CLI upgrade requirement triggers same-version repair when updater supports it', () => {
+  const state = deriveRecoveryState(base({
+    connection: 'offline',
+    linkIssue: 'doubao',
+    installed: { connector: '0.2.26', manifest: true },
+    releases: { connector: { version: '0.2.26' } },
+    connectorUpdate: { phase: 'idle', backgroundUpdate: true, canRepair: true, startupIssue: 'doubao_upgrade' },
+  }));
+  assert.equal(state.needsCliUpdate, true);
+  assert.equal(state.canRepair, true);
+  assert.equal(state.autoTarget, '0.2.26');
+  assert.equal(state.upgradeRequired, true);
+  assert.equal(state.canAutoUpdate, true);
+});
+
+test('retryable failures defer feedback on first attempt and block upgrade after retry budget is exhausted', () => {
+  const first = deriveRecoveryState(base({
+    connection: 'incompatible',
+    connectorUpdate: { phase: 'failed', issue: 'network', failureCount: 1, version: '0.2.26', backgroundUpdate: true },
+  }));
+  assert.equal(first.retryPending, true);
+  assert.equal(first.feedback, null);
+  assert.equal(first.upgradeBlocked, false);
+  assert.match(first.upgradeMessage, /自动重试/);
+
+  const second = deriveRecoveryState(base({
+    connection: 'incompatible',
+    connectorUpdate: { phase: 'failed', issue: 'network', failureCount: 2, version: '0.2.26', backgroundUpdate: true },
+  }));
+  assert.equal(second.retryPending, false);
+  assert.equal(second.feedback?.action, 'retry');
+  assert.equal(second.upgradeBlocked, true);
+  assert.equal(second.stage, 'upgrade_blocked');
+  assert.equal(second.connectionLabel, '需要更新');
+});
+
+test('stale failed version is ignored after catalog advances, and incomplete done state reports local_problem', () => {
+  const stale = deriveRecoveryState(base({
+    reviewedCatalog: true,
+    releases: { connector: { version: '0.2.27' } },
+    connectorUpdate: { phase: 'failed', issue: 'network', failureCount: 5, version: '0.2.26' },
+  }));
+  assert.equal(stale.failure, null);
+  assert.equal(stale.feedback, null);
+
+  const incomplete = deriveRecoveryState(base({
+    connection: 'online',
+    installed: { connector: '0.2.25', manifest: true },
+    connectorUpdate: { phase: 'done', version: '0.2.26' },
+  }));
+  assert.equal(incomplete.updateIncomplete, true);
+  assert.equal(incomplete.feedback?.issue, 'local_problem');
+});
+
+test('switching, verifyingUpdate, link issues, and unsynced events block readyToSend', () => {
+  assert.equal(deriveRecoveryState(base()).readyToSend, true);
+  assert.equal(deriveRecoveryState(base()).stage, 'online');
+  for (const overrides of [
+    { synchronization: 'syncing' },
+    { linkIssue: 'doubao' },
+    { linkIssue: 'connector' },
+    { connectorUpdate: { phase: 'installing', version: '0.2.26' } },
+    { connection: 'reconnecting', connectorUpdate: { phase: 'done', version: '0.2.26' } },
+  ]) {
+    assert.equal(deriveRecoveryState(base(overrides)).readyToSend, false);
+  }
+  const verifying = deriveRecoveryState(base({
+    connection: 'reconnecting',
+    connectorUpdate: { phase: 'done', version: '0.2.26' },
+  }));
+  assert.equal(verifying.verifyingUpdate, true);
+  assert.equal(verifying.switching, true);
+  assert.equal(verifying.topoLabel, '正在重新连接');
+});
+
+test('updateIssue trusts structured issue codes and falls back to local_problem for legacy text', () => {
+  assert.equal(updateIssue({ issue: 'access_denied' }), 'access_denied');
+  assert.equal(updateIssue({ error: '更新未完成，已恢复之前的连接器，可以重试。' }), 'local_problem');
+  assert.equal(updateIssue({ issue: 'unknown', error: '403 access denied' }), 'local_problem');
+  assert.equal(updateFeedback({ issue: 'disk_full', missingBytes: 1048577 }, () => true).action, 'storage');
+  assert.equal(updateFeedback({ issue: 'disk_full' }, () => false).action, 'retry');
+});

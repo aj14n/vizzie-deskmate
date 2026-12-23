@@ -1,15 +1,3 @@
-// Old connectors returned only these fixed messages. Ambiguous download failures stay unclassified.
-const legacyIssues = new Map([
-  ['请先登录本机豆包工作，再重试更新。', 'doubao_login'],
-  ['正式版本已变化，请刷新连接设置后重试。', 'release_changed'],
-  ['正式安装包尚未就绪，请稍后重试。', 'package_pending'],
-  ['安装包校验失败，请重新下载正式版本。', 'package_invalid'],
-  ['更新未完成，已恢复之前的连接器，可以重试。', 'restored'],
-  ['连接器需要修复，请使用更新助手。', 'repair'],
-  ['上次更新已中断，请重试。', 'interrupted'],
-  ['连接器已卸载，更新已取消。', 'uninstalled'],
-]);
-
 const actions = {
   access_denied: ['暂时无法读取正式安装包。可以查看发布页，确认这个版本是否仍可下载。', '查看发布页', 'releases'],
   doubao_upgrade: ['豆包尚未完成更新，稍后可以再试。', '重试更新', 'retry'],
@@ -28,7 +16,7 @@ const actions = {
 };
 
 export function updateIssue(status) {
-  return Object.hasOwn(actions, status?.issue) ? status.issue : legacyIssues.get(status?.error) || 'local_problem';
+  return Object.hasOwn(actions, status?.issue) ? status.issue : 'local_problem';
 }
 
 export function updateFeedback(status, hasDestination) {
