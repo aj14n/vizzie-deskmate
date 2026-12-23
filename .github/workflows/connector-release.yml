@@ -30,6 +30,8 @@ jobs:
     outputs:
       commit: ${{ steps.source.outputs.commit }}
       checksums: ${{ steps.prepare.outputs.checksums }}
+      register: ${{ steps.source.outputs.register }}
+      postinstall: ${{ steps.source.outputs.postinstall }}
     env:
       RELEASE_TAG: ${{ inputs.tag }}
       TZ: UTC
@@ -46,6 +48,8 @@ jobs:
           commit=$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")
           [[ "$commit" =~ ^[0-9a-f]{40}$ && "$commit" == "$(git rev-parse HEAD)" ]] || exit 1
           printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
+          printf 'register=%s\n' "$(sha256sum scripts/setup/mac/register.cjs | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          printf 'postinstall=%s\n' "$(sha256sum scripts/setup/mac/postinstall | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.14.0
@@ -74,6 +78,8 @@ jobs:
       CHECKSUMS: ${{ needs.build.outputs.checksums }}
       MAC_PKG_SHA256: ${{ inputs.mac_pkg_sha256 }}
       MAC_TEAM_ID: ${{ vars.VIZZIE_MAC_TEAM_ID }}
+      REGISTER_SHA256: ${{ needs.build.outputs.register }}
+      POSTINSTALL_SHA256: ${{ needs.build.outputs.postinstall }}
       PUBLISH: ${{ inputs.publish }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -88,6 +94,7 @@ jobs:
         run: |
           version=${RELEASE_TAG#v}
           connector="vizzie-deskmate-doubao-$version.zip"
+          mac="vizzie-deskmate-first-use-$version-darwin-arm64.zip"
           pkg="vizzie-deskmate-$version-darwin-arm64.pkg"
           count=10
           if [[ -n "$MAC_PKG_SHA256" ]]; then
@@ -123,10 +130,29 @@ jobs:
             expanded="$RUNNER_TEMP/installer"
             pkgutil --expand-full "$pkg" "$expanded"
             component="$expanded/Setup.pkg"
-            codesign --verify --strict -R "anchor apple generic and certificate leaf[subject.OU] = \"$MAC_TEAM_ID\"" "$component/Payload/activate"
+            payload="$component/Payload"
+            # Only the distribution and its one component belong in this product.
+            product=("$expanded"/*)
+            scripts=("$component/Scripts"/*)
+            [[ ${#product[@]} -eq 2 && -f "$expanded/Distribution" ]] || exit 1
+            [[ ${#scripts[@]} -eq 1 && -f "$component/Scripts/postinstall" ]] || exit 1
+            special=$(find "$expanded" ! -type f ! -type d -print -quit)
+            [[ -z "$special" && -f "$payload/activate" && -f "$payload/register.cjs" ]] || exit 1
+            [[ "$(hash "$component/Scripts/postinstall")" == "$POSTINSTALL_SHA256" ]] || exit 1
+            [[ "$(hash "$payload/register.cjs")" == "$REGISTER_SHA256" ]] || exit 1
+            codesign --verify --strict -R "anchor apple generic and certificate leaf[subject.OU] = \"$MAC_TEAM_ID\"" "$payload/activate"
             [[ "$(xmllint --xpath 'string(/pkg-info/@version)' "$component/PackageInfo")" == "$version" ]] || exit 1
             jq -e --arg version "$version" --arg commit "$RELEASE_COMMIT" \
-              '. == {version: $version, commit: $commit}' "$component/Payload/release-source.json" >/dev/null
+              '. == {version: $version, commit: $commit}' "$payload/release-source.json" >/dev/null
+
+            # The rest must match the same build's complete first-use ZIP, including compiled code.
+            jq -e '.id == "YOUR_FIGMA_PLUGIN_ID" and (has("enablePrivatePluginApi") | not)' "$payload/public-doubao/manifest.json" >/dev/null
+            [[ -s "$payload/prepared/runtime.json" ]] || exit 1
+            reference="$RUNNER_TEMP/first-use"
+            ditto -x -k "$mac" "$reference"
+            mkdir "$RUNNER_TEMP/pkg-only"
+            mv "$payload/activate" "$payload/register.cjs" "$payload/release-source.json" "$RUNNER_TEMP/pkg-only/"
+            diff -qr "$reference" "$payload" >/dev/null || { echo 'Mac installer payload differs from first-use ZIP.' >&2; exit 1; }
           fi
           jq -e --arg version "$version" --arg commit "$RELEASE_COMMIT" \
             --arg sha256 "$(hash "$connector")" --argjson size "$(size "$connector")" '
@@ -134,7 +160,6 @@ jobs:
               and ($size > 0 and $size <= 16777216)
             ' vizzie-release.json >/dev/null
 
-          mac="vizzie-deskmate-first-use-$version-darwin-arm64.zip"
           windows="vizzie-deskmate-first-use-$version-win32-x64.zip"
           jq -e --arg version "$version" \
             --arg mac "$mac" --argjson macSize "$(size "$mac")" --arg macHash "$(hash "$mac")" \

@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { VERSION } from '../bridge/doubao-version.js';
 import { maxReleaseBytes, releaseFeed } from '../src/doubao-updates.js';
 import { connectorArchive, connectorArchiveName } from './package-doubao.mjs';
-import { figmaArtifactFiles, readPanel, writeArtifactDirectory } from './figma-prepare.mjs';
+import { assertPublicBuildEnvironment, assertPublicPanel, figmaArtifactFiles, readPanel, writeArtifactDirectory } from './figma-prepare.mjs';
 import { buildPreparedArchive } from './package-prepared.mjs';
 import { migrationResources } from './migration/resources.mjs';
 import { json, sha256, zipFiles } from './release-archive.mjs';
@@ -27,9 +27,9 @@ export function setupAssets(mac, windows) {
   return { ...files, 'vizzie-setup.json': json({ version: VERSION, platforms }) };
 }
 
-export async function releaseFiles(commit, prepare = buildPreparedArchive) {
+export async function releaseFiles(commit, panel, prepare = buildPreparedArchive) {
   if (!commitPattern.test(commit)) throw Error('构建提交必须是完整的 40 位小写 Git 哈希。');
-  const panel = await readPanel(path.join(root, 'public-doubao'));
+  assertPublicPanel(panel);
   const connector = await connectorArchive(panel);
   if (connector.length < 1 || connector.length > maxReleaseBytes) {
     throw Error('连接器 ZIP 超出插件允许的下载大小。');
@@ -74,6 +74,7 @@ function git(...args) {
 }
 
 async function main(tag) {
+  assertPublicBuildEnvironment();
   if (!tagPattern.test(tag) || tag !== 'v' + VERSION) throw Error('发布标签须为 v' + VERSION + '。');
   const commit = git('rev-parse', '--verify', '--end-of-options', `refs/tags/${tag}^{commit}`);
   if (git('rev-parse', 'HEAD') !== commit || git('status', '--porcelain', '--untracked-files=all')) {
@@ -83,7 +84,7 @@ async function main(tag) {
   execFileSync(process.execPath, [process.env.npm_execpath, 'run', 'check'], {
     cwd: root, stdio: 'inherit', env: { ...process.env, TZ: 'UTC' },
   });
-  const files = await releaseFiles(commit);
+  const files = await releaseFiles(commit, await readPanel(path.join(root, 'public-doubao')));
   const checksums = releaseChecksums(files, process.env.MAC_PKG_SHA256);
   const dist = path.join(root, 'dist-doubao');
   await fs.mkdir(dist, { recursive: true });

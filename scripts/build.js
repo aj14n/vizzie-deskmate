@@ -10,7 +10,8 @@ try {
     const { prepareDevBuild } = await import('./figma-dev.mjs');
     development = await prepareDevBuild(process.argv.slice(3));
   }
-  for (const config of buildConfigs({ development })) {
+  const outputDir = process.argv[2] === '--output' ? process.argv[3] : undefined;
+  for (const config of buildConfigs({ development, outputDir })) {
     const bundle = await rollup({
       ...config,
       onwarn(warning, warn) {

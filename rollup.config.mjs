@@ -14,8 +14,7 @@ import { releasesPage } from './src/doubao-updates.js';
 import { migrationPlugin } from './scripts/migration/resources.mjs';
 import { CONNECTOR_PORT, resolvePluginId, resolvePrivatePluginApi } from './src/doubao-plugin-config.js';
 
-export default function buildConfigs({ development } = {}) {
-  const outputDir = development?.staging ?? 'public-doubao';
+export default function buildConfigs({ development, outputDir = development?.staging ?? 'public-doubao' } = {}) {
   const pluginId = development?.pluginId ?? resolvePluginId();
   const enablePrivatePluginApi = !!development || resolvePrivatePluginApi();
   const installer = !development && process.env.VIZZIE_MAC_INSTALLER === '1'

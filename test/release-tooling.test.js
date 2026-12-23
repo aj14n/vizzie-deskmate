@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { checkPython } from '../scripts/check-python.mjs';
 import { releaseChecksums, releaseFiles } from '../scripts/prepare-release.mjs';
 import { sha256 } from '../scripts/release-archive.mjs';
+import { assertPublicBuildEnvironment, assertPublicPanel } from '../scripts/figma-prepare.mjs';
+import { DEFAULT_PLUGIN_ID } from '../src/doubao-plugin-config.js';
 import { VERSION } from '../bridge/doubao-version.js';
 
 test('probe Python 3 before running discovery once with the selected interpreter', () => {
@@ -37,8 +39,35 @@ test('only failed probes allow a fallback, including when the selected interpret
   }
 });
 
+function panel(manifest = { id: DEFAULT_PLUGIN_ID }) {
+  return {
+    'manifest.json': Buffer.from(JSON.stringify(manifest)),
+    'code.js': Buffer.from('canvas'),
+    'index.html': Buffer.from('panel'),
+  };
+}
+
+test('public builds reject inherited organization settings and the optional installer switch', () => {
+  assertPublicBuildEnvironment({});
+  for (const key of ['VIZZIE_PLUGIN_ID', 'VIZZIE_ENABLE_PRIVATE_PLUGIN_API', 'VIZZIE_MAC_INSTALLER']) {
+    assert.throws(() => assertPublicBuildEnvironment({ [key]: '1' }), new RegExp(key));
+  }
+});
+
+test('public releases reject private manifests and stale installer links even with a default manifest', async () => {
+  assertPublicPanel(panel());
+  for (const candidate of [
+    panel({ id: 'fixture-org' }),
+    panel({ id: DEFAULT_PLUGIN_ID, enablePrivatePluginApi: true }),
+    panel({ id: DEFAULT_PLUGIN_ID, enablePrivatePluginApi: false }),
+    ...['code.js', 'index.html'].map(file => ({ ...panel(), [file]: Buffer.from('fixture-darwin-arm64.pkg') })),
+  ]) {
+    await assert.rejects(releaseFiles('a'.repeat(40), candidate), /通用安装包/);
+  }
+});
+
 test('the ten prepared files supply the release checksums and only an explicit digest adds the signed installer', async () => {
-  const files = await releaseFiles('a'.repeat(40), platform => Buffer.from(platform));
+  const files = await releaseFiles('a'.repeat(40), panel(), platform => Buffer.from(platform));
   const base = releaseChecksums(files);
   assert.equal(Object.keys(base).length, 10);
   for (const [name, bytes] of Object.entries(files)) assert.equal(base[name], sha256(bytes));

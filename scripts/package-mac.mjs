@@ -3,12 +3,13 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { buildPreparedArchive } from './package-prepared.mjs';
-import { readPanel } from './figma-prepare.mjs';
+import { assertPublicBuildEnvironment, assertPublicPanel, readPanel } from './figma-prepare.mjs';
 import { VERSION } from '../bridge/doubao-version.js';
 
 if (process.platform !== 'darwin') throw Error('请在 Mac 上构建安装包。');
 const { VIZZIE_APP_SIGN: app, VIZZIE_INSTALLER_SIGN: installer } = process.env;
 if (!!app !== !!installer) throw Error('需要同时指定应用和安装包签名。');
+if (installer) assertPublicBuildEnvironment();
 const git = (...args) => execFileSync('git',args,{encoding:'utf8'}).trim();
 if (installer && git('status','--porcelain','--untracked-files=all')) throw Error('签名打包需要干净的工作树。');
 const commit = installer && git('rev-parse','HEAD');
@@ -20,8 +21,13 @@ const scratch = await fs.mkdtemp(path.join(os.tmpdir(),'vd-pkg-'));
 const root = path.join(scratch,'payload');
 const run = (command,...args) => execFileSync(command,args,{stdio:'inherit'});
 try {
+  // Never sign a pre-existing panel from the ignored build directory.
+  const panelDir = path.join(scratch,'panel');
+  run(process.execPath,'scripts/build.js','--output',panelDir);
+  const panel = await readPanel(panelDir);
+  if (installer) assertPublicPanel(panel);
   const zip = path.join(scratch,'prepared.zip');
-  await fs.writeFile(zip,await buildPreparedArchive('darwin-arm64',await readPanel(path.resolve('public-doubao'))));
+  await fs.writeFile(zip,await buildPreparedArchive('darwin-arm64',panel));
   run('ditto','-x','-k',zip,root);
   if (installer) {
     await fs.writeFile(path.join(root,'release-source.json'),JSON.stringify({version:VERSION,commit}));

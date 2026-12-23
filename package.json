@@ -15,7 +15,7 @@
     "figma:prepare": "node scripts/figma-prepare.mjs",
     "check": "npm run build && tsc --noEmit && npm test && node scripts/check-python.mjs",
     "test": "node --test test/*.test.js",
-    "package:mac": "npm run build && node scripts/package-mac.mjs",
+    "package:mac": "node scripts/package-mac.mjs",
     "package:prepared": "npm run build && node scripts/package-prepared.mjs",
     "package:connector": "npm run build && node scripts/package-doubao.mjs",
     "release:prepare": "node scripts/prepare-release.mjs"

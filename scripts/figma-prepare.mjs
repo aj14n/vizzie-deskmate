@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { resolvePluginId } from '../src/doubao-plugin-config.js';
+import { DEFAULT_PLUGIN_ID, resolvePluginId } from '../src/doubao-plugin-config.js';
 import { releaseFeed, setupFeed } from '../src/doubao-updates.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -32,6 +32,23 @@ async function readRegularFile(file, privateFile = false) {
 
 export function assertGenericPanel(panel) {
   if (panel['index.html'].includes('name="vizzie-development"')) throw Error('通用制品不能包含开发面板。');
+}
+
+// Organization builds also use readPanel. Apply these checks only at public release boundaries.
+export function assertPublicBuildEnvironment(env = process.env) {
+  for (const key of ['VIZZIE_PLUGIN_ID', 'VIZZIE_ENABLE_PRIVATE_PLUGIN_API', 'VIZZIE_MAC_INSTALLER']) {
+    if (env[key]) throw Error(`通用发布前请清除 ${key}。`);
+  }
+}
+
+export function assertPublicPanel(panel) {
+  const manifest = JSON.parse(panel['manifest.json']);
+  if (manifest.id !== DEFAULT_PLUGIN_ID || Object.hasOwn(manifest, 'enablePrivatePluginApi')) {
+    throw Error('通用安装包需要默认插件 ID 且不能包含私有 API 配置。');
+  }
+  if (panel['code.js'].includes('-darwin-arm64.pkg') || panel['index.html'].includes('-darwin-arm64.pkg')) {
+    throw Error('通用安装包不能包含 Mac 安装包下载入口。');
+  }
 }
 
 export async function readPanel(directory, onlineFeed = releaseFeed) {
