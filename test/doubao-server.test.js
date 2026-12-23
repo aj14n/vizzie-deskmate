@@ -1707,26 +1707,35 @@ test('native account verification rejects changed accounts and keeps probe diagn
     assert.deepEqual(team, { status: 'unavailable', packages: [], issue: 'account_unavailable', message: safeMessage });
   }
 
-  const peer = await canvasPeer(t, bridge);
-  const { id } = await createChat(request);
-  const route = `/chats/${id}`;
-  const input = { ...body(), skill: 'check' };
-  assert.equal((await request(route + '/turn', input, header)).status, 202);
-  await until(() => peer.messages.some(message => message.event?.kind === 'finished'));
-  const finished = peer.messages.find(message => message.event?.kind === 'finished').event;
-  assertRedacted(JSON.stringify(finished));
-  assert.equal(finished.data.state, 'failed');
-  assert.equal(finished.data.error, safeMessage);
-  const history = await (await request(route + '/events')).text();
-  assertRedacted(history);
-  assert.ok(history.includes(safeMessage));
-  assert.equal(fake.prompts.length, 0);
+  for (const body of [undefined,{}]) {
+    const blocked = await request('/chats',body);
+    assert.equal(blocked.status,409);
+    const response = await blocked.text();
+    assertRedacted(response);
+    assert.equal(JSON.parse(response).issue,'account_unavailable');
+  }
   assert.deepEqual(inspected, ['1234']);
   await fs.writeFile(accountFile, '1234');
   const recovered = await request('/refresh', {}, header);
   assert.equal(recovered.status, 200);
   assert.equal((await recovered.json()).team.status, 'ready');
   assert.deepEqual(inspected, ['1234', '1234']);
+
+  // The account can also become unavailable between submission and dispatch.
+  const peer = await canvasPeer(t, bridge);
+  const {id} = await createChat(request);
+  const route = '/chats/'+id;
+  await fs.writeFile(accountFile, diagnostic);
+  assert.equal((await request(route+'/turn',{...body(),skill:'check'},header)).status,202);
+  await until(() => peer.messages.some(message => message.type==='account_issue'));
+  assertRedacted(JSON.stringify(peer.messages));
+  assert.equal((await request(route+'/events')).status,409);
+  await fs.writeFile(accountFile,'1234');
+  assert.equal((await request('/capabilities',undefined,header)).status,200);
+  const history = await (await request(route+'/events')).text();
+  assertRedacted(history);
+  assert.ok(history.includes(safeMessage));
+  assert.equal(fake.prompts.length,0);
 });
 
 test('retries bind the selected skill to its package without disclosing the package in shared events', async t => {
@@ -2072,7 +2081,7 @@ test('bridge shutdown waits for a completed ACP turn to finish recording its res
 test('connector maintenance has a paired version-only endpoint independent from chats and canvas', async t => {
   const {request,url,b,root}=await fixture(t);
   assert.equal((await fetch(url+'/connector-update')).status,401);
-  assert.deepEqual(await (await request('/connector-update')).json(),{phase:'idle',updateProtocol:2,backgroundUpdate:true});
+  assert.deepEqual(await (await request('/connector-update')).json(),{phase:'idle',updateProtocol:2,canRepair:true,backgroundUpdate:true});
   assert.equal((await fetch(url+'/connector-update/open',{method:'POST',body:JSON.stringify({destination:'storage'})})).status,401);
   assert.equal((await request('/connector-update/open')).status,405);
   assert.equal((await request('/connector-update/open',{destination:'https://example.com/'})).status,400);

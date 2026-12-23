@@ -844,6 +844,24 @@ test('isolated OS service rolls back a wrong version, then accepts the retried u
   },service));
   await makeRelease(before,before.version);
   assert.equal((await activate(null,before)).health.version,before.version);
+  // The paired panel can generate this helper without contacting the service
+  // or the release host. A stopped OS job should only need its local files.
+  const { migrationResources } = await import('../scripts/migration/resources.mjs');
+  const kit = path.join(base,'helper');
+  for (const [name,contents] of Object.entries(migrationResources().migrationFiles)) {
+    const file = path.join(kit,name);
+    await fs.mkdir(path.dirname(file),{recursive:true});
+    await fs.writeFile(file,contents);
+  }
+  await fs.writeFile(path.join(kit,'target.json'),JSON.stringify({version:'latest',repair:{port}}));
+  await service('stop',opts);
+  assert.equal((await service('status',opts)).health,null);
+  const restored = await run(process.execPath,['scripts/migration/migrate.mjs'],{
+    cwd:kit,env:{...process.env,VIZZIE_INSTALL_ROOT:base},timeout:15000,
+  });
+  assert.match(restored.stdout,/连接已恢复/);
+  assert.equal((await service('status',opts)).health.version,before.version);
+  assert.equal(await fs.readFile(path.join(data,'pairing-token'),'utf8'),'fixture');
   await makeRelease(after,'0.0.0');
   const busy = path.join(data,'busy');
   await fs.writeFile(busy,'waiting_permission');

@@ -311,6 +311,9 @@ figma.ui.onmessage = async (message: any) => {
         config.chatId = await figma.clientStorage.getAsync(RECENT).catch(() => '') || '';
       }
       figma.ui.postMessage({ type: 'init', requestId: message.requestId, protocol:CANVAS_PROTOCOL,pagedReads:1,receiptLookup:1,config: config || {}, favorites: await figma.clientStorage.getAsync(FAVORITES).catch(() => []) || [], selection: await selection() });
+    } else if (message.type === 'read-pairing') {
+      const config = await figma.clientStorage.getAsync(DOUBAO_STORAGE);
+      figma.ui.postMessage({type:'pairing',generation:message.generation,token:config?.token});
     } else if (message.type === 'save-favorites') {
       if (!Array.isArray(message.names) || !message.names.every((name: unknown) => typeof name === 'string')) return;
       await figma.clientStorage.setAsync(FAVORITES, message.names);

@@ -36,11 +36,13 @@ function quickSetup(challenge, platform) {
   ].join('\n');
 }
 
+export const setupChallenge = setup => bytesToHex(sha256(setup.verifier));
+
 export function preparationInstruction({ team, setup, platform = globalThis.navigator?.platform }) {
   if (!validSetup(setup)) throw Error('准备指令已过期，请重新复制。');
   const config = team == null ? null : parseTeamConfig(team);
   if (team != null && !config) throw Error('团队准备信息无效，请重新打开插件。');
-  const challenge = bytesToHex(sha256(setup.verifier));
+  const challenge = setupChallenge(setup);
   if (config?.native && !DEV_SETUP) return quickSetup(challenge, platform);
   const args = ['--agent', '--setup-challenge', challenge, ...(config?.native ? ['--panel-config'] : config ? ['--skill-package', config.skillPackage] : []),
     ...(!config?.native && config?.minimumSkillVersion ? ['--skill-version', config.minimumSkillVersion] : [])];

@@ -5,7 +5,8 @@ const root = new URL('../../', import.meta.url);
 const read = file => readFileSync(new URL(file, root), 'utf8');
 export function migrationResources() {
   const migrationFiles = { 'package.json': '{"type":"module","private":true}' };
-  for (const file of ['scripts/migration/migrate.mjs', 'scripts/migration/dialogs.mjs', 'scripts/connector-install-client.mjs', 'bridge/doubao-release-download.js', 'bridge/doubao-update-proof.js', 'bridge/doubao-update-issues.js', 'src/doubao-update-links.js', 'src/doubao-update-help.js',
+  for (const file of ['scripts/migration/migrate.mjs', 'scripts/migration/dialogs.mjs', 'scripts/connector-install-client.mjs',
+    'scripts/doubao-activation.mjs', 'scripts/doubao-service.js', 'scripts/doubao-service-env.cjs', 'bridge/doubao-release-download.js', 'bridge/doubao-update-proof.js', 'bridge/doubao-update-issues.js', 'src/doubao-update-links.js', 'src/doubao-update-help.js',
     'bridge/doubao-update-login.js', 'bridge/doubao-command.js', 'bridge/doubao-update-desktop.js',
     'src/doubao-updates.js', 'LICENSE', 'NOTICE.md', 'THIRD_PARTY_NOTICES.md']) migrationFiles[file] = read(file);
   migrationFiles['node_modules/jszip/package.json'] = '{"main":"./index.cjs"}';

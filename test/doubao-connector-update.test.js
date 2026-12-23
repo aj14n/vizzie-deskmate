@@ -27,7 +27,7 @@ test('paired update is durable, version-only and single-flight across bridge ins
   const controller = () => connectorUpdater({...info, launch:(...args) => launches.push(args)});
   assert.throws(() => controller().start('0.2.14'));
   assert.throws(() => controller().start('https://example.org/install'));
-  assert.equal(controller().start('0.2.16', true).phase, 'waiting');
+  assert.equal(controller().start('0.2.16', {busy:true}).phase, 'waiting');
   assert.deepEqual(controller().start('0.2.16'), controller().status());
   assert.throws(() => controller().start('0.2.17'));
   assert.equal(launches.length, 1);
@@ -40,6 +40,20 @@ test('paired update is durable, version-only and single-flight across bridge ins
   assert.equal(controller().start('0.2.16').phase, 'preparing');
   assert.throws(() => recordUpdate(root, id, {phase:'done'}));
   assert.equal(launches.length, 2);
+});
+
+test('same-version repair is explicit, shares an active job and cannot hide a failed repair', async t => {
+  const info = await installation(t);
+  let jobs = 0;
+  const updater = connectorUpdater({...info,ready:()=>true,launch:()=>jobs++});
+  assert.throws(() => updater.start(info.current), {issue:'release_changed'});
+  const start = () => updater.start(info.current,{repair:true});
+  const attempt = start();
+  assert.deepEqual(start(),attempt);
+  assert.equal(jobs,1);
+  recordUpdate(info.root,attempt.attemptId,{phase:'failed',issue:'restored'});
+  assert.equal(updater.status().issue,'restored');
+  assert.throws(() => updater.start('0.1.0',{repair:true}), {issue:'release_changed'});
 });
 
 test('a missed OS launch becomes retryable, including after a service restart', async t => {
@@ -57,7 +71,7 @@ test('isolated worker reports busy, installs independently and completes only af
   const { runUpdate } = await import('../scripts/run-connector-update.mjs');
   const info = await installation(t), phases = [];
   const updater = connectorUpdater({...info, launch(){}});
-  updater.start('0.2.16', true);
+  updater.start('0.2.16', {busy:true});
   const id = readUpdate(info.root).id;
   const fakeService = http.createServer((req,res) => res.end(JSON.stringify({product:'vizzie-deskmate',version:'0.2.16',connected:true})));
   await new Promise(resolve => fakeService.listen(0, '127.0.0.1', resolve));
@@ -172,16 +186,16 @@ test('recovery binds a click to a single failure, counts real attempts and never
   const first = await fail(updater().start(version), 'access_denied');
   assert.equal(first.failureCount,1);
   const stale = {issue:'access_denied',attemptId:first.attemptId};
-  assert.deepEqual(updater().start(version,false,{...stale,issue:'doubao_login'}),first);
-  const second = await fail(updater().start(version,false,stale),'access_denied');
-  assert.deepEqual(updater().start(version,false,stale),second);
+  assert.deepEqual(updater().start(version,{recovery:{...stale,issue:'doubao_login'}}),first);
+  const second = await fail(updater().start(version,{recovery:stale}),'access_denied');
+  assert.deepEqual(updater().start(version,{recovery:stale}),second);
   assert.equal(second.failureCount,2);
   assert.equal(updater().status().failureCount,2);
   const third = await fail(updater().start(version),'network');
   assert.equal(third.failureCount,1);
   const fourth = await fail(updater().start(version),'doubao_login');
   assert.equal(fourth.failureCount,1);
-  const fifth = await fail(updater().start(version,false,{issue:fourth.issue,attemptId:fourth.attemptId}),'disk_full');
+  const fifth = await fail(updater().start(version,{recovery:{issue:fourth.issue,attemptId:fourth.attemptId}}),'disk_full');
   assert.equal(fifth.missingBytes,4321);
   assert.deepEqual(loginCalls,[info.installed.binary]);
   assert.deepEqual(downloadCalls, Array(5).fill(version));
@@ -283,7 +297,7 @@ test('automatic download ignores the former opt-out and starts once even during 
   const info = await installation(t), launch = t.mock.fn();
   await fs.writeFile(path.join(info.root, 'connector-preferences.json'), '{"autoUpdate":false}');
   const controller = () => connectorUpdater({ ...info, ready: () => true, launch });
-  const start = () => controller().start('0.2.16', true, undefined, true);
+  const start = () => controller().start('0.2.16', {busy:true,automatic:true});
   const first = start();
   assert.equal(first.phase, 'preparing');
   assert.deepEqual(start(), first);
@@ -297,7 +311,7 @@ test('automatic download ignores the former opt-out and starts once even during 
 test('a transient download failure can retry once, a newer release is independent', async t => {
   const info = await installation(t);
   const updater = connectorUpdater({ ...info, ready: () => true, launch() {} });
-  const start = (version = '0.2.16') => updater.start(version, false, undefined, true);
+  const start = (version = '0.2.16') => updater.start(version, {automatic:true});
   for (let n = 1; n <= 2; n++) {
     const job = start();
     assert.equal(job.phase, 'preparing');

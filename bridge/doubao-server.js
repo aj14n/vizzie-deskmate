@@ -264,7 +264,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
   let recentChatId, prewarmEpoch=0, standby;
   const instanceId=randomUUID();
   let starting = true, startupIssue;
-  const canAutoUpdate = () => port !== 4332 && (healthy || startupIssue === 'doubao_upgrade');
+  const canAutoUpdate = () => port !== 4332 && (healthy || !!startupIssue);
   const updater = connectorUpdater({root,ready:()=>healthy,canAutoUpdate});
   server.on('request', handleRequest);
   await new Promise((resolve,reject)=>{
@@ -280,7 +280,8 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
       try { return await run(); }
       catch (error) {
         if (!retryStartup || error.accountIssue === 'account_changed') throw error;
-        startupIssue = error.issue === 'doubao_upgrade' ? error.issue : undefined;
+        startupIssue = error.issue === 'doubao_upgrade' || error.code === 'ENOENT' && error.path === binary
+          ? 'doubao_upgrade' : undefined;
         await delay(wait);
         wait = Math.min(wait * 2, 30000);
       }
@@ -321,8 +322,9 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
     reload:async installed=>{ await checkAccount(); await invalidatePrewarm(); return reloadDiscovery(installed); },
   }) : null;
   const isManaged = name => !!knowledge && !nativeOnly() && name === knowledge.paths.name;
+  let accountIssue, accountCheck;
   function broadcast(chat,event) {
-    if (!event || !peers.size) return event;
+    if (!event || !peers.size || accountIssue) return event;
     // An open panel can see a background chat's terminal event without having its earlier events.
     const changesStatus = ['user','started','permission','question','state','finished','delivery','native_history','history_checked'].includes(event.kind) || (event.kind === 'canvas_finished' && event.data.reconciled === true);
     const packet = JSON.stringify({type:'event',chatId:chat.id,event,...(changesStatus ? {summary:store.summary(chat)} : {})});
@@ -647,8 +649,8 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
     try {
       if (!healthy) await recoverDiscovery(refresh);
       else if (refresh) await refreshDiscovery();
+      if (skillPackage || accountIssue) await checkAccount();
       if (skillPackage) {
-        await checkAccount();
         ({ team, managed } = await teamCatalog(skillPackage));
       }
     } catch (error) {
@@ -1186,16 +1188,27 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
     if(permissionOption)turn.chat.permissionMode=mode;
     turn.chat.model=modelId;turn.chat.effort=effort;
   }
-  async function checkAccount(signal) {
+  function checkAccount(signal) {
     if (identity) return;
-    const currentUser = await account(binary, false, signal).catch(() => {
-      void invalidatePrewarm();
-      throw Object.assign(Error('无法确认豆包当前登录身份。请在豆包工作中确认已登录后重试。'), { accountIssue: 'account_unavailable' });
-    });
-    if(currentUser!==userId){
-      void invalidatePrewarm();
-      throw Object.assign(Error('豆包账号已切换。请重启本机连接器，再重新打开插件。'), { accountIssue: 'account_changed' });
+    if (signal) return verifyAccount(signal);
+    return accountCheck ??= verifyAccount().finally(() => { accountCheck = undefined; });
+  }
+  async function verifyAccount(signal) {
+    const current = await account(binary, false, signal).catch(() => undefined);
+    signal?.throwIfAborted();
+    if (current === userId) {
+      accountIssue = undefined;
+      return;
     }
+    const issue = current ? 'account_changed' : 'account_unavailable';
+    if (accountIssue !== issue) {
+      accountIssue = issue;
+      void invalidatePrewarm();
+      const notice = JSON.stringify({type:'account_issue',issue});
+      for (const peer of peers) if (peer.authenticated && peer.readyState===1) peer.send(notice);
+    }
+    throw Object.assign(Error(current ? '豆包账号已切换。请重启本机连接器，再重新打开插件。'
+      : '无法确认豆包当前登录身份。请在豆包工作中确认已登录后重试。'), {accountIssue:issue});
   }
   async function resolveTurnSkill(skillPackage, body) {
     const { team: discovered, managed } = await teamCatalog(skillPackage);
@@ -1572,16 +1585,17 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
       }
       if(url.pathname==='/connector-update'){
         try {
-          const receipt = status => ({ ...status, updateProtocol: 2, backgroundUpdate: canAutoUpdate(),
+          const receipt = status => ({ ...status, updateProtocol: 2, canRepair: true, backgroundUpdate: canAutoUpdate(),
             ...(starting && { installed: { version: VERSION, releaseManifestProtocol: 1 }, startupIssue }) });
           if(req.method==='GET')return send(200,receipt(updater.status()));
           if(req.method!=='POST')return send(405,{error:'此操作不可用。'});
-          if(!body || typeof body.version!=='string' || Object.keys(body).some(k=>k!=='version'&&k!=='recovery'&&k!=='automatic') ||
+          if(!body || typeof body.version!=='string' || Object.keys(body).some(k=>k!=='version'&&k!=='recovery'&&k!=='automatic'&&k!=='repair') ||
+             (Object.hasOwn(body,'repair') && (body.repair !== true || body.version !== VERSION || (body.automatic && !startupIssue))) ||
              (Object.hasOwn(body,'automatic')&&(body.automatic!==true||port===4332||body.recovery)) ||
              (Object.hasOwn(body,'recovery')&&!validRecovery(body.recovery))) return send(400,{error:'更新请求无效。'});
           const busy = closing || maintenanceUntil > Date.now() ||
             (!starting && (!!teamSync || hasActiveChats() || knowledge?.switching()));
-          return send(202, receipt(updater.start(body.version, busy, body.recovery, body.automatic)));
+          return send(202, receipt(updater.start(body.version, {...body, busy})));
         } catch(error) {
           const {issue,userMessage,missingBytes}=publicUpdateFailure(error);
           return send(409,{phase:'failed',issue,error:userMessage,...(missingBytes?{missingBytes}:{}),updateProtocol:2});
@@ -1604,6 +1618,9 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
         return send(200,{maintenance:true,expiresAt:maintenanceUntil,instanceId, idleChecked:body.update === true});
       }
       if(req.method==='POST'&&url.pathname==='/refresh')return send(200,await capabilities(skillPackage,true));
+      if (accountIssue && (url.pathname === '/chats' || url.pathname.startsWith('/chats/') && !url.pathname.endsWith('/cancel'))) {
+        return send(409,{issue:accountIssue,error:accountIssue === 'account_changed' ? '豆包账号已切换。' : '正在确认豆包账号。'});
+      }
       if(req.method==='GET'&&url.pathname==='/chats')return send(200,store.list());
       if(req.method==='POST'&&url.pathname==='/chats'){
         const options = nativePermissionOption()?.options || [];

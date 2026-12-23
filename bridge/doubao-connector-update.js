@@ -126,7 +126,7 @@ export function connectorUpdater({ root, release = packageRoot, current = VERSIO
     const receipt = {...(version ? {version} : {}), ...(validRequest(id) ? {attemptId:id} : {})};
     const stale = interrupted(state);
     if (phase !== 'failed' && !stale) return {phase,...receipt};
-    if (committed(version)) return {phase:'done',...receipt};
+    if (!state.repair && committed(version)) return {phase:'done',...receipt};
     const issue = stale ? 'interrupted' : isUpdateIssue(state.issue) ? state.issue : oldIssues.get(state.error) || 'local_problem';
     const {userMessage,missingBytes} = updateFailure(issue,state.missingBytes);
     const prev = state.previousFailure;
@@ -134,7 +134,7 @@ export function connectorUpdater({ root, release = packageRoot, current = VERSIO
       ? Math.min(prev.count+1,Number.MAX_SAFE_INTEGER) : 1;
     return {phase:'failed',...receipt,issue,error:userMessage,failureCount,...(missingBytes ? {missingBytes} : {})};
   }
-  function start(version, busy = false, recovery, automatic = false) {
+  function start(version, {busy, recovery, automatic, repair} = {}) {
     const previous = status();
     if (automatic && (!canAutoUpdate() || recovery ||
         (previous.phase === 'failed' && previous.version === version && !retryableConnectorFailure(previous)))) return previous;
@@ -144,8 +144,8 @@ export function connectorUpdater({ root, release = packageRoot, current = VERSIO
       if (previous.version !== version) throw Error('已有更新正在进行。');
       return previous;
     }
-    if (version === current && previous.version === current && previous.phase === 'done') return previous;
-    if (!hasNewerRelease(current, version)) throw updateFailure('release_changed');
+    if (!repair && version === current && previous.version === current && previous.phase === 'done') return previous;
+    if (repair ? version !== current : !hasNewerRelease(current, version)) throw updateFailure('release_changed');
     try {
       const installed = installedRecord();
       if (fs.realpathSync(installed.release) !== directory || fs.realpathSync(installed.data) !== fs.realpathSync(root)) throw Error();
@@ -154,7 +154,7 @@ export function connectorUpdater({ root, release = packageRoot, current = VERSIO
     const old = currentRequest(root);
     const previousFailure = previous.phase === 'failed' && previous.version === version
       ? {issue:previous.issue,count:previous.failureCount} : null;
-    writeState(stateFile(root), { id, version, phase: busy && !automatic ? 'waiting' : 'preparing',
+    writeState(stateFile(root), { id, version, ...(repair && {repair:true}), phase: busy && !automatic ? 'waiting' : 'preparing',
       ...(previousFailure ? {previousFailure} : {}), ...(recovery ? {recovery} : {}) });
     if (validRequest(old.id)) fs.rmSync(progressFile(root, old.id), {force:true});
     try { launch(root, process.execPath, [path.join(directory, 'scripts', 'run-connector-update.mjs'), base, root, id]); }

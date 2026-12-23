@@ -8,7 +8,9 @@ import { prepareConnectorRelease, prepareLocalConnectorRelease } from '../../bri
 import { publicUpdateFailure, updateFailure } from '../../bridge/doubao-update-issues.js';
 import { loginForUpdate } from '../../bridge/doubao-update-login.js';
 import { installVerifiedRelease, verifiedInstallation } from '../connector-install-client.mjs';
-import { chooseArchive, offerRepair, recoveryAction } from './dialogs.mjs';
+import { ownsService } from '../doubao-activation.mjs';
+import { portOpen, service as manageService, withServiceLock } from '../doubao-service.js';
+import { ask, chooseArchive, offerRepair, recoveryAction } from './dialogs.mjs';
 
 const helper = fileURLToPath(new URL('../../', import.meta.url));
 const config = JSON.parse(await fs.readFile(path.join(helper, 'target.json'), 'utf8'));
@@ -16,10 +18,54 @@ const base = process.env.VIZZIE_INSTALL_ROOT || (process.platform === 'darwin'
   ? path.join(os.homedir(), 'Library', 'Application Support', 'Vizzie Deskmate')
   : path.join(process.env.LOCALAPPDATA || os.homedir(), 'Vizzie Deskmate'));
 
+// A missing OS job can be restored without the network. Never restart a
+// listener that came back while the user was opening the helper.
+async function restoreService(installed) {
+  const {data:root,port,label,binary,release,version} = installed;
+  if (await portOpen(port)) return;
+  await withServiceLock(port, async maintenanceGuard => {
+    const current = JSON.parse(await fs.readFile(path.join(base,'installation.json'),'utf8'));
+    if (current.release !== release || await portOpen(port)) return;
+    const registration = await fs.readFile(path.join(root,'service-installation.json'),'utf8').then(JSON.parse).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (registration && !await ownsService(installed,registration)) throw updateFailure('repair');
+    await Promise.all([path.join(release,'bridge','doubao-server.js'), binary].map(file => fs.access(file)));
+    await manageService('install', {root,port,label,binary,releaseDirectory:release,expectedVersion:version,maintenanceGuard});
+  });
+}
+
 async function migrate() {
   let installed;
   try { installed = JSON.parse(await fs.readFile(path.join(base, 'installation.json'), 'utf8')); }
   catch { throw updateFailure('repair'); }
+  if (config.approval) {
+    // Only the local helper sees the pairing token. The download contains
+    // the public challenge, never the verifier kept by the requesting panel.
+    const {challenge, expiresAt, port} = config.approval;
+    if (!/^[a-f0-9]{64}$/.test(challenge) || port !== installed.port || !Number.isInteger(port) ||
+        !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now()) throw Error('请重新发起授权。');
+    if (ask('仅当你刚刚在 Figma 中点击了「重新授权」时，才允许设计同桌连接本机豆包并访问对话。','允许连接','取消') !== '允许连接') return;
+    if (Date.now() >= expiresAt) throw Error('请重新发起授权。');
+    const token = (await fs.readFile(path.join(installed.data, 'pairing-token'), 'utf8')).trim();
+    const response = await fetch('http://127.0.0.1:' + port + '/setup/approve', {
+      method:'POST', redirect:'error', signal:AbortSignal.timeout(5000),
+      headers:{ Authorization:'Bearer ' + token, 'Content-Type':'application/json' },
+      body:JSON.stringify({challenge}),
+    });
+    if (!response.ok || !(await response.json()).approved) throw Error('连接授权未完成。');
+    console.log('已允许连接，请返回设计同桌。');
+    return;
+  }
+  if (config.repair) {
+    if (config.repair.port !== installed.port) throw updateFailure('repair');
+    try {
+      await restoreService(installed);
+      await verifiedInstallation(base, installed.data, installed.version);
+      console.log('连接已恢复，请返回设计同桌。');
+      return;
+    } catch { /* Reinstall the verified release below. */ }
+  }
   // The legacy connector cannot supply a version without contacting the REST API.
   if (config.version === 'latest') {
     const { connector } = await fetchConnectorCatalog();
@@ -77,6 +123,11 @@ async function migrate() {
 }
 
 migrate().catch(async error => {
+  if (config.approval) {
+    console.error('请返回设计同桌，重新发起授权。');
+    process.exitCode = 1;
+    return;
+  }
   const problem = publicUpdateFailure(error);
   console.error(problem.userMessage);
   await offerRepair({targetVersion:config.version,issue:problem.issue});

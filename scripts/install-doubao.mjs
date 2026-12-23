@@ -174,7 +174,7 @@ async function main() {
     return;
   }
   const setupRepair = setup && previous !== null;
-  const repair = action === 'repair' || setupRepair;
+
   const pending=await fs.readFile(path.join(base,'pending-installation.json'),'utf8').then(JSON.parse).catch(()=>null);
   const data = setupRepair ? previous.data : process.env.VIZZIE_DOUBAO_DATA || previous?.data || pending?.data || path.join(base, 'data');
   const port = setupRepair ? previous.port : Number(process.env.VIZZIE_DOUBAO_PORT || previous?.port || pending?.port || 4322);
@@ -204,6 +204,9 @@ async function main() {
   // Only a completely prepared recorded release may be reused read-only.
   const digest=createHash('sha256').update(JSON.stringify(release.files)).digest('hex').slice(0,12),prefix=release.version+'-'+digest;
   let reusable;
+  // A verified same-version repair must rebuild dependencies even if the old
+  // directory still has its ready marker. It uses the normal idle lease.
+  const repair = action === 'repair' || setupRepair || (waitForTasks && previous?.version === release.version);
   const candidates = repair ? (setupRepair ? [pending] : []) : [previous, pending];
   for (const candidate of candidates) {
     if(!candidate?.release)continue;const name=path.basename(candidate.release);
@@ -245,7 +248,7 @@ async function main() {
   const mac = process.platform === 'darwin';
   let version = mac && binary && cliVersion(binary);
   let upgradeCli;
-  if (!binary || hasNewerRelease(version, macCliBaseline)) {
+  if (!binary || hasNewerRelease(version, macCliBaseline) || (mac && repair && !version)) {
     const cliRoot = path.join(destination, 'scripts', 'agent-runtime');
     const scripts = path.join(cliRoot, 'node_modules/@bytedance/doubao-cli/scripts');
     if (!reusable) npm(['ci', '--omit=dev', '--ignore-scripts'], cliRoot);

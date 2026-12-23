@@ -9,7 +9,7 @@ import { readUpdateInteractions } from '../src/doubao-update-interactions.js';
 import { hasUpdateDestination } from '../src/doubao-update-help.js';
 import { panelSkills } from '../src/v7-catalog.js';
 import { applySkillMinimum, readTeamConfig } from '../src/doubao-team-config.js';
-import { createSetup, validSetup } from '../src/doubao-onboarding.js';
+import { createSetup, setupChallenge, validSetup } from '../src/doubao-onboarding.js';
 import { MAX_ASSET_BYTES, MAX_INPUT_BYTES } from '../bridge/doubao-operation-contract.js';
 import * as session from '../src/doubao-session.js';
 import { doubaoReplies } from '../bridge/doubao-reply.js';
@@ -63,7 +63,7 @@ function view(overrides = {}) {
   Object.assign(context, {
     MAX_ASSET_BYTES, MAX_INPUT_BYTES, doubaoReplies, panelSkills, ...session, sessions,
     updateFeedback, updateIssue, hasUpdateDestination, retryableConnectorFailure, hasNewerRelease,
-    parseConnectorCatalog, applySkillMinimum, validSetup, AbortSignal, AbortController, setTimeout, clearTimeout,
+    parseConnectorCatalog, applySkillMinimum, createSetup, setupChallenge, validSetup, AbortSignal, AbortController, setTimeout, clearTimeout,
     window: new EventTarget(), WebSocket: { OPEN: 1 }, token: 'local', executorProtocol: 4,
     connection: 'online', synchronization: 'synced', minimized: true, chatId: 'A',
     model: 'sol', capabilities: liveCapabilities(),
@@ -1637,17 +1637,13 @@ test('an explicit disconnect is blocked by other work and can be cancelled witho
   const { context: panel } = view({ chats: [row('B', 1, 'running')] });
   panel.draft.prompt = '';
   panel.sessions.B.draft.attachments.push({ id: 'file', data: 'content' });
-  panel.disconnect();
-  assert.equal(panel.confirmDiscard, false);
+  panel.disconnect(true);
   assert.equal(panel.token, 'local');
   panel.chats = [row('B',2,'done')];
   panel.disconnect();
-  assert.equal(panel.confirmDiscard, true);
   assert.equal(panel.sessions.B.draft.attachments[0].data, 'content');
-  panel.confirmDiscard = false;
-  panel.disconnect();
   assert.equal(panel.token, 'local');
-  panel.disconnect();
+  panel.disconnect(true);
   assert.equal(panel.token, '');
   assert.equal(panel.sessions.B, undefined);
 });
@@ -1888,23 +1884,39 @@ test('an attachment read owns the blank chat and delivers late errors only to it
   assert.equal(panel.error,'');
 });
 
-test('an explicit disconnect ignores DOM events, honours explicit confirmation, and allows expired auth reset while busy', () => {
-  const { context: panel } = view({ chats: [row('B', 2, 'done')] });
-  panel.draft.prompt = '';
-  panel.sessions.B.draft.attachments.push({ id: 'file', data: 'content' });
-  panel.disconnect({});
-  assert.equal(panel.confirmDiscard, true);
-  assert.equal(panel.token, 'local');
-  panel.confirmDiscard = false;
+test('reauthorization keeps drafts when another chat is busy and restores only owned chats', async () => {
+  let approval;
+  const {context:panel} = view({chats:[row('B',1,'running')],linkIssue:'authorization',
+    connection:'offline',cachePairing:'local',downloadMigrationHelper:async (_,options)=>{
+      approval = options.approval;
+      return 'helper';
+    }});
   panel.disconnect(true);
-  assert.equal(panel.token, '');
-  assert.equal(panel.sessions.B, undefined);
+  assert.equal(panel.token,'local');
+  await panel.reauthorize();
+  assert.equal(approval.challenge,setupChallenge(panel.setup));
+  assert.ok(!JSON.stringify(approval).includes(panel.setup.verifier));
+  panel.setup = undefined;
+  assert.equal(panel.draft.prompt,'task');
+  await panel.reauthorize();
+  panel.api = async route => route === '/chats' ? [row('A',0,'idle')] : {phase:'idle'};
+  panel.connect = async () => panel.refreshHistory();
+  await panel.pair('new');
+  assert.equal(panel.draft.prompt,'task');
+  assert.equal(panel.sessions.B,undefined);
+});
 
-  const expired = view({ chats: [row('B', 1, 'running')], linkIssue: 'authorization' }).context;
-  expired.draft.prompt = '';
-  expired.disconnect(true);
-  assert.equal(expired.token, '');
-  assert.equal(expired.linkIssue, '');
+test('a pending account check blocks late history replies until the user is verified', async () => {
+  let finish;
+  const {context:panel} = view({api:()=>new Promise(resolve=>finish=resolve)});
+  const opening = panel.openChat('B');
+  panel.connectionFailure({issue:'account_unavailable'});
+  finish({events:[]});
+  assert.equal(await opening,false);
+  panel.api = () => assert.fail('history request before verifying the account');
+  assert.equal(await panel.openChat('B'),false);
+  assert.equal(panel.draft.prompt,'task');
+  assert.equal(panel.chatId,'A');
 });
 
 test('a paired panel bounds a stalled socket handshake and retries without dropping the draft', async () => {
