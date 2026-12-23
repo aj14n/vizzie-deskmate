@@ -234,6 +234,7 @@ test('a pending or unconfirmed send never overwrites a newer turn or replays it'
 }, session));
 
 test('the built panel stops both waiting turns and ignores a late response', t => runPanel(t, async ({ $, tick, check, a, emit, posts }) => {
+  check(innerWidth === 400 && innerHeight === 680, 'expected default panel size');
   const stop = () => $('#stop-btn');
   for (const [id, kind, data] of [
     ['turn-a', 'permission', { id: 'read', tool: { title: 'Read' }, options: [{ kind: 'allow_once', optionId: 'once' }] }],
@@ -270,7 +271,7 @@ test('the built panel stops both waiting turns and ignores a late response', t =
   await tick();
   if (stop()?.disabled !== false) throw Error('second stop did not settle');
   check(posts.length === 2 && posts.every(c => c.path === '/chats/A/cancel'), 'duplicate or misrouted stop');
-}, session));
+}, session, 400));
 
 test('a paired panel upgrades in place and resumes the saved conversation without sending', t => runPanel(t, async ({ $, tick, native, check }) => {
   const chat = { id:'saved', title:'原来的对话', state:'idle', seq:0, events:[], model:'model' };
@@ -338,7 +339,7 @@ async function recoveryFixture({ $, tick, native, check }) {
   const connector = { version, size:1000, sha256:'a'.repeat(64), commit:'b'.repeat(40),
     url:'https://github.com/aj14n/vizzie-deskmate/releases/download/v0.2.26/vizzie-deskmate-doubao-0.2.26.zip' };
   const s = { protocol:6, updateProtocol:2, manifest:1, account:'A', phase:'idle', reads:0, posts:[], turns:[], sockets:[] };
-  const receipt = () => Response.json({ phase:s.phase, ...(s.phase !== 'idle' && { version: s.targetVersion || version }), updateProtocol:s.updateProtocol, backgroundUpdate:true });
+  const receipt = () => Response.json({ phase:s.phase, issue:s.issue, failureCount:s.failures, ...(s.phase !== 'idle' && { version: s.targetVersion || version }), updateProtocol:s.updateProtocol, backgroundUpdate:true });
   window.postMessage = ({ pluginMessage:m }) => {
     if (m?.type === 'init') native({ ...m, protocol:6, config:{ token:'paired', chatId:chat.id } });
     if (m?.type === 'snapshot') native({ ...m, selection:{ fileKey:'doc', pageId:'page' } });
@@ -388,7 +389,8 @@ async function recoveryFixture({ $, tick, native, check }) {
         connected: true,
         releaseManifestProtocol: s.manifest,
         canvas: { protocol: s.protocol },
-        models: [{ id: 'm' }],
+        models: [{ id: 'm', name:s.modelName }],
+        accountSkillProtocol: 1, skills:s.skills,
       });
     }
     if (route.startsWith('/chats') && s.account === 'changed') {
@@ -427,7 +429,12 @@ async function recoveryFixture({ $, tick, native, check }) {
 
 test('wake, network recovery and a lost update receipt submit one upgrade, keep draft and attachments, and isolate account switches', t => runPanel(t, async ({ $, tick, check, s, chat, ready, wake, draft }) => {
   s.loseReply = true;
+  s.modelName = 'Doubao Seed 2.0 Pro';
+  s.skills = [{ name:'poster', key:'plugin:poster', scope:'plugin', available:true, verified:true }];
   await ready(0);
+  const label = $('#run-model-label');
+  check(innerWidth === 320 && innerHeight === 680 && $('#composer-skill-btn'), 'expected narrow skill toolbar');
+  check(label.scrollWidth <= label.clientWidth + 1, 'clipped model name');
   await draft();
   check(s.posts.length === 0, 'early update before protocol downgrade');
   const views = [];
@@ -442,6 +449,8 @@ test('wake, network recovery and a lost update receipt submit one upgrade, keep 
     s.phase = phase;
     wake();
     await tick(2200);
+    check(!$('.vd-welcome').checkVisibility() && $('#draft-attachments').checkVisibility(), 'suggestions displaced recovery');
+    check(!$('#run-settings-btn').checkVisibility(), 'empty model picker during recovery');
     check($('.vd-upgrade').textContent.includes(phase === 'waiting' ? '任务结束' : '安装更新'), 'lost receipt was not reconciled');
   }
   s.offline = true;
@@ -455,6 +464,7 @@ test('wake, network recovery and a lost update receipt submit one upgrade, keep 
   watch.disconnect();
   check(!views.length && !$('.vd-upgrade') && $('#conv-title').textContent === chat.title && !$('#send-btn').disabled, 'chat not restored');
   check($('[role=textbox]').textContent.includes('草稿内容') && $('.vd-draft-chip-name')?.textContent === 'brief.txt', 'lost draft or attachment across upgrade');
+  check($('.vd-welcome').checkVisibility() && $('#run-settings-btn').checkVisibility() && $('#composer-skill-btn'), 'toolbar not restored');
   const reads = s.reads;
   await tick(4500);
   check(s.reads === reads, 'polling after recovery');
@@ -477,7 +487,7 @@ test('wake, network recovery and a lost update receipt submit one upgrade, keep 
   await tick(150);
   check($('#conv-title')?.textContent === chat.title && !$('#draft-attachments') && !document.body.innerText.includes('旧账号')
     && !document.body.innerText.includes('草稿内容') && !s.turns.length, 'A overwrote B');
-}, recoveryFixture));
+}, recoveryFixture, 320));
 
 test('a late idle receipt from a prior socket cannot enable sending while installing', t => runPanel(t, async ({ $, tick, check, s, ready, wake, draft }) => {
   await ready(0);
@@ -627,11 +637,13 @@ test('protocol 5 offers retry after update status returns HTTP 404', t => runPan
   await tick(48000);
   const retry = Array.from(document.querySelectorAll('.vd-service button')).find(b => b.textContent.includes('重新检查'));
   check(!s.posts.length && retry && !retry.disabled, 'missing retry after ' + s.reads + ' reads');
+  const box = retry.getBoundingClientRect();
+  check(retry.contains(document.elementFromPoint(box.x + box.width/2, box.y + box.height/2)), 'retry is obscured');
   s.statusError = 0;
   retry.click();
   await tick(600);
   check(s.posts.length === 1 && s.posts[0].automatic, 'update posts=' + s.posts.length);
-}, recoveryFixture));
+}, recoveryFixture, 320));
 
 test('wake reads share one request and a new socket invalidates a late manual refresh', t => runPanel(t, async ({ $, s, tick, check, ready, wake, draft }) => {
   await ready(0);

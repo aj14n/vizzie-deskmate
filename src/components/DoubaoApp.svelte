@@ -260,6 +260,7 @@
     ? replies.find(reply => reply.requestId === draft.retry?.requestId && reply.outcome?.reply === 'not_sent')
     : undefined);
   const welcome = $derived(!messages.length && !busy);
+  const recoveryHome = $derived(coldRecovery || (inlineRecovery && welcome));
   const processing = $derived(busy && state !== 'waiting_permission' && state !== 'waiting_input');
   const miniState = $derived(upgradingToConnect ? 'running' : !connected ? (token ? 'interrupted' : 'idle') : state.startsWith('waiting_') ? state
     : waitingElsewhere[0]?.state ?? (anyBusy ? 'running' : state));
@@ -2236,7 +2237,7 @@
         {#if renaming && renaming === chatId && !drawer}
           {@render titleInput(chatId,chatTitle,true)}
         {:else}
-          <button type="button" id="conv-title" class="vd-conv-title" title="双击重命名对话" ondblclick={() => !welcome && editTitle(chatId)}>{chatTitle}</button>
+          <button type="button" id="conv-title" class="vd-conv-title" title={welcome ? chatTitle : chatTitle + ' · 双击重命名对话'} ondblclick={() => !welcome && editTitle(chatId)}>{chatTitle}</button>
         {/if}
       </div>
       <button id="btn-new-chat" type="button" class="vd-new-chat" title="新对话" aria-label="新对话"
@@ -2271,14 +2272,14 @@
   {/if}
   <div id="view-chat" class="vd-body" class:vd-hidden={view !== 'chat'} inert={drawer}>
     {#if view === 'chat' && inlineRecovery}
-      <section class="vd-upgrade vd-scroll" class:is-empty={!draft} aria-label={upgradeRequired ? '更新设计同桌' : '恢复连接'}>
-        {#if !draft}
+      <section class="vd-upgrade vd-scroll" class:is-empty={recoveryHome} aria-label={upgradeRequired ? '更新设计同桌' : '恢复连接'}>
+        {#if recoveryHome}
           <div class="flight"><canvas width="800" height="288" aria-hidden="true" bind:this={recoveryCanvas}></canvas></div>
         {/if}
         {@render recovery()}
       </section>
     {/if}
-    <div id="messages-area" class="vd-messages vd-scroll" class:vd-hidden={coldRecovery} role="log" aria-label="对话" bind:this={messagesElement} onscroll={trackScroll}>
+    <div id="messages-area" class="vd-messages vd-scroll" class:vd-hidden={recoveryHome} role="log" aria-label="对话" bind:this={messagesElement} onscroll={trackScroll}>
       <DoubaoWelcome visible={welcome} bind:canvas={welcomeCanvas} {skills} {skill} selectedKey={draft?.skillKey || ''} {accountScope} {favorites} {favorite} {choose} preview={previewSkill} {expand}
         showSkills={hasSkills} suggest={(text: string) => promptInput?.suggest(text)} disabled={!draft || sending} />
       {#if !welcome}
@@ -2346,7 +2347,7 @@
               {@html icon('skill')}<span>技能</span><span class="vd-kbd-hint">/</span>
             </button>
           {/if}
-          <button id="run-settings-btn" type="button" class="vd-model-btn" title={modelTitle} aria-label={permissionMode === 'always_allow' ? '运行设置，本对话全部允许' : '运行设置'}
+          <button id="run-settings-btn" type="button" class="vd-model-btn" class:vd-hidden={inlineRecovery && !capabilities} title={modelTitle} aria-label={permissionMode === 'always_allow' ? '运行设置，本对话全部允许' : '运行设置'}
             class:is-active={popover==='run'} aria-expanded={popover==='run'} bind:this={runButton} onclick={() => togglePopover('run')}>
             <span class="vd-model-orb" aria-hidden="true"></span>
             <span id="run-model-label" class="vd-model-label">{permissionMode === 'always_allow' ? '全部允许 · ' + (selectedModel?.name || model) : modelTitle}</span>{@html icon('model-chev')}
