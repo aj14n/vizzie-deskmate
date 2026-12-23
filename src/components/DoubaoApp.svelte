@@ -110,6 +110,7 @@
   let connectorUpdate = $state<UpdateStatus>({ phase: 'idle' });
   let updater = $state<'unknown' | 'available'>('unknown');
   let submittingUpdate = $state(false), awaitingUpdateReceipt = $state(false), updateNotice = $state('');
+  let updateStatusStale = $state(false);
   let migrationHint = $state(''), migrationTarget = $state(''), downloadingHelper = $state(false);
   let statusUnavailableSince = 0, recoveryNeeded = $state(false);
   let repairFor = $state.raw<RecoveryScope | undefined>(), copiedFor: RecoveryScope | undefined;
@@ -140,6 +141,7 @@
     updater,
     submittingUpdate,
     awaitingUpdateReceipt,
+    updateStatusStale,
     updateNotice,
     connectorProtocol,
     connectorAhead,
@@ -159,6 +161,7 @@
   const updating = $derived(recoveryState.updating);
   const targetReached = $derived(recoveryState.targetReached);
   const verifyingUpdate = $derived(recoveryState.verifyingUpdate);
+  const verifyingStatus = $derived(recoveryState.verifyingStatus);
   const updateIncomplete = $derived(recoveryState.updateIncomplete);
   const connectorOffline = $derived(recoveryState.connectorOffline);
   const unknownProtocol = $derived(recoveryState.unknownProtocol);
@@ -405,9 +408,10 @@
     if (e?.issue !== 'account_changed') return false;
     closeSocket();
     clearChats();
-    if (connectorUpdate.phase === 'done' && targetReached) {
-      connectorUpdate = { ...connectorUpdate, phase: 'idle' };
-    }
+    ++updateRevision;
+    submittingUpdate = awaitingUpdateReceipt = false;
+    connectorUpdate = { phase: 'idle' };
+    updateStatusStale = true;
     statusUnavailableSince = 0;
     recoveryNeeded = false;
     ++viewGeneration;
@@ -693,6 +697,7 @@
       // A receipt from the previous pairing must not hide reauthorization.
       ++updateRevision;
       resetUpdateRead();
+      updateStatusStale = true;
       submittingUpdate = awaitingUpdateReceipt = false;
       connectorUpdate = { phase: 'idle' };
       linkIssue = 'authorization';
@@ -788,6 +793,7 @@
       socket = null;
       ++socketGeneration;
       resetUpdateRead();
+      updateStatusStale = true;
       ws.close();
       synchronization = 'syncing';
       connection = 'reconnecting';
@@ -947,11 +953,13 @@
         if (!connected && status?.installed?.version) recordInstalled(status.installed);
         if (status?.updateProtocol !== 2) {
           updater = 'unknown';
+          updateStatusStale = false;
           if (updating || verifyingUpdate || connectorOffline || upgradeRequired) noteUpdateDelay();
           return false;
         }
         const next = decodeUpdate(status);
         updater = 'available';
+        updateStatusStale = false;
         const changed = connectorUpdate.phase !== next.phase || connectorUpdate.version !== next.version
           || connectorUpdate.attemptId !== next.attemptId;
         connectorUpdate = next;
@@ -973,14 +981,16 @@
       } catch (e: any) {
         if (!current()) return;
         if (e?.status === 409 && typeof e.issue === 'string') {
+          updateStatusStale = false;
           setLocalIssue(updateIssue(e), repairFor?.version, { receiptError: true, missingBytes: e.missingBytes });
           return false;
         }
-        if (updating || verifyingUpdate || connectorOffline || upgradeRequired) noteUpdateDelay();
-        if ([404, 405].includes(e?.status) && installed.connector) {
-          updater = 'unknown';
+        if ([404, 405].includes(e?.status)) {
+          updateStatusStale = false;
+          if (installed.connector) updater = 'unknown';
           return false;
         }
+        if (updating || verifyingUpdate || connectorOffline || upgradeRequired || verifyingStatus) noteUpdateDelay();
         return false;
       } finally {
         if (readRev === updateReadRevision) updateRead = undefined;
@@ -1256,6 +1266,7 @@
     synchronization = 'syncing';
     error = '';
     closeSocket();
+    updateStatusStale = true;
     const current = connectionGuard();
     let verified = false;
     try {
@@ -1461,6 +1472,7 @@
       capabilities = null;
       ++updateRevision;
       resetUpdateRead();
+      updateStatusStale = true;
       connectorProtocol = 'match';
       connectorAhead = false;
       submittingUpdate = false;
@@ -1802,6 +1814,7 @@
         linkIssue = 'connector';
         connection = 'reconnecting';
         synchronization = 'syncing';
+        updateStatusStale = true;
         connectEvents();
       } else missedHealth = ws;
     } finally { checkingHealth = false; }
@@ -1812,7 +1825,7 @@
   $effect(() => {
     if (!token) return;
     const probe = connection === 'incompatible' || (connection === 'offline' && awaitingService) || (connected && linkIssue === 'doubao');
-    const update = updating || verifyingUpdate || (upgradeRequired && !recoveryNeeded);
+    const update = updating || verifyingUpdate || verifyingStatus || (upgradeRequired && !recoveryNeeded);
     if (!probe && !update) return;
     const timer = setInterval(() => {
       if (probe) void syncInstalled();
@@ -1972,6 +1985,7 @@
     releases = {};
     reviewedCatalog = releaseError = false;
     setupExpired = false;
+    updateStatusStale = false;
     connectorProtocol = 'match';
     connectorAhead = false;
     capabilities = null;
@@ -2142,8 +2156,8 @@
         <p role="status">暂时没有可获取的正式版本。</p>
       {/if}
       {#if updateNotice && !feedback}<p role="status">{updateNotice}</p>{/if}
-      {#if token && !switching && (connection === 'incompatible' || connectorUpdate.phase === 'waiting' || migrationTarget)}
-        {#key token}<DoubaoUpdateInteractions {api} showActive={connection === 'incompatible'} />{/key}
+      {#if token && !switching && linkIssue !== 'account' && linkIssue !== 'authorization' && (connection === 'incompatible' || connectorUpdate.phase === 'waiting' || migrationTarget)}
+        {#key `${token}:${accountScope || ''}`}<DoubaoUpdateInteractions {api} showActive={connection === 'incompatible'} onIssue={connectionFailure} />{/key}
       {/if}
     </div>
   {/if}

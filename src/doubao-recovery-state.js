@@ -26,6 +26,7 @@ export function deriveRecoveryState({
   updater,
   submittingUpdate,
   awaitingUpdateReceipt,
+  updateStatusStale = false,
   updateNotice,
   connectorProtocol,
   connectorAhead,
@@ -55,11 +56,12 @@ export function deriveRecoveryState({
   const availableUpdate = releases?.connector && hasNewerRelease(installed?.connector, releases.connector.version)
     ? releases.connector : undefined;
   const recoveryVersion = releases?.connector?.version;
-  const updating = !!(submittingUpdate || awaitingUpdateReceipt || ['preparing', 'waiting', 'installing'].includes(connectorUpdate?.phase));
+  const updating = !accountBlocked && !!(submittingUpdate || awaitingUpdateReceipt || ['preparing', 'waiting', 'installing'].includes(connectorUpdate?.phase));
   const targetReached = !!connectorUpdate?.version && (
     installed?.connector === connectorUpdate.version || hasNewerRelease(connectorUpdate.version, installed?.connector)
   );
   const verifyingUpdate = connectorUpdate?.phase === 'done' && !connected && connection !== 'incompatible' && !targetReached && !accountBlocked;
+  const verifyingStatus = connected && !linkIssue && !!updateStatusStale;
   const updateIncomplete = connectorUpdate?.phase === 'done' && connected && !targetReached;
   const switching = !accountBlocked && (connectorUpdate?.phase === 'installing' || verifyingUpdate);
 
@@ -82,7 +84,7 @@ export function deriveRecoveryState({
   const canRepair = connectorUpdate?.canRepair === true && !!installed?.connector && recoveryVersion === installed.connector;
   const needsCliUpdate = linkIssue === 'doubao' && connectorUpdate?.startupIssue === 'doubao_upgrade';
   const autoTarget = availableUpdate?.version || (canRepair && needsCliUpdate ? recoveryVersion : undefined);
-  const autoEnabled = connectorPort === 4322 && connectorUpdate?.backgroundUpdate !== false && !ahead && !unknownProtocol;
+  const autoEnabled = connectorPort === 4322 && connectorUpdate?.backgroundUpdate !== false && !ahead && !unknownProtocol && !accountBlocked;
   const retryPending = !!(autoEnabled && autoTarget && failure === connectorUpdate && retryableConnectorFailure(connectorUpdate));
   const feedback = !retryPending && failure ? updateFeedback(failure, hasDestination) : null;
   const assistantFallback = !!(token && recoveryVersion && !feedback && recoveryNeeded);
@@ -92,12 +94,13 @@ export function deriveRecoveryState({
   const upgradeBlocked = !updating && (
     hasUpdate || !!releaseError || (!!reviewedCatalog && !autoTarget) || (!!autoTarget && updater === 'available' && !autoEnabled)
   );
-  const inlineRecovery = upgradeRequired || unknownProtocol || (!hasDraft && awaitingService && !connected);
+  const inlineRecovery = upgradeRequired || unknownProtocol || (verifyingStatus && recoveryNeeded) || (!hasDraft && awaitingService && !connected);
   const coldRecovery = inlineRecovery && !hasDraft;
   const upgradingToConnect = upgradeRequired && !upgradeBlocked;
 
   const canAutoUpdate = !!(
     autoEnabled
+    && !accountBlocked
     && (connected || legacyProtocol || needsCliUpdate)
     && !updating
     && !feedback
@@ -108,8 +111,8 @@ export function deriveRecoveryState({
     && !downloadingHelper
     && updater === 'available'
   );
-  const readyToSend = synchronized && !linkIssue && !switching;
-  const pending = upgradingToConnect || awaitingService || connecting || connection === 'reconnecting' || switching || (connected && !synchronized);
+  const readyToSend = synchronized && !linkIssue && !switching && !verifyingStatus;
+  const pending = upgradingToConnect || awaitingService || connecting || connection === 'reconnecting' || switching || (connected && (!synchronized || verifyingStatus));
 
   const upgradeMessage = retryPending ? '更新暂时中断，稍后会自动重试。'
     : connectorUpdate?.phase === 'waiting' ? '等进行中的任务结束后自动更新。'
@@ -123,7 +126,7 @@ export function deriveRecoveryState({
     : upgradeRequired ? '需要更新'
     : linkIssue === 'doubao' ? '等待豆包'
     : connection === 'incompatible' ? '版本不兼容'
-    : connected ? (synchronization === 'synced' ? '已连接' : '正在同步')
+    : connected ? (synchronization === 'synced' && !verifyingStatus ? '已连接' : '正在同步')
     : (awaitingService || connection === 'reconnecting') ? '正在重连'
     : connecting ? '正在连接'
     : hasSetup ? '等待连接'
@@ -164,6 +167,7 @@ export function deriveRecoveryState({
     updating,
     targetReached,
     verifyingUpdate,
+    verifyingStatus,
     updateIncomplete,
     switching,
     failure,

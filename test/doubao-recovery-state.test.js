@@ -234,3 +234,37 @@ test('done update stops verifying after target version is reached or account/aut
   assert.equal(offline.verifyingUpdate, true);
   assert.equal(offline.switching, true);
 });
+
+test('account and authorization blocks override local update progress', () => {
+  for (const linkIssue of ['account', 'authorization']) {
+    for (const overrides of [
+      { connectorUpdate: { phase: 'waiting', version: '0.2.27', backgroundUpdate: true } },
+      { connectorUpdate: { phase: 'installing', version: '0.2.27', backgroundUpdate: true } },
+      { submittingUpdate: true },
+    ]) {
+      const state = deriveRecoveryState(base({ connection: 'offline', linkIssue, ...overrides }));
+      assert.equal(state.updating, false);
+      assert.equal(state.switching, false);
+      assert.equal(state.canAutoUpdate, false);
+      assert.equal(state.autoEnabled, false);
+    }
+  }
+});
+
+test('stale update status blocks sending after reconnect until refreshed', () => {
+  const stale = deriveRecoveryState(base({ updateStatusStale: true }));
+  assert.equal(stale.verifyingStatus, true);
+  assert.equal(stale.readyToSend, false);
+  assert.equal(stale.pending, true);
+  assert.equal(stale.connectionLabel, '正在同步');
+  assert.equal(stale.inlineRecovery, false);
+
+  const timedOut = deriveRecoveryState(base({ updateStatusStale: true, recoveryNeeded: true }));
+  assert.equal(timedOut.inlineRecovery, true);
+  assert.equal(timedOut.readyToSend, false);
+
+  const settled = deriveRecoveryState(base({ updateStatusStale: false }));
+  assert.equal(settled.verifyingStatus, false);
+  assert.equal(settled.readyToSend, true);
+  assert.equal(settled.connectionLabel, '已连接');
+});

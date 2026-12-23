@@ -338,7 +338,7 @@ async function recoveryFixture({ $, tick, native, check }) {
   const connector = { version, size:1000, sha256:'a'.repeat(64), commit:'b'.repeat(40),
     url:'https://github.com/aj14n/vizzie-deskmate/releases/download/v0.2.26/vizzie-deskmate-doubao-0.2.26.zip' };
   const s = { protocol:6, updateProtocol:2, manifest:1, account:'A', phase:'idle', reads:0, posts:[], turns:[], sockets:[] };
-  const receipt = () => Response.json({ phase:s.phase, ...(s.phase !== 'idle' && { version }), updateProtocol:s.updateProtocol, backgroundUpdate:true });
+  const receipt = () => Response.json({ phase:s.phase, ...(s.phase !== 'idle' && { version: s.targetVersion || version }), updateProtocol:s.updateProtocol, backgroundUpdate:true });
   window.postMessage = ({ pluginMessage:m }) => {
     if (m?.type === 'init') native({ ...m, protocol:6, config:{ token:'paired', chatId:chat.id } });
     if (m?.type === 'snapshot') native({ ...m, selection:{ fileKey:'doc', pageId:'page' } });
@@ -354,7 +354,16 @@ async function recoveryFixture({ $, tick, native, check }) {
     const route = new URL(url).pathname;
     if (s.offline) throw Error('service restarting');
     if (route === '/health') return Response.json({ product:'vizzie-deskmate', connected:true });
-    if (route === '/connector-release') return Response.json({ connector });
+    if (route === '/connector-release') {
+      const target = s.targetVersion || version;
+      return Response.json({
+        connector: {
+          ...connector,
+          version: target,
+          url: `https://github.com/aj14n/vizzie-deskmate/releases/download/v${target}/vizzie-deskmate-doubao-${target}.zip`,
+        },
+      });
+    }
     if (route === '/connector-update') {
       if (body) {
         s.posts.push(JSON.parse(body));
@@ -373,7 +382,7 @@ async function recoveryFixture({ $, tick, native, check }) {
     if (route === '/capabilities') {
       if (s.account === 'changed') return Response.json({ issue:'account_changed', error:'豆包账号已切换' }, { status:400 });
       return Response.json({
-        version: s.protocol === 6 ? version : '0.2.25',
+        version: s.current || (s.protocol === 6 ? version : '0.2.25'),
         accountScope: s.account,
         connected: true,
         releaseManifestProtocol: s.manifest,
@@ -381,6 +390,11 @@ async function recoveryFixture({ $, tick, native, check }) {
         models: [{ id: 'm' }],
       });
     }
+    if (route.startsWith('/chats') && s.account === 'changed') {
+      s.blockedReads = (s.blockedReads || 0) + 1;
+      return Response.json({ issue:'account_changed', error:'豆包账号已切换' }, { status:409 });
+    }
+    if (route === '/chats/late-chat/events') return Response.json(other);
     if (route === '/chats') return Response.json(body ? chat : s.account === 'B' ? [chat] : [chat, other]);
     if (route === '/chats/late-chat') return new Promise(resolve => { s.late = () => resolve(Response.json(other)); });
     if (route.startsWith('/chats/saved') || route.startsWith('/chats/new')) return Response.json(chat);
@@ -407,7 +421,7 @@ async function recoveryFixture({ $, tick, native, check }) {
     for (let count = 0; count < 100 && !$('#draft-attachments'); count++) await tick(10);
     check($('#draft-attachments') && !$('#send-btn').disabled, 'missing ready draft');
   }
-  return { s, chat, ready, wake, draft };
+  return { s, chat, other, ready, wake, draft };
 }
 
 test('wake, network recovery and a lost update receipt submit one upgrade, keep draft and attachments, and isolate account switches', t => runPanel(t, async ({ $, tick, check, s, chat, ready, wake, draft }) => {
@@ -502,4 +516,79 @@ test('completed update stops polling and drops updating label after account swit
   const before = s.reads;
   await tick(8500);
   check(s.reads === before, 'extra reads=' + (s.reads - before) + ' label=' + $('#conn-label').textContent);
+}, recoveryFixture));
+
+test('delayed update receipt on a new socket blocks sending until resolved', t => runPanel(t, async ({ $, s, tick, check, ready, draft, wake }) => {
+  await ready(0);
+  await draft();
+  s.sockets[0].onclose();
+  s.phase = 'installing';
+  s.hold = s.reads + 1;
+  wake();
+  await ready(1);
+  check(!!s.release, 'no new status query');
+  await tick(200);
+  const pendingLabel = $('#conn-label').textContent;
+  check(pendingLabel !== '已连接' && $('#send-btn').disabled, 'allowed send before receipt: ' + pendingLabel);
+  $('#send-btn').click();
+  await tick(150);
+  s.release();
+  await tick(250);
+  check(!s.turns.length && $('#send-btn').disabled, 'POSTs=' + s.turns.length + ' after=' + $('#conn-label').textContent);
+
+  s.sockets[1].onclose();
+  s.phase = 'idle';
+  s.hold = s.reads + 1;
+  wake();
+  await ready(2);
+  check($('#send-btn').disabled, 'allowed send before idle receipt');
+  s.release();
+  await tick(250);
+  check(!s.turns.length && !$('#send-btn').disabled && $('[role=textbox]').textContent.includes('草稿内容'), 'idle receipt did not restore draft and send');
+}, recoveryFixture));
+
+test('account change during waiting allows refresh and reconnect to the new account after update completes', t => runPanel(t, async ({ $, s, chat, tick, check, ready }) => {
+  s.targetVersion = '0.2.27';
+  s.current = '0.2.26';
+  await ready(0);
+  check(s.posts.length === 1, 'missing upgrade');
+  s.phase = 'waiting';
+  await tick(2300);
+  s.account = 'changed';
+  await s.sockets[0].onmessage({ data:JSON.stringify({ type:'account_issue', issue:'account_changed' }) });
+  await tick(300);
+  check($('#view-settings'), 'missing account change');
+  const before = s.reads;
+  s.phase = 'done';
+  s.current = '0.2.27';
+  s.account = 'B';
+  Object.assign(chat, { id:'new', title:'新账号会话' });
+  await tick(8800);
+  const refresh = $('#settings-refresh-btn');
+  const reconnect = Array.from(document.querySelectorAll('button')).find(x => x.textContent.includes('重新连接'));
+  check((!refresh.disabled || (reconnect && !reconnect.disabled)) && s.reads === before,
+    'refresh disabled=' + refresh.disabled + ' reads=' + (s.reads - before));
+  (!refresh.disabled ? refresh : reconnect).click();
+  await ready(1);
+  check($('#conn-label').textContent === '已连接' && $('#conv-title')?.textContent === chat.title, 'did not reconnect to B');
+}, recoveryFixture));
+
+test('open settings drops previous account permission cards and stops reading chats on account change', t => runPanel(t, async ({ $, s, other, tick, check, ready }) => {
+  s.targetVersion = '0.2.27';
+  s.current = '0.2.26';
+  Object.assign(other, { state:'waiting_permission', seq:3, events:[
+    { seq:1, requestId:'earlier', kind:'user', data:{ text:'request from A' } },
+    { seq:2, requestId:'earlier', kind:'started', data:{} },
+    { seq:3, requestId:'earlier', kind:'permission', data:{ id:'read', tool:{ title:'Read' }, options:[{ kind:'allow_once', optionId:'once' }] } },
+  ] });
+  await ready(0);
+  s.phase = 'waiting';
+  await tick(2300);
+  $('#settings-btn').click();
+  await tick(200);
+  check($('.waiting-task')?.innerText.includes('旧账号'), 'missing initial waiting task');
+  s.account = 'changed';
+  await s.sockets[0].onmessage({ data:JSON.stringify({ type:'account_issue', issue:'account_changed' }) });
+  await tick(6500);
+  check(!$('.waiting-task') && !s.blockedReads, 'task=' + !!$('.waiting-task') + ' reads=' + s.blockedReads);
 }, recoveryFixture));

@@ -4,9 +4,10 @@
   import DoubaoPermission from './DoubaoPermission.svelte';
   import DoubaoQuestion from './DoubaoQuestion.svelte';
 
-  let { api, showActive = false }: {
+  let { api, showActive = false, onIssue }: {
     showActive?: boolean;
     api: (route: string, body?: any, signal?: AbortSignal) => Promise<any>;
+    onIssue?: (cause: any) => void;
   } = $props();
 
   let tasks = $state<any[]>([]), responding = $state(false), error = $state('');
@@ -21,7 +22,11 @@
     try {
       const result = await readUpdateInteractions(api, tasks, controller.signal, showActive);
       if (active && !controller.signal.aborted) tasks = result;
-    } catch {
+    } catch (cause: any) {
+      if (active && (cause?.issue === 'account_changed' || cause?.status === 401)) {
+        tasks = [];
+        onIssue?.(cause);
+      }
       // A restarting bridge is expected to drop reads. Expired decisions are refused by the bridge.
     } finally { clearTimeout(timeout); request = undefined; }
   }
@@ -36,12 +41,17 @@
       if (kind === 'cancel') await stopUpdateTask(api, task, signal);
       else await api('/chats/' + encodeURIComponent(task.id) + '/' + kind, body, signal);
       if (active) tasks = tasks.filter(row => row.id !== task.id);
-    } catch (cause) {
-      if (active) error = cause instanceof Error ? cause.message : '未能提交，请重试。';
+    } catch (cause: any) {
+      if (active) {
+        if (cause?.issue === 'account_changed' || cause?.status === 401) {
+          tasks = [];
+          onIssue?.(cause);
+        } else error = cause instanceof Error ? cause.message : '未能提交，请重试。';
+      }
       throw cause;
     } finally {
       responding = false;
-      void refresh();
+      if (active) void refresh();
     }
   }
 
