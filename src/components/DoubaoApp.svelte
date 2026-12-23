@@ -24,7 +24,7 @@
   import { updateFeedback, updateIssue } from './connector-update-feedback.js';
   import { downloadMigrationHelper } from '../doubao-migration.js';
   import { hasNewerRelease, parseConnectorCatalog, retryableConnectorFailure } from '../doubao-updates.js';
-  import { applySkillMinimum, readTeamConfig } from '../doubao-team-config.js';
+  import { readTeamConfig } from '../doubao-team-config.js';
   import { PLUGIN_ID, CONNECTOR_PORT } from '../doubao-plugin-config.js';
 
   type View = 'setup' | 'chat' | 'skills' | 'settings';
@@ -45,7 +45,6 @@
     submitted?: Attempt; rejected?: Record<string,Attempt>; historyOnly?: boolean;
     detached?: boolean; selectionFailed?: boolean; restored?: string[]; attempt?: Attempt; retry?: Attempt; targetWarning?: {message:string; token:string};
   };
-  type TeamSkill = { name: string; displayName?: string; available: boolean; verified: boolean; packageHash?: string };
 
   const pluginName = 'Vizzie Deskmate Local 设计同桌';
   const base = `http://localhost:${CONNECTOR_PORT}`;
@@ -96,20 +95,6 @@
   const state = $derived(session?.state ?? 'idle');
   const draft = $derived(session?.draft);
   let refreshing = $state(false);
-  let teamRefreshPending = false;
-  let skillSyncRequest = $state.raw<AbortController>();
-  let skillSyncError = $state('');
-  let lastNativeRefresh = 0;
-  let nativeSettleTimer = $state.raw<ReturnType<typeof setTimeout> | undefined>();
-  let teamInstallPending = false;
-  let checkingKnowledge = $state(false), knowledgeNotice = $state('');
-  let knowledgeRevision = 0;
-  const knowledge = $derived(team && capabilities?.teamUpdateProtocol === 1 ? capabilities.teamUpdate : null);
-  const knowledgeUpdating = $derived(!!knowledge && ['downloading', 'waiting', 'activating', 'authenticating'].includes(knowledge.phase));
-  const knowledgeAvailable = $derived(!!knowledge?.latestVersion && (!knowledge.installedVersion || hasNewerRelease(knowledge.installedVersion, knowledge.latestVersion)));
-  const knowledgeAttention = $derived(knowledgeAvailable || knowledgeUpdating || knowledge?.phase === 'failed' || !!knowledge?.checkIssue);
-
-  let teamReturnTimer: ReturnType<typeof setTimeout> | undefined;
   type Release = { version: string; url: string; sha256: string; commit: string; size: number };
   let releases = $state<{connector?: Release}>({});
   type UpdateStatus = { phase: 'idle' | 'preparing' | 'waiting' | 'installing' | 'done' | 'failed'; version?: string; error?: string; issue?: string;
@@ -203,19 +188,13 @@
     ? synchronization === 'synced' ? '已连接' : '正在同步'
     : awaitingService || connection === 'reconnecting' ? '正在重连' : connecting ? '正在连接' : setup ? '等待连接' : '未连接');
   const selectedModel = $derived(capabilities?.models?.find((m: any) => m.id === model));
-  const team = $derived(connected && teamConfig && capabilities?.teamSkillProtocol === 1 ? capabilities.team : undefined);
-  const teamStatusMessage = $derived(teamGuidance(team));
-  const teamCatalogSkills = $derived(teamSkills(team).map(s => ({ scope: 'plugin', ...s, ready: skillReady(s, team?.status) })));
-  const accountCatalogSkills = $derived(connected && capabilities?.accountSkillProtocol === 1 && Array.isArray(capabilities.skills)
-    ? capabilities.skills.map((s: any) => ({ scope: 'other', ...s, ready: s.available === true && s.verified === true }))
+  const skills = $derived(connected && capabilities?.accountSkillProtocol === 1 && Array.isArray(capabilities.skills)
+    ? panelSkills(capabilities.skills.map((s: any) => ({ ...s, ready: s.available === true && s.verified === true })))
     : []);
-  const skills = $derived(panelSkills([...teamCatalogSkills, ...accountCatalogSkills]));
   const hasTeamSkills = $derived(skills.some(s => s.scope === 'plugin' && s.ready));
   const hasSkills = $derived(skills.some(s => s.ready));
-  const showTeamGuide = $derived(teamConfig?.enterpriseOnly && !hasTeamSkills && !!team);
   const selectedSkill = $derived(skills.find(s => (draft?.skillKey ? s.key === draft.skillKey : s.name === skill) && s.ready));
   const skillInvalid = $derived(!!skill && !selectedSkill);
-  const teamVersion = $derived(team?.packages?.length === 1 ? team.packages[0].version : undefined);
   const selectionCount = $derived(selection?.total ?? selection?.nodes?.length ?? 0);
   const selectionTitle = $derived(selectionCount === 1 ? selection.nodes[0]?.name || '1 个图层' : selectionCount ? `${selectionCount} 个图层` : '未选中图层');
   const waitingElsewhere = $derived(chats.filter(chat => chat.id !== chatId && chat.state?.startsWith('waiting_')));
@@ -235,58 +214,6 @@
   const permissionMode = $derived(draft?.permissionMode ?? savedPermissionMode);
   const canSend = $derived(!draft?.historyOnly && synchronized && !linkIssue && !switching && !busy && !sending && !addingFiles && !openingChat && !selectionOverflow && (!skill || !!selectedSkill) && !!selectedModel &&
     !!draft && !!(draft.prompt.trim() || skill || draft.attachments.length));
-
-  function teamSkills(team: any): TeamSkill[] {
-    return ['ready', 'partial', 'unavailable', 'version_mismatch'].includes(team?.status) && team.packages?.length === 1
-      ? team.packages[0].skills || []
-      : [];
-  }
-
-  function skillReady(s: TeamSkill, packageStatus?: string) {
-    return (packageStatus === 'ready' || packageStatus === 'partial') && s.available && s.verified;
-  }
-
-  function hasUnloadedTeamSkills(next: any) {
-    if (!teamConfig || next?.teamSkillProtocol !== 1) return false;
-    if (next.team?.nativeUpdates && ['missing', 'unavailable', 'outdated', 'version_mismatch'].includes(next.team.status)) return true;
-    return teamSkills(next.team).some(skill => !skill.available);
-  }
-
-  function awaitingNativeSkills(team: any) {
-    return team?.nativeUpdates && (!team.issue || team.issue === 'syncing' || team.issue === 'disabled')
-      && ['missing', 'unavailable', 'version_mismatch'].includes(team.status);
-  }
-
-  function canSyncTeam(next: any) {
-    const team = next?.team;
-    return teamConfig?.enterpriseOnly && next?.teamSyncProtocol === 1 && team?.nativeUpdates &&
-      (team.status === 'missing' || team.status === 'unavailable' && (!team.issue || ['disabled', 'syncing'].includes(team.issue)));
-  }
-
-  function teamGuidance(team: any) {
-    if (teamConfig && connection === 'reconnecting') return '连接中断，重连后会自动加载团队技能。';
-    if (team?.packages?.[0]?.source === 'preview') return '本地联调 · ' + team.packages[0].version;
-    switch (team?.status) {
-      case 'outdated': return team.message;
-      case 'missing': return '暂未检测到团队技能。请在豆包工作左侧「插件·技能」中安装或启用团队插件，再回到「全部技能」同步。';
-      case 'ambiguous': return '请在豆包工作的插件管理中只保留一个团队插件版本，再点「刷新」。';
-      case 'incompatible': return '请在豆包工作中更新团队插件，再点「刷新」。';
-      case 'version_mismatch': return '请在豆包工作中更新团队插件并新建对话，再点「刷新」。';
-      case 'unavailable':
-        switch (team.issue) {
-          case 'config_conflict': return '团队配置不一致，请联系管理员检查组织插件版本。';
-          case 'connector_update': return '连接器更新后会自动加载团队技能。请在「连接设置」查看进度。';
-          case 'account_unavailable': return '暂时无法确认豆包账号。请确认已登录豆包工作，再点「刷新」。';
-          case 'permission': return '当前账号没有团队插件权限，请联系管理员开通后刷新。';
-          case 'local_access': return '请检查本机连接器对豆包工作技能目录的读取权限，再点「刷新」。';
-          case 'disabled': return '团队插件已停用，请在豆包工作左侧「插件·技能」中启用后刷新。';
-          case 'syncing': return '豆包工作正在同步团队技能，请稍后刷新。';
-          case 'source_conflict': return '技能来源与团队插件不符，请联系管理员核对后刷新。';
-          default: return '请在豆包工作中启用团队插件，再回到「全部技能」同步。';
-        }
-      default: return '';
-    }
-  }
 
   const replies = $derived(doubaoReplies(events, state,
     fileIndex?.chatId === chatId && fileIndex.token === token ? fileIndex.files : {}));
@@ -369,14 +296,14 @@
       const follow = !awayFromLatest || state === 'waiting_permission' || state === 'waiting_input';
       if (draft && view !== 'chat') view = 'chat';
       if (waitingElsewhere.length && !state.startsWith('waiting_')) drawer = true;
-      refreshTeamOnReturn();
+      refreshOnReturn();
       await tick();
       if (follow) await scrollToLatest();
       minimizeButton?.focus();
     }
   }
 
-  async function api(route: string, body?: any, signal?: AbortSignal, scoped = false) {
+  async function api(route: string, body?: any, signal?: AbortSignal) {
     let response: Response;
     const connectionError = route.endsWith('/turn')
       ? '暂时无法确认发送结果，正在重新连接。'
@@ -387,7 +314,6 @@
         headers: {
           Authorization: 'Bearer ' + token,
           'Content-Type': 'application/json',
-          ...(scoped && token && teamConfig ? { 'X-Vizzie-Skill-Package': teamConfig.skillPackage } : {}),
         },
         signal,
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -408,22 +334,8 @@
   }
 
   async function readCapabilities(current: () => boolean, negotiate = false) {
-    const scoped = !!teamConfig && !negotiate && connected && capabilities?.teamSkillProtocol === 1;
-    const signal = AbortSignal.timeout(syncReadTimeout);
-    const next = await api('/capabilities', undefined, signal, scoped);
+    const next = await api('/capabilities', undefined, AbortSignal.timeout(syncReadTimeout));
     if (current() && negotiate) recordInstalled(next);
-    if (current() && !scoped && teamConfig && next.teamSkillProtocol === 1 && next.connected
-        && next.canvas?.protocol === executorProtocol) {
-      if (teamConfig.native && next.teamConfigProtocol === 1) {
-        try {
-          return await api('/team-plugin/config', teamConfig, signal, true);
-        } catch (e: any) {
-          if (e?.status !== 409) throw e;
-          return { ...next, team: { status: 'unavailable', issue: 'config_conflict', packages: [] } };
-        }
-      }
-      return api('/capabilities', undefined, signal, true);
-    }
     return next;
   }
 
@@ -461,9 +373,6 @@
     if (e?.issue !== 'account_changed') return false;
     closeSocket();
     clearChats();
-    ++knowledgeRevision;
-    checkingKnowledge = false;
-    knowledgeNotice = '';
     ++viewGeneration;
     selection = null;
     openingChat = '';
@@ -760,7 +669,6 @@
             return;
           }
           connection = 'online';
-          void syncKnowledge('check');
           connectorAhead = false;
           statusUnavailableSince = 0;
           recoveryNeeded = false;
@@ -773,9 +681,6 @@
           registerTarget();
           registerChatView();
           synchronizeEvents(ws);
-          if (hasUnloadedTeamSkills(next) || (next.team?.nativeUpdates && next.team?.packages?.[0]?.source !== 'preview')) {
-            void refreshConnection(true);
-          }
         } else if (!connected) {
           // Events are replayed after the new endpoint's business protocol is verified.
           return;
@@ -860,8 +765,8 @@
     return { current, revision };
   }
 
-  async function syncInstalled(reloadTeam = false) {
-    if (refreshing || readingInventory && !reloadTeam) return;
+  async function syncInstalled() {
+    if (refreshing || readingInventory) return;
     const { revision, current } = beginInventory();
     readingInventory = revision;
     try {
@@ -870,12 +775,11 @@
       if (connected) validateCapabilities(next);
       else {
         recordInstalled(next);
-        if (connection === 'offline' && (next.canvas?.protocol !== executorProtocol || !next.connected || next.team?.issue === 'account_unavailable')) validateCapabilities(next);
+        if (connection === 'offline' && (next.canvas?.protocol !== executorProtocol || !next.connected || next.accountStatus === 'unavailable')) validateCapabilities(next);
         if ((connection === 'incompatible' || connection === 'offline') && next.canvas?.protocol === executorProtocol && next.connected) {
           void connect(connection === 'incompatible' || !draft);
         }
       }
-      if (connected && reloadTeam && hasUnloadedTeamSkills(next)) await refreshConnection(true);
     } catch (e: any) {
       if (!current('incompatible')) return;
       if (connection === 'incompatible') { if (!e?.network) fail(e); }
@@ -885,58 +789,8 @@
     }
   }
 
-  function shouldRefreshTeamOnReturn() {
-    return !disposed && teamConfig && connected && !document.hidden && !minimized && capabilities?.teamSkillProtocol === 1
-      && (teamInstallPending || capabilities.team?.nativeUpdates || ['missing', 'outdated'].includes(capabilities.team?.status) || capabilities.team?.issue === 'account_unavailable'
-        || hasUnloadedTeamSkills(capabilities));
-  }
-
-  function refreshTeamOnReturn() {
-    void syncKnowledge('check');
-    if (!shouldRefreshTeamOnReturn()) return;
-    if (teamReturnTimer !== undefined) clearTimeout(teamReturnTimer);
-    const valid = connectionGuard();
-    teamReturnTimer = setTimeout(() => {
-      teamReturnTimer = undefined;
-      if (!valid() || !shouldRefreshTeamOnReturn()) return;
-      if (skillSyncRequest) return;
-      if (refreshing) teamRefreshPending = true;
-      else {
-        teamInstallPending = false;
-        void syncInstalled(true);
-      }
-    }, 50);
-  }
-
-  async function syncKnowledge(action: 'status' | 'check' | 'refresh' | 'install') {
-    const install = action === 'install';
-    if (!knowledge || checkingKnowledge || !connected || (install ? knowledgeUpdating : document.hidden)) return;
-    if (action === 'check' && Date.now() - (knowledge.checkedAt || 0) < 15 * 60 * 1000) return;
-    const valid = connectionGuard(), revision = ++knowledgeRevision;
-    const current = () => revision === knowledgeRevision && valid();
-    checkingKnowledge = true;
-    if (install) knowledgeNotice = '';
-    try {
-      const signal = AbortSignal.timeout(install ? 180000 : syncReadTimeout);
-      const next = action === 'status'
-        ? await api('/team-plugin/update', undefined, signal, true)
-        : await api('/team-plugin/check', install ? { login: true } : {}, signal, true);
-      if (!current()) return;
-      const changed = next.phase === 'done' && (knowledge?.phase !== 'done' || teamVersion !== next.installedVersion);
-      capabilities = { ...capabilities, teamUpdate: next };
-      knowledgeNotice = '';
-      if (!install) {
-        if (changed) await syncInstalled();
-        return;
-      }
-      if (next.checkIssue || !next.latestVersion) return;
-      const update = await api('/team-plugin/update', { version: next.latestVersion, login: true }, AbortSignal.timeout(syncReadTimeout), true);
-      if (current()) capabilities = { ...capabilities, teamUpdate: update };
-    } catch (e: any) {
-      if (current() && !blockChangedAccount(e)) knowledgeNotice = install ? '未能确认安装结果，请检查更新状态。' : '暂时无法检查知识包，请重试。';
-    } finally {
-      if (revision === knowledgeRevision) checkingKnowledge = false;
-    }
+  function refreshOnReturn() {
+    if (!disposed && connected && !document.hidden && !minimized) void syncInstalled();
   }
 
   function decodeUpdate(status: any): UpdateStatus {
@@ -1253,77 +1107,11 @@
       connectorAhead = next.canvas?.protocol > executorProtocol;
       throw Error(connectorAhead ? '关闭并重新打开插件后即可使用新版设计同桌。' : '当前连接器需要更新。');
     }
-    if (!next.connected || (!connected && next.team?.issue === 'account_unavailable')) {
+    if (!next.connected || (!connected && next.accountStatus === 'unavailable')) {
       throw Object.assign(Error('正在重新连接豆包工作。'), { issue: 'doubao_unavailable' });
     }
-    linkIssue = next.team?.issue === 'account_unavailable' ? 'doubao' : '';
-    if (teamConfig?.native && (next.team?.issue === 'config_conflict' ||
-        next.teamConfigProtocol === 1 && connected && capabilities?.team?.issue === 'config_conflict')) {
-      next = { ...next, team: { status: 'unavailable', issue: 'config_conflict', packages: [] }, teamUpdateProtocol: undefined };
-    } else if (teamConfig?.enterpriseOnly && !next.team?.nativeUpdates && next.team?.issue !== 'account_unavailable') {
-      const team = teamConfig.native && next.teamConfigProtocol !== 1
-        ? { status: 'unavailable', issue: 'connector_update', packages: [] }
-        : { status: 'missing', packages: [] };
-      next = { ...next, team, teamUpdateProtocol: undefined };
-    }
-    capabilities = teamConfig?.minimumSkillVersion
-      ? { ...next, team: applySkillMinimum(next.team, teamConfig.minimumSkillVersion) } : next;
-    void syncKnowledge('check');
-  }
-
-  function watchNativeInstall() {
-    clearTimeout(nativeSettleTimer);
-    nativeSettleTimer = undefined;
-    const team = capabilities?.team;
-    const pending = awaitingNativeSkills(team);
-    if (!pending && !(team?.nativeUpdates && ['ready', 'outdated'].includes(team.status))) return;
-    // Session creation can finish before the CLI has written both files and
-    // install records. Re-read the paired catalog without opening more sessions.
-    const delays = pending ? [2, 3, 5, 6, 9, 15] : [12];
-    const valid = connectionGuard();
-    const active = () => connected && valid()
-      && !document.hidden && !minimized && (!pending || awaitingNativeSkills(capabilities?.team));
-    function schedule(index: number) {
-      const timer = setTimeout(async () => {
-        if (nativeSettleTimer !== timer) return;
-        if (active()) await syncInstalled();
-        if (nativeSettleTimer !== timer) return;
-        nativeSettleTimer = undefined;
-        if (index + 1 < delays.length && active()) schedule(index + 1);
-      }, delays[index] * 1000);
-      nativeSettleTimer = timer;
-    }
-    schedule(0);
-  }
-
-  // Focus, polling and generic refreshes must never trigger a model request.
-  async function syncTeamAfterInstall() {
-    if (refreshing || refreshBusy || updating || !connected || !canSyncTeam(capabilities)) return;
-    const { current } = beginInventory();
-    const request = new AbortController();
-    const timeout = setTimeout(() => request.abort(), 85_000);
-    clearTimeout(nativeSettleTimer);
-    nativeSettleTimer = undefined;
-    skillSyncRequest = request;
-    skillSyncError = '';
-    refreshing = true;
-    lastNativeRefresh = Date.now();
-    try {
-      const retry = capabilities.passiveTeamSync && capabilities.canRetryTeamSync;
-      const next = await api('/team-plugin/sync', retry ? { allowGreeting: true } : {}, request.signal, true);
-      if (!current()) return;
-      validateCapabilities(next);
-      if (canSyncTeam(capabilities)) {
-        skillSyncError = '暂未同步成功，请确认当前账号已启用插件。';
-      }
-    } catch (e: any) {
-      if (!current() || blockChangedAccount(e)) return;
-      skillSyncError = e?.status === 409 ? '连接器正在同步或更新，请稍后重试。' : '同步未完成，请稍后重试。';
-    } finally {
-      clearTimeout(timeout);
-      skillSyncRequest = undefined;
-      refreshing = false;
-    }
+    linkIssue = next.accountStatus === 'unavailable' ? 'doubao' : '';
+    capabilities = next;
   }
 
   async function refreshConnection(automatic = false) {
@@ -1333,11 +1121,9 @@
     refreshing = true;
     if (!automatic) error = '';
     try {
-      if (capabilities?.team?.nativeUpdates) lastNativeRefresh = Date.now();
-      const next = await api('/refresh', {}, AbortSignal.timeout(automatic ? 15000 : 75000), capabilities?.teamSkillProtocol === 1);
+      const next = await api('/refresh', {}, AbortSignal.timeout(automatic ? 15000 : 75000));
       if (!current()) return;
       validateCapabilities(next);
-      watchNativeInstall();
       if (automatic) return;
       if (!selectedModel) changeModel(capabilities.preferred?.model);
       else if (!selectedModel.efforts?.includes(effort)) changeModel(model);
@@ -1347,10 +1133,6 @@
       if (current('incompatible') && !blockChangedAccount(e) && !automatic) fail(e);
     } finally {
       refreshing = false;
-      if (teamRefreshPending) {
-        teamRefreshPending = false;
-        refreshTeamOnReturn();
-      }
     }
   }
 
@@ -1368,7 +1150,6 @@
       if (!current()) return;
       if (cachePairing !== undefined && cachePairing !== token) {
         clearChats();
-        teamInstallPending = false;
       }
       cachePairing = token;
       validateCapabilities(next);
@@ -1566,14 +1347,9 @@
     const detached = !!owner.detached;
     delete owner.targetWarning;
     delete owner.selectionFailed;
-    const isTeamSkill = !!selectedSkill && selectedSkill.scope === 'plugin';
     const choice = { model, effort, permissionMode,
       expectedSkillScope: selectedSkill ? selectedSkill.scope : undefined,
-      expectedSkillKey: selectedSkill && !isTeamSkill ? selectedSkill.key : undefined,
-      minimumSkillVersion: isTeamSkill ? teamConfig?.minimumSkillVersion : undefined,
-      expectedSkillSource: isTeamSkill && capabilities?.team?.nativeUpdates ? capabilities.team.packages[0]?.source : undefined,
-      expectedTeamVersion: isTeamSkill ? teamVersion : undefined,
-      expectedSkillHash: isTeamSkill ? selectedSkill?.packageHash : undefined };
+      expectedSkillKey: selectedSkill ? selectedSkill.key : undefined };
     // An HTTP failure may arrive after the turn has already been recorded.
     async function findSubmission(requestId: string) {
       const chat = await api('/chats/' + targetId, undefined, AbortSignal.timeout(syncReadTimeout));
@@ -1618,7 +1394,7 @@
           ...(unchanged && retry.requestId !== requestId ? { retryOf: retry.requestId } : {}),
           panelId: nativeInitId, selection: captured, ...input,
           ...(typeof confirmTarget==='string' && confirmTarget !== target ? {confirmTarget}:{}), ...choice },
-          AbortSignal.timeout(60_000), !!input.skill && capabilities?.teamSkillProtocol === 1);
+          AbortSignal.timeout(60_000));
       } catch (e: any) {
         if (owner.attempt?.requestId !== requestId || !ownsDraft()) return;
         if (e?.network || e?.status >= 500) {
@@ -1850,17 +1626,7 @@
     const inventoryTimer = setInterval(() => {
       if (connected) void syncInstalled();
     }, updateInterval);
-    const knowledgeTimer = setInterval(() => {
-      if (!connected || document.hidden || minimized) return;
-      if (!team?.nativeUpdates) return void syncKnowledge('check');
-      // Local snapshots change when the CLI syncs. Only occasionally start an
-      // empty discovery session to pick up new releases while the panel is idle.
-      if (!busy && !sending && team.packages?.[0]?.source !== 'preview' && Date.now() - lastNativeRefresh >= 15 * 60 * 1000) {
-        void refreshConnection(true);
-      } else void syncInstalled();
-    }, 60 * 1000);
     const progressTimer = setInterval(() => {
-      if (connected && knowledge && (knowledgeUpdating || knowledgeNotice)) void syncKnowledge('status');
       if (connected && linkIssue === 'doubao') void syncInstalled();
       const probing = connection === 'incompatible' || (connection === 'offline' && awaitingService);
       if (token && probing) void syncInstalled();
@@ -1870,20 +1636,13 @@
     return () => {
       window.removeEventListener('focus', checkHealth);
       clearInterval(healthTimer);
-      clearInterval(progressTimer); clearInterval(updateTimer); clearInterval(inventoryTimer); clearInterval(knowledgeTimer); catalogRequest?.abort();
+      clearInterval(progressTimer); clearInterval(updateTimer); clearInterval(inventoryTimer); catalogRequest?.abort();
     };
-  });
-  $effect(() => {
-    if (!connected) skillSyncRequest?.abort();
-    if (!connected || hasSkills) skillSyncError = '';
   });
 
   onDestroy(() => {
     disposed = true;
     closeSocket();
-    if (teamReturnTimer !== undefined) clearTimeout(teamReturnTimer);
-    clearTimeout(nativeSettleTimer);
-    skillSyncRequest?.abort();
     window.removeEventListener('message', native);
     for (const pending of snapshots.values()) clearTimeout(pending.timer);
   });
@@ -1917,8 +1676,7 @@
   async function expand() {
     if (popover !== 'skills') { query = ''; promptInput?.resetSlash(); }
     tier = 'all';
-    if (canSyncTeam(capabilities)) void syncInstalled();
-    else if (hasUnloadedTeamSkills(capabilities)) refreshTeamOnReturn();
+    if (connected) void syncInstalled();
     await showView('skills');
   }
 
@@ -1956,11 +1714,11 @@
     if (e.detail === 0) (heart || list?.querySelector<HTMLElement>('[data-toggle-other]') || searchInput)?.focus();
     if (!list || !before) return;
     const timing = {delay:70, duration:420, fill:'backwards' as const, easing:getComputedStyle(list).getPropertyValue('--ease-soft').trim()};
-    for (const [key,{item,y}] of skillLayout(list)) {
-      const start = before.get(key)?.y;
+    for (const [layoutKey,{item,y}] of skillLayout(list)) {
+      const start = before.get(layoutKey)?.y;
       if (start === undefined) item.animate([{opacity:0},{opacity:1}],timing);
       else if (Math.abs(start-y) > .5) {
-        if (key === name) item.classList.add('is-relocating');
+        if (layoutKey === key) item.classList.add('is-relocating');
         item.animate([{transform:'translateY(' + (start-y) + 'px)'},{transform:'none'}],timing);
       }
     }
@@ -1997,7 +1755,6 @@
       else if (connected) ok = await refreshConnection();
       else await retryConnection();
       if (label === '连接状态') await checkReleases(true);
-      if (label === '技能列表' && capabilities?.team?.nativeUpdates && capabilities.team.status !== 'ready') return;
       if (ok && (!token || connected) && !error && (label !== '连接状态' || !releaseError)) toast(label + '已刷新');
     } finally { refreshBusy = false; }
   }
@@ -2079,28 +1836,6 @@
     }
   }
 </script>
-
-{#snippet knowledgeControls()}
-  {#if knowledge}
-    <div class="knowledge-controls">
-      <span>知识包 {knowledge.installedVersion || '未安装'}</span>
-      {#if knowledgeUpdating}
-        <span role="status">{knowledge.phase === 'waiting' ? '等待任务结束后更新' : knowledge.phase === 'activating' ? '正在启用…' : knowledge.phase === 'authenticating' ? '等待登录…' : '正在下载…'}</span>
-      {:else}
-        <button type="button" class="secondary" disabled={checkingKnowledge || updating}
-          onclick={() => syncKnowledge(knowledgeAvailable || !knowledge.installedVersion || knowledge.phase === 'failed' || knowledge.checkIssue === 'login'
-            ? 'install' : 'refresh')}>
-          {checkingKnowledge ? '正在检查…' : knowledge.checkIssue === 'login' ? '登录并重试' : !knowledge.installedVersion ? '安装知识包' : knowledgeAvailable ? `更新到 ${knowledge.latestVersion}` : knowledge.phase === 'failed' ? '重试更新' : '检查更新'}
-        </button>
-      {/if}
-    </div>
-    {#if knowledgeNotice || knowledge.error}<p role="status">{knowledgeNotice || knowledge.error}</p>{/if}
-    {#if knowledge.checkIssue === 'permission' || knowledge.issue === 'permission'}
-      <p role="status">当前账号没有知识包下载权限。<a href={teamConfig!.installUrl} target="_blank" rel="noopener noreferrer">查看团队入口</a></p>
-    {:else if knowledge.checkIssue === 'login'}<p role="status">请登录团队知识服务后重试。</p>
-    {:else if knowledge.checkIssue}<p role="status">暂时无法检查知识包更新，请稍后重试。</p>{/if}
-  {/if}
-{/snippet}
 
 {#snippet repairPrompt(issue: string, prompt: string)}
   {@const copied = copyMessage === copiedUpdateHelp}
@@ -2187,7 +1922,6 @@
       {:else if reviewedCatalog && !releases.connector && connectorUpdate.phase === 'failed' && updateIssue(connectorUpdate) === 'release_changed'}
         <p role="status">暂时没有可获取的正式版本。</p>
       {/if}
-      {@render knowledgeControls()}
       {#if updateNotice && !feedback}<p role="status">{updateNotice}</p>{/if}
       {#if token && (connection === 'incompatible' || connectorUpdate.phase === 'waiting' || migrationTarget)}
         {#key token}<DoubaoUpdateInteractions {api} />{/key}
@@ -2233,9 +1967,9 @@
 {/snippet}
 
 <svelte:head><title>{pluginName}</title></svelte:head>
-<svelte:window onfocus={refreshTeamOnReturn} onkeydown={windowKeydown} oninput={dismiss}
+<svelte:window onfocus={refreshOnReturn} onkeydown={windowKeydown} oninput={dismiss}
   onpointerdown={(e) => { if (popover && !footer?.contains(e.target as Node)) popover = null; }} />
-<svelte:document onvisibilitychange={refreshTeamOnReturn} />
+<svelte:document onvisibilitychange={refreshOnReturn} />
 
 <main id="vd-frame" class="vd-frame vd-theme-dark" class:is-minimized={minimized} class:is-busy={processing}
   bind:this={panel} style:--mini-tone={mini.color} tabindex="-1">
@@ -2273,8 +2007,8 @@
         <span class="vd-status-dot" class:is-online={!pending && connected} class:is-waiting={pending} aria-hidden="true"></span>
         <span id="conn-label">{switching ? '正在更新' : connectionLabel}</span>
       </span>
-      <button id="settings-btn" type="button" class="vd-icon-btn" class:has-update={hasUpdate || knowledgeAttention} class:is-active={view==='settings'}
-        aria-label="连接设置" title={hasUpdate || knowledgeAttention ? '连接设置，有更新状态' : '连接设置'}
+      <button id="settings-btn" type="button" class="vd-icon-btn" class:has-update={hasUpdate} class:is-active={view==='settings'}
+        aria-label="连接设置" title={hasUpdate ? '连接设置，有更新状态' : '连接设置'}
         aria-pressed={view === 'settings'} disabled={connection==='initial'} onclick={() => showView(view === 'settings' && (draft || !token) ? (token ? 'chat' : 'setup') : 'settings')}>
         {@html icon('settings')}
       </button>
@@ -2403,7 +2137,7 @@
             <input id="popover-search" type="text" class="vd-search-input" bind:this={searchInput} bind:value={query}
               onkeydown={e => picker?.keydown(e)} placeholder="搜索技能名称、作者、简介或 /命令…" />
           </div>
-          <DoubaoSkillList bind:this={picker} {skills} {skill} selectedKey={draft?.skillKey || ''} {accountScope} hasTeamConfig={!!teamConfig} {favorites} {favorite} {choose} {query} compact bind:otherExpanded notice={teamStatusMessage} />
+          <DoubaoSkillList bind:this={picker} {skills} {skill} selectedKey={draft?.skillKey || ''} {accountScope} hasTeamConfig={!!teamConfig} {favorites} {favorite} {choose} {query} compact bind:otherExpanded />
         </div>
       {:else if popover === 'run'}
         <DoubaoRun models={capabilities?.models || []} {model} {changeModel} bind:effort {effortLabels}
@@ -2442,76 +2176,26 @@
         <div class="vd-page-heading">
           <div style="display:flex;align-items:baseline;gap:9px">
             <h2 tabindex="-1" bind:this={viewHeading}>全部技能</h2>
-            {#if hasSkills || !showTeamGuide}<span id="skills-count-badge" class="vd-count-badge">{skills.filter(s => s.ready).length} 个可用</span>{/if}
+            <span id="skills-count-badge" class="vd-count-badge">{skills.filter(s => s.ready).length} 个可用</span>
           </div>
           <div class="vd-header-actions">
-            {#if hasSkills || !showTeamGuide}{@render refresh('page','技能列表')}{/if}
+            {@render refresh('page','技能列表')}
             <button id="page-close-btn" type="button" class="vd-icon-btn" title="返回对话" aria-label="返回对话" onclick={() => showView('chat')}>{@html icon('close')}</button>
           </div>
         </div>
-        {#if hasSkills || !showTeamGuide}
-          <input id="page-search" type="text" class="vd-search-input" placeholder="搜索技能名称、作者、简介或 /命令…" bind:this={searchInput} bind:value={query} />
-          {#if hasTeamSkills}
-            <div class="vd-segments" role="group" aria-label="筛选技能">
-              {#each [['all','全部'],['curated','仅精选'],['community','设计师贡献']] as [key,label]}
-                <button type="button" data-tier={key} class:is-active={tier===key} aria-pressed={tier===key} onclick={() => tier=key}>{label}</button>
-              {/each}
-            </div>
-          {/if}
-        {/if}
-      </div>
-      {#if showTeamGuide && !hasSkills}
-        {@const syncing = !!skillSyncRequest}
-        {@const manualSync = canSyncTeam(capabilities)}
-        <div class="vd-team-guide vd-scroll">
-          {#if syncing || (team.issue === 'syncing' && !skillSyncError)}
-            <h3>{@html icon('skill', 16)}正在同步团队技能</h3>
-            <p role="status">技能就绪后会自动显示，可先返回对话。</p>
-          {:else if team.status === 'missing' || team.issue === 'disabled' || (manualSync && skillSyncError)}
-            <h3>{@html icon('skill', 16)}启用团队知识包</h3>
-            <p>{@render installTeam(team.issue === 'disabled')}</p>
-            {#if !manualSync}
-              <p>连接器更新后即可一键同步。旧版可在豆包工作新建任务并发送一条消息，再回来刷新。</p>
-            {/if}
-          {:else}
-            <p role="status">{teamStatusMessage || '暂时无法读取团队技能，请稍后刷新。'}</p>
-          {/if}
-          {#if manualSync}
-            {#if !syncing && (!capabilities.passiveTeamSync || capabilities.canRetryTeamSync)}
-              <p class="vd-sync-note">必要时会在独立的豆包会话里发一次「你好」。</p>
-            {/if}
-            {#if skillSyncError}<p role="status">{skillSyncError}</p>{/if}
-            <button type="button" class="vd-action is-compact is-signal" disabled={refreshBusy || refreshing || updating}
-              aria-busy={syncing} onclick={syncTeamAfterInstall}>
-              {@html icon('refresh', 14)}{syncing ? '正在同步技能…' : skillSyncError ? '重新同步' : team.issue === 'disabled' ? '已启用，同步技能' : '已安装，同步技能'}
-            </button>
-          {:else}
-            <button type="button" class="vd-action is-compact is-primary" disabled={refreshBusy || refreshing || updating}
-              onclick={() => refreshFrom('技能列表')}>{@html icon('refresh', 14)}{refreshBusy || refreshing ? '刷新中…' : '刷新技能'}</button>
-          {/if}
-        </div>
-      {:else}
-        {#if showTeamGuide}
-          {@const syncing = !!skillSyncRequest}
-          {@const manualSync = canSyncTeam(capabilities)}
-          <div class="vd-empty is-inline" style="margin:0 16px 8px;text-align:left">
-            <span>{teamStatusMessage || '团队技能尚未就绪，可先使用下方其他技能。'}</span>
-            {#if manualSync}
-              <button type="button" class="vd-action is-compact is-signal" style="margin-top:8px" disabled={refreshBusy || refreshing || updating}
-                aria-busy={syncing} onclick={syncTeamAfterInstall}>
-                {@html icon('refresh', 14)}{syncing ? '正在同步技能…' : skillSyncError ? '重新同步' : team.issue === 'disabled' ? '已启用，同步技能' : '已安装，同步技能'}
-              </button>
-            {/if}
+        <input id="page-search" type="text" class="vd-search-input" placeholder="搜索技能名称、作者、简介或 /命令…" bind:this={searchInput} bind:value={query} />
+        {#if hasTeamSkills}
+          <div class="vd-segments" role="group" aria-label="筛选技能">
+            {#each [['all','全部'],['curated','仅精选'],['community','设计师贡献']] as [key,label]}
+              <button type="button" data-tier={key} class:is-active={tier===key} aria-pressed={tier===key} onclick={() => tier=key}>{label}</button>
+            {/each}
           </div>
         {/if}
-        <DoubaoSkillList {skills} {skill} selectedKey={draft?.skillKey || ''} {accountScope} hasTeamConfig={!!teamConfig} {favorites} {favorite} {choose} {query} {tier} bind:otherExpanded notice={showTeamGuide ? '' : teamStatusMessage} />
-        <div class="vd-skills-foot">
-          <span>{team?.packages?.[0]?.source === 'preview' ? '仅限开发环境' : '技能由豆包工作同步'}{team?.nativeUpdates && teamVersion ? ' · ' + teamVersion : ''}</span>
-          {#if team?.status === 'missing' && teamConfig && !teamConfig.enterpriseOnly && !knowledge}
-            <a href={teamConfig.installUrl} target="_blank" rel="noopener noreferrer" onclick={() => teamInstallPending = true}>安装团队技能</a>
-          {/if}
-        </div>
-      {/if}
+      </div>
+      <DoubaoSkillList {skills} {skill} selectedKey={draft?.skillKey || ''} {accountScope} hasTeamConfig={!!teamConfig} {favorites} {favorite} {choose} {query} {tier} bind:otherExpanded />
+      <div class="vd-skills-foot">
+        <span>技能由豆包工作同步</span>
+      </div>
     </div>
   {:else if view === 'settings'}
     <section id="view-settings" class="vd-settings-page" aria-labelledby="settings-title">

@@ -20,9 +20,7 @@ test('Mac runs the copied command once, rejecting a changed launcher, tag or pac
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vd quick setup '));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const setup = createSetup();
-  const team = { skillPackage:'example', enterpriseOnly:true, configRevision:1,
-    native:{ name:'example', version:'1.0.0', skills:{ example:'a'.repeat(64) },
-      updates:{ anchor:'example', ids:{ example:'123456789' }, publicKey:'b'.repeat(64) } } };
+  const team = { skillPackage: 'example', enterpriseOnly: true };
   const url = releasesPage + '/download/v' + VERSION;
   const command = preparationInstruction({ setup, team, platform:'MacIntel' }).split('\n')
     .find(line => line.includes(url + '/vizzie-setup.sh'));

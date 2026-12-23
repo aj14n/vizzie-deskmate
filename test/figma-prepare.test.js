@@ -201,42 +201,16 @@ test('plugin ID and private plugin API flags resolve safely from environment', (
   assert.equal(resolvePrivatePluginApi({ VIZZIE_ENABLE_PRIVATE_PLUGIN_API: 'true' }), true);
 });
 
-test('organization builds require a public verification policy and keep it out of the setup instruction', async t => {
+test('organization builds accept enterpriseOnly team settings without native-skills.json', async t => {
   const { preparationInstruction, createSetup } = await import('../src/doubao-onboarding.js');
   const dir = await directory(t), file = path.join(dir, 'team.json');
-  const catalog = path.join(dir, 'native-skills.json');
   const team = { enterpriseOnly: true, skillPackage: 'private-example' };
-  const native = { name: team.skillPackage, version: '1.0.0', skills: { example: 'a'.repeat(64) },
-    updates: { anchor: 'example', ids: { example: '123456789' }, publicKey: 'b'.repeat(64) } };
   await fs.writeFile(file, JSON.stringify(team));
-  await assert.rejects(readExternalTeamConfig(file), /native-skills/);
-  await fs.writeFile(catalog, JSON.stringify({ ...native, privateKey: 'never' }));
-  await assert.rejects(readExternalTeamConfig(file), /native-skills/);
-  await fs.writeFile(catalog, JSON.stringify(native));
   const { config } = await readExternalTeamConfig(file);
-  assert.deepEqual(config, { ...team, configRevision: 1, native });
+  assert.deepEqual(config, team);
   const setup = createSetup();
-  const assets = setupAssets(Buffer.from('mac'), Buffer.from('windows'));
-  const challenge = createHash('sha256').update(setup.verifier).digest('hex');
-  for (const [platform, file] of [['MacIntel', 'vizzie-setup.sh'], ['Win32', 'vizzie-setup.ps1']]) {
-    const text = preparationInstruction({ setup, team: config, platform });
-    assert.ok(text.includes('https://github.com/aj14n/vizzie-deskmate/releases/download/v' + VERSION + '/' + file));
-    assert.ok(text.includes(createHash('sha256').update(assets[file]).digest('hex')));
-    assert.equal(text.split(challenge).length, 2);
-    assert.equal(text.match(/curl(?:\.exe)? -qfsSL/g).length, 1);
-    assert.doesNotMatch(text, /<版本>|<平台>|api\.github\.com|vizzie-setup\.json/);
-    const launcher = assets[file].toString();
-    assert.ok(launcher.includes(setupFeed));
-    assert.match(launcher, /--agent\s+--setup-challenge\s+\S+\s+--panel-config\s*$/m);
-    assert.match(text, /知识包.*可选/);
-    assert.match(text, /knowledge\.phase.*pending.*无需等待/);
-    assert.match(text, /扫码.*手机.*确认/);
-    assert.match(text, /重试.*完整安装命令/);
-    assert.match(text, /仅当.*approved.*true.*10\s*分钟.*Figma/);
-    assert.doesNotMatch(text, /提醒我.*启用团队插件/);
-    for (const secret of [setup.verifier, team.skillPackage, native.updates.publicKey, '--skill-package', '--skill-version']) {
-      assert.ok(!(text + launcher).includes(secret));
-    }
-  }
-  assert.throws(() => preparationInstruction({ setup, team: config, platform: 'Linux' }), /桌面版/);
+  const text = preparationInstruction({ setup, team: config, platform: 'MacIntel' });
+  assert.ok(text.includes('https://github.com/aj14n/vizzie-deskmate/releases/download/v' + VERSION + '/vizzie-setup.sh'));
+  assert.match(text, /知识包为可选功能/);
+  assert.ok(!text.includes(setup.verifier));
 });

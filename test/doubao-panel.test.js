@@ -10,10 +10,8 @@ async function session({ $, tick, native, check }) {
   document.head.append(config);
   const capabilities = {
     connected: true, canvas: { protocol: 4 }, detachedSelection: true, models: [{ id: 'model' }],
-    permissionOptions: [{ value: 'ask_risky' }, { value: 'ask_always' }], teamSkillProtocol: 1,
-    team: { nativeUpdates: true, status: 'ready', packages: [{ source: 'enterprise', version: '2.0.0', skills: [
-      { name: 'poster', available: true, verified: true, packageHash: 'digest' },
-    ] }] },
+    permissionOptions: [{ value: 'ask_risky' }, { value: 'ask_always' }], accountSkillProtocol: 1,
+    skills: [{ name: 'poster', key: 'plugin:poster', scope: 'plugin', sourceType: 'plugin', available: true, verified: true }],
   };
   const [a, b, c] = ['A', 'B', 'C'].map(id => ({ id, title: id, state: 'idle', seq: 0, events: [], updatedAt: Date.now() }));
   Object.assign(a, { state: 'failed', permissionMode: 'always_allow', seq: 2, events: [
@@ -106,8 +104,7 @@ test('selection and retry belong to the original draft across chats and pages', 
   check(first?.path === '/chats/A/turn' && first.panelId === figma.panelId && first.requestId === snapshot.requestId &&
     snapshot.chatId === a.id && snapshot.previewBudget === 16 * 1024 * 1024 - 3, 'snapshot owner or budget');
   check(first.skill === 'poster' && first.prompt === ' design' && first.permissionMode === 'ask_risky' &&
-    first.expectedTeamVersion === '2.0.0' && first.minimumSkillVersion === '1.0.0' && first.expectedSkillHash === 'digest' &&
-    first.scope === 'team' && first.attachments[0].data === 'YWJj', 'lost the original skill, attachment or permission');
+    first.expectedSkillScope === 'plugin' && first.expectedSkillKey === 'plugin:poster' && first.attachments[0].data === 'YWJj', 'lost the original skill, attachment or permission');
   first.resolve(Response.json({}));
   emit(a, first, 'user', { text: first.prompt });
   await tick();

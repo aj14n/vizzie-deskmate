@@ -15,7 +15,6 @@ import { WebSocket } from 'ws';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { createDoubaoBridge, validateTurn } from '../bridge/doubao-server.js';
-import { discoverTeamPackage } from '../bridge/doubao-discovery.js';
 import { canvasInstructions } from '../bridge/doubao-mcp.js';
 import { CANVAS_PROTOCOL, EXPORT_CHUNK_BYTES } from '../bridge/doubao-operation-contract.js';
 import { CANVAS_CALL_ID_META, mcpConfigFile } from '../bridge/doubao-mcp-connection.js';
@@ -43,8 +42,6 @@ const selection={fileKey:'fileA',pageId:'1:2',pageName:'验收页',nodes:[]};
 const body=()=>({requestId:randomUUID(),prompt:'创建示例徽章 https://example.test/doc',selection,model:'sol',effort:'medium'});
 const exec = promisify(execFile);
 const startupError = () => Object.assign(Error('Internal error: MCP server startup failed.'), { code: -32603 });
-const skillPackageHeader = 'X-Vizzie-Skill-Package';
-const teamHeader = name => ({ [skillPackageHeader]: name });
 class FakeACP {
   prompts=[];pending=new Map();config=new Map();registrations=[];responses=[];clients=new Map();
   createClient(options) {
@@ -1575,84 +1572,6 @@ test('malformed and oversized unpaired websocket frames cannot stop the bridge o
   await request(`/chats/${chat.id}/cancel`,{requestId:chat.requestId});await until(()=>chat.state==='cancelled');
 });
 
-test('pairing scopes the installed skill catalog to each panel and the current user', async t => {
-  const fake = new FakeACP();
-  let availableCommands = [];
-  fake.onRegister = ({ process, sessionId }) => {
-    process.emit('notification', { method: 'session/update', params: { sessionId,
-      update: { sessionUpdate: 'available_commands_update', availableCommands },
-    } });
-  };
-  const inspected = [];
-  const { request, root, url } = await fixture(t, { fake, discoverTeam: (user, commands, _, name) => {
-    inspected.push({ user, name });
-    return discoverTeamPackage(user, commands, path.join(root, 'doubao'), name);
-  } });
-  const teamA = 'example-team-a', teamB = 'example-team-b';
-  const capabilities = async name => (await request('/capabilities', undefined, name ? teamHeader(name) : {})).json();
-  const refresh = async name => (await request('/refresh', {}, name ? teamHeader(name) : {})).json();
-  async function install(user, name, skill) {
-    const workspace = path.join(root, 'doubao', 'agent_mode', user, 'workspace');
-    const plugin = path.join(workspace, 'plugins', name);
-    const cached = path.join(plugin, 'skills', skill);
-    const runtime = path.join(workspace, '.user_skills', skill);
-    await fs.mkdir(cached, { recursive: true });
-    await fs.writeFile(path.join(plugin, 'plugin.json'), JSON.stringify({ name, version: '0.2.4' }));
-    await fs.writeFile(path.join(cached, 'SKILL.md'), '# Example skill\n');
-    await fs.cp(cached, runtime, { recursive: true });
-  }
-
-  const preflight = await fetch(url + '/capabilities', { method: 'OPTIONS', headers: {
-    Origin: 'null', 'Access-Control-Request-Method': 'GET',
-    'Access-Control-Request-Headers': `authorization, ${skillPackageHeader.toLowerCase()}`,
-  } });
-  assert.equal(preflight.status, 200);
-  assert.equal(preflight.headers.get('Access-Control-Allow-Origin'), 'null');
-  assert.ok(preflight.headers.get('Access-Control-Allow-Headers').includes(skillPackageHeader));
-  assert.equal((await fetch(url + '/capabilities', { headers: teamHeader(teamA) })).status, 401);
-  assert.equal((await request('/capabilities', undefined, { ...teamHeader(teamA), Origin: 'https://example.test' })).status, 403);
-  for (const invalid of ['', 'a,b', '../example-team-a', 'https://example.test/', 'a'.repeat(129)]) {
-    assert.equal((await request('/capabilities', undefined, teamHeader(invalid))).status, 400);
-  }
-  const health = await (await fetch(url + '/health', { headers: teamHeader(teamA) })).json();
-  assert.equal(health.team, undefined);
-  const generic = await capabilities();
-  assert.equal(generic.teamSkillProtocol, 1);
-  assert.equal(generic.team.status, 'unconfigured');
-  assert.deepEqual(inspected, []);
-
-  assert.equal((await capabilities(teamA)).team.status, 'missing');
-  await Promise.all([install('1234', teamA, 'check'), install('5678', teamB, 'inspect')]);
-  assert.equal((await capabilities(teamA)).team.status, 'unavailable');
-  availableCommands = [{ name: 'check' }, { name: 'inspect' }];
-  const [first, second, plain] = await Promise.all([refresh(teamA), refresh(teamB), refresh()]);
-  assert.equal(first.team.status, 'ready');
-  assert.equal(first.team.packages[0].name, teamA);
-  assert.deepEqual(first.team.packages[0].skills.map(skill => skill.name), ['check']);
-  assert.equal(second.team.status, 'missing');
-  assert.deepEqual(plain.team, generic.team);
-
-  await install('1234', teamB, 'inspect');
-  const reconnected = await capabilities(teamB);
-  assert.equal(reconnected.team.status, 'ready');
-  assert.deepEqual(reconnected.team.packages[0].skills.map(skill => skill.name), ['inspect']);
-  assert.deepEqual((await capabilities(teamA)).team, first.team);
-  assert.deepEqual((await capabilities()).team, generic.team);
-  assert.ok(inspected.every(call => call.user === '1234' && [teamA, teamB].includes(call.name)));
-  assert.doesNotMatch(JSON.stringify(first.team),/SKILL\.md|entryFile/);
-  const {id}=await createChat(request);
-  const input={...body(),skill:'check',prompt:'原文',attachments:[{name:'brief.txt',mimeType:'text/plain',data:'eA=='}]};
-  assert.equal((await request('/chats/'+id+'/turn',input,teamHeader(teamA))).status,202);
-  await until(()=>fake.prompts.length===1);
-  const prompt=fake.prompts[0];
-  assert.equal(prompt.text,'/check 原文');
-  assert.deepEqual(promptResources(prompt).map(r=>r.name),['brief.txt']);
-  const file=path.join(root,'doubao','agent_mode','1234','workspace','plugins',teamA,'skills','check','SKILL.md');
-  prompt.process.emit('request',{method:'fs/read_text_file',id:101,params:{sessionId:prompt.id,path:file}});
-  await until(()=>fake.responses.some(r=>r.id===101));
-  assert.ok(fake.responses.find(r=>r.id===101).error);
-});
-
 test('native account verification rejects changed accounts and keeps probe diagnostics local', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-account-'));
   const accountFile = path.join(root, 'account');
@@ -1672,21 +1591,20 @@ test('native account verification rejects changed accounts and keeps probe diagn
   `, { mode: 0o755 });
   await fs.writeFile(accountFile, '1234');
   const inspected = [];
-  const bridge = await fixture(t, { binary, identity: undefined, discoverTeam: async user => {
+  const bridge = await fixture(t, { binary, identity: undefined, discoverSkills: async user => {
     inspected.push(user);
-    return { status: 'ready', packages: [{ skills: [{ name: 'previous-account-fixture' }] }] };
+    return [{ name: 'previous-account-fixture', key: 'plugin:previous-account-fixture', sourceType: 'plugin', scope: 'plugin', available: true, verified: true }];
   } });
   const { request, fake } = bridge;
-  const header = teamHeader('example-team');
-  assert.equal((await (await request('/capabilities', undefined, header)).json()).team.status, 'ready');
+  assert.equal((await (await request('/capabilities')).json()).skills.length, 1);
   await fs.writeFile(accountFile, '5678');
   for (const requestArgs of [['/capabilities', undefined], ['/refresh', {}]]) {
-    const changed = await request(...requestArgs, header);
+    const changed = await request(...requestArgs);
     assert.equal(changed.status, 400);
     const result = await changed.json();
     assert.equal(result.issue, 'account_changed');
     assert.match(result.error, /账号已切换/);
-    assert.equal(result.team, undefined);
+    assert.equal(result.skills, undefined);
   }
 
   const diagnostic = 'private-account-probe-fixture';
@@ -1697,21 +1615,22 @@ test('native account verification rejects changed accounts and keeps probe diagn
   };
   await fs.writeFile(accountFile, diagnostic);
   for (const requestArgs of [['/capabilities', undefined], ['/refresh', {}]]) {
-    const response = await request(...requestArgs, header);
+    const response = await request(...requestArgs);
     assert.equal(response.status, 200, 'a transient account probe must preserve the connector connection');
     const result = await response.text();
     assertRedacted(result);
-    const { connected, team, teamSkillProtocol } = JSON.parse(result);
+    const { connected, skills, accountSkillProtocol, accountStatus } = JSON.parse(result);
     assert.equal(connected, true);
-    assert.equal(teamSkillProtocol, 1);
-    assert.deepEqual(team, { status: 'unavailable', packages: [], issue: 'account_unavailable', message: safeMessage });
+    assert.equal(accountSkillProtocol, 1);
+    assert.equal(accountStatus, 'unavailable');
+    assert.deepEqual(skills, []);
   }
 
   const peer = await canvasPeer(t, bridge);
   const { id } = await createChat(request);
   const route = `/chats/${id}`;
   const input = { ...body(), skill: 'check' };
-  assert.equal((await request(route + '/turn', input, header)).status, 202);
+  assert.equal((await request(route + '/turn', input)).status, 202);
   await until(() => peer.messages.some(message => message.event?.kind === 'finished'));
   const finished = peer.messages.find(message => message.event?.kind === 'finished').event;
   assertRedacted(JSON.stringify(finished));
@@ -1723,106 +1642,10 @@ test('native account verification rejects changed accounts and keeps probe diagn
   assert.equal(fake.prompts.length, 0);
   assert.deepEqual(inspected, ['1234']);
   await fs.writeFile(accountFile, '1234');
-  const recovered = await request('/refresh', {}, header);
+  const recovered = await request('/refresh', {});
   assert.equal(recovered.status, 200);
-  assert.equal((await recovered.json()).team.status, 'ready');
+  assert.equal((await recovered.json()).skills.length, 1);
   assert.deepEqual(inspected, ['1234', '1234']);
-});
-
-test('retries bind the selected skill to its package without disclosing the package in shared events', async t => {
-  const teamA = 'example-team-a', teamB = 'example-team-b';
-  const { b, fake, request, root, url } = await fixture(t, { discoverTeam: async (_user, _commands, _root, name) => ({
-    status: 'ready', packages: [{ source:'native', name, version: '0.2.4', skills: [{ name: 'check', available: true, verified: true, packageHash: 'example-hash' }] }],
-  }) });
-  const peer = await canvasPeer(t, { url, root });
-  assert.deepEqual(peer.messages[0], { type: 'ready' });
-  const unpaired = new WebSocket(url.replace('http:', 'ws:') + '/events', { headers: teamHeader(teamA), origin: 'null' });
-  t.after(() => unpaired.close());
-  await once(unpaired, 'open');
-  const rejected = once(unpaired, 'close');
-  unpaired.send(JSON.stringify({ type: 'hello', token: 'wrong' }));
-  await rejected;
-
-  const { id } = await createChat(request);
-  const route = `/chats/${id}`;
-  const input = { ...body(), skill: 'check', expectedTeamVersion: '0.2.4', expectedSkillHash: 'example-hash' };
-  assert.equal((await request(route + '/turn', input)).status, 400);
-  assert.equal((await request(route + '/turn', input, teamHeader(teamA))).status, 202);
-  await until(() => fake.prompts.length === 1);
-  assert.equal(fake.prompts[0].text, '/check '+input.prompt);
-  assert.deepEqual(promptResources(fake.prompts[0]), []);
-  assert.equal((await request(route + '/turn', input, teamHeader(teamA))).status, 200);
-  assert.equal((await request(route + '/turn', input, teamHeader(teamB))).status, 409);
-  assert.equal((await request(route + '/turn', input)).status, 409);
-  const chat = b.store.get(id);
-  fake.pending.get(chat.sessionId)({ stopReason: 'end_turn' });
-  await until(() => peer.messages.some(message => message.event?.kind === 'finished'));
-  const history = await (await request(route + '/events')).json();
-  assert.doesNotMatch(JSON.stringify([peer.messages, history, chat]), /example-team-[ab]|cachedTeamVersion|"kind":"team"/);
-
-  const plain = body();
-  assert.equal((await request(route + '/turn', plain)).status, 202);
-  assert.equal((await request(route + '/turn', plain, teamHeader(teamB))).status, 200);
-  await until(() => fake.prompts.length === 2);
-  assert.equal(fake.prompts[1].text, plain.prompt);
-  fake.pending.get(chat.sessionId)({ stopReason: 'end_turn' });
-  await until(() => chat.state === 'done');
-});
-
-test('a partial team package validates the selected skill again before each native prompt',async t=>{
-  const a={name:'A',available:true,verified:true,packageHash:'a'};
-  const bSkill={name:'B',available:true,verified:false,packageHash:'b',reason:'待同步'};
-  const pkg={source:'native',version:'0.2.4',skills:[a,bSkill]};
-  const {b,fake,request}=await fixture(t,{discoverTeam:async()=>({status:bSkill.verified?'ready':'partial',packages:[pkg]})});
-  const chat=await createChat(request);
-  async function submit(skill,hash,version,expectedError){
-    const previous=fake.prompts.length;
-    await request(`/chats/${chat.id}/turn`,{...body(),skill,expectedTeamVersion:version,expectedSkillHash:hash},teamHeader('example-team'));
-    if(expectedError){
-      await until(()=>b.store.get(chat.id).state==='failed');
-      assert.match(b.store.get(chat.id).events.filter(e=>e.kind==='finished').at(-1).data.error,expectedError);
-      assert.equal(fake.prompts.length,previous);
-    }else{
-      await until(()=>fake.prompts.length===previous+1);
-      assert.equal(fake.prompts.at(-1).text,'/'+skill+' '+body().prompt);
-      assert.deepEqual(promptResources(fake.prompts.at(-1)),[]);
-      fake.pending.get(b.store.get(chat.id).sessionId)({stopReason:'end_turn'});
-      await until(()=>b.store.get(chat.id).state==='done');
-    }
-  }
-  await submit('A','a',pkg.version);
-  await submit('B','b',pkg.version,/待同步/);
-  bSkill.verified=true;
-  await submit('B','b',pkg.version);
-  await submit('A','old',pkg.version,/刷新/);
-  await submit('A','a','old',/刷新/);
-});
-
-test('skill turns enforce the minimum skill version independently of the selected digest and retry ID', async t => {
-  const pkg = { source:'native', version: '0.3.9', skills: [{ name: 'check', available: true, verified: true, packageHash: 'hash' }] };
-  const { b, fake, request } = await fixture(t, {
-    discoverTeam: async () => ({ status: 'partial', packages: [pkg] }),
-  });
-  const { id } = await createChat(request);
-  const send = input => request('/chats/' + id + '/turn', input, teamHeader('demo'));
-  const skill = { skill: 'check', expectedSkillHash: 'hash', minimumSkillVersion: '0.3.10' };
-  const input = { ...body(), ...skill, expectedTeamVersion: pkg.version };
-  assert.equal((await send(input)).status, 202);
-  const chat = b.store.get(id);
-  await until(() => chat.state === 'failed' || fake.prompts.length);
-  assert.equal(fake.prompts.length, 0);
-  assert.match(chat.events.findLast(e => e.kind === 'finished').data.error, /0\.3\.10/);
-  assert.equal((await send(input)).status, 200);
-  assert.equal((await send({ ...input, minimumSkillVersion: '0.3.9' })).status, 409);
-  assert.equal((await send({ ...body(), ...skill, minimumSkillVersion: 'invalid' })).status, 400);
-  for (const version of [undefined, '0.3.10', '0.4.0']) {
-    if (version) pkg.version = version;
-    assert.equal((await send({ ...body(), ...(version ? skill : {}) })).status, 202);
-    await until(() => fake.pending.has(chat.sessionId));
-    fake.pending.get(chat.sessionId)({ stopReason: 'end_turn' });
-    await until(() => chat.state === 'done');
-  }
-  assert.deepEqual(fake.prompts.map(p=>p.text.startsWith('/check ')), [false, true, true]);
 });
 
 test('fresh VD chats start without permission escalation and preserve subsequent user choices and legacy history', async t => {
@@ -2216,71 +2039,23 @@ test('disconnect discards an incomplete export and a false success cannot claim 
   assert.equal(chat.events.some(e=>e.kind==='export'),false);
 });
 
-test('first knowledge install restarts process-cached discovery without creating a design task',async t=>{
-  const {default:JSZip}=await import('jszip');
-  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'vd-team-cold-')));
-  t.after(()=>fs.rm(root,{recursive:true,force:true}));
-  const zip=new JSZip();zip.file('plugin.json',JSON.stringify({name:'example-team',version:'0.3.0'}));
-  zip.file('skills/sample-badge/SKILL.md','---\nname: sample-badge\ndescription: Check\n---\nRead rules.');
-  const names=['sample-badge',...Array.from({length:13},(_,i)=>`example-skill-${i+1}`)];
-  for(const name of names.slice(1))zip.file(`skills/${name}/SKILL.md`,`---\nname: ${name}\ndescription: Check\n---\nTest.`);
-  const bytes=await zip.generateAsync({type:'nodebuffer'}),fake=new FakeACP(),clients=[];
-  const {b,request}=await fixture(t,{root,fake,
-    discoverTeam: (user, commands, _, name, catalog) => discoverTeamPackage(user, commands, path.join(root, 'doubao'), name, catalog),
-    acpFactory:options=>{
-    const client=fake.createClient(options);clients.push(client);let cached=[];
-    client.start=async()=>{if(await fs.access(path.join(options.cwd,'.agents/skills/example-team/skills/sample-badge/SKILL.md')).then(()=>true,()=>false))cached=names.map(name=>({name,description:'Check'}));};
-    const create=client.create;
-    client.create=async(...args)=>{const session=await create(...args);client.emit('notification',{method:'session/update',params:{sessionId:session.sessionId,update:{sessionUpdate:'available_commands_update',availableCommands:[]}}});setTimeout(()=>client.emit('notification',{method:'session/update',params:{sessionId:session.sessionId,update:{sessionUpdate:'available_commands_update',availableCommands:cached}}}),20);return session;};
-    return client;
-  },teamPackageOptions:{name:'example-team',home:path.join(root,'home'),release:async()=>({version:'0.3.0'}),download:async()=>bytes}});
-  const scoped = (route, value, headers = {}) => request(route, value, {...teamHeader('example-team'), ...headers});
-  assert.equal((await scoped('/team-plugin/update',{version:'0.3.0',url:'https://other.test'})).status,400);
-  assert.equal((await scoped('/team-plugin/update',{version:'0.3.0'},{Authorization:'Bearer wrong'})).status,401);
-  assert.equal((await scoped('/team-plugin/update',{version:'0.3.0'})).status,202);
-  let result;
-  for(let i=0;i<100;i++){
-    result=await(await scoped('/team-plugin/update')).json();
-    if(result.phase==='done'||result.phase==='failed')break;
-    await new Promise(r=>setTimeout(r,10));
-  }
-  assert.equal((await request('/team-plugin/update')).status,404);
-  assert.equal((await request('/team-plugin/update',undefined,teamHeader('other-team'))).status,404);
-  assert.equal((await b.capabilities()).teamUpdate,undefined);
-  assert.equal(result.phase,'done');assert.equal(clients.length,2);assert.equal(clients[0].closed,true);
-  const caps=await b.capabilities('example-team');assert.equal(caps.team.status,'ready');assert.equal(caps.team.packages[0].skills.length,14);assert.equal(caps.team.packages[0].version,'0.3.0');
-  assert.equal(b.store.list().length,0);assert.equal(fake.prompts.length,0);
-
-  // A newly installed native catalog must also supersede an existing managed package.
-  await fs.writeFile(path.join(root, 'native-skills.json'), JSON.stringify({
-    name: 'example-team', version: '0.3.2', skills: { 'sample-badge': 'a'.repeat(64) },
-  }));
-  const switched = await b.capabilities('example-team');
-  assert.equal(switched.team.status, 'missing');
-  assert.equal(switched.teamUpdateProtocol, undefined);
-  assert.equal((await scoped('/team-plugin/check',{})).status,404);
-  assert.equal((await scoped('/team-plugin/update',{version:'0.3.0'})).status,404);
-});
-
-test('skill-only and attachment-only turns work without effort options and still enforce team verification', async t => {
-  const header = teamHeader('demo');
+test('skill-only and attachment-only turns work without effort options', async t => {
   const { b, fake, request } = await fixture(t, {
     models: [{ id: 'sol', name: 'Model', efforts: [] }],
-    discoverTeam: async () => ({ status: 'partial', packages: [{ source:'native', version: '0.3.2', skills: [
-      { name: 'check', available: true, verified: true },
-      { name: 'pending', available: true, verified: false },
-    ] }] }),
+    discoverSkills: async () => [
+      { name: 'check', key: 'plugin:check', sourceType: 'plugin', scope: 'plugin', available: true, verified: true },
+    ],
   });
   assert.throws(() => validateTurn({ ...body(), prompt: ' ', attachments: [] }), /请先输入/);
   for (const [input, title, state] of [
-    [{ skill: 'check' }, '/check', 'done'],
+    [{ skill: 'check', expectedSkillScope: 'plugin', expectedSkillKey: 'plugin:check' }, '/check', 'done'],
     [{ attachments: [{ name: 'brief.txt', data: 'YQ==', mimeType: 'text/plain' }] }, 'brief.txt', 'done'],
-    [{ skill: 'pending' }, '/pending', 'failed'],
+    [{ skill: 'pending', expectedSkillScope: 'plugin', expectedSkillKey: 'plugin:pending' }, '/pending', 'failed'],
   ]) {
     const { id } = await createChat(request);
     const route = '/chats/' + id + '/turn';
     const turn = { ...body(), prompt: '', effort: '', ...input };
-    assert.equal((await request(route, turn, header)).status, 202);
+    assert.equal((await request(route, turn)).status, 202);
     const chat = b.store.get(id);
     assert.equal(chat.title, title);
     if (state === 'done') {
@@ -2348,91 +2123,36 @@ test('Agent setup requires installer approval and the original plugin verifier, 
 });
 
 
-test('a verified skill is sent at the selected position without a hidden skill attachment', async t => {
+test('a selected skill is sent at the selected position without a hidden skill attachment', async t => {
   const { b, fake, request } = await fixture(t, {
-    discoverTeam: async () => ({ status: 'ready', packages: [{ source:'native', version:'0.3.4',
-      skills:[{ name:'check', available:true, verified:true, packageHash:'abc' }] }] }),
+    discoverSkills: async () => [
+      { name: 'check', key: 'plugin:check', sourceType: 'plugin', scope: 'plugin', available: true, verified: true },
+    ],
   });
   const { id } = await createChat(request);
-  const input = { ...body(), prompt: 'Inspect the page', skillOffset:8, skill: 'check', expectedSkillHash:'abc' };
-  assert.equal((await request('/chats/' + id + '/turn', input, teamHeader('demo'))).status, 202);
+  const input = { ...body(), prompt: 'Inspect the page', skillOffset: 8, skill: 'check', expectedSkillScope: 'plugin', expectedSkillKey: 'plugin:check' };
+  assert.equal((await request('/chats/' + id + '/turn', input)).status, 202);
   await until(() => fake.prompts.length === 1);
   const prompt = fake.prompts[0];
-  assert.equal(prompt.text,'Inspect /check the page');
-  assert.deepEqual(promptResources(prompt),[]);
-  fake.pending.get(b.store.get(id).sessionId)({ stopReason:'end_turn' });
+  assert.equal(prompt.text, 'Inspect /check the page');
+  assert.deepEqual(promptResources(prompt), []);
+  fake.pending.get(b.store.get(id).sessionId)({ stopReason: 'end_turn' });
   await until(() => b.store.get(id).state === 'done');
 });
 
-test('a native skill removed during session startup never reaches the agent', async t => {
+test('a skill removed during session startup never reaches the agent', async t => {
   let discoveries = 0;
   const { b, fake, request } = await fixture(t, {
-    discoverTeam: async () => ++discoveries === 1
-      ? { status:'ready', packages:[{ source:'native', version:'0.3.4',
-          skills:[{ name:'check', available:true, verified:true, packageHash:'abc' }] }] }
-      : { status:'missing', packages:[], message:'Skill removed' },
+    discoverSkills: async () => ++discoveries === 1
+      ? [{ name: 'check', key: 'plugin:check', sourceType: 'plugin', scope: 'plugin', available: true, verified: true }]
+      : [],
   });
   const { id } = await createChat(request);
-  const input = { ...body(), skill:'check' };
-  assert.equal((await request('/chats/' + id + '/turn', input, teamHeader('demo'))).status, 202);
+  const input = { ...body(), skill: 'check', expectedSkillScope: 'plugin', expectedSkillKey: 'plugin:check' };
+  assert.equal((await request('/chats/' + id + '/turn', input)).status, 202);
   await until(() => b.store.get(id).state === 'failed' || fake.prompts.length);
   assert.equal(fake.prompts.length, 0);
-  assert.equal(b.store.get(id).events.findLast(e => e.kind === 'finished').data.error, 'Skill removed');
-});
-
-test('the installed minimum skill version applies even if a client omits or lowers its minimum', async t => {
-  const { root, b, fake, request } = await fixture(t, {
-    discoverTeam: async (user, commands, directory, name, catalog) => ({ status: 'ready', packages: [{
-      name, version: catalog.version, source: 'native', skills: [{ name: 'check', verified: true, available: true }],
-    }] }),
-  });
-  const catalog = { name: 'demo', version: '0.3.9', minimumSkillVersion: '0.3.10', skills: { check: 'a'.repeat(64) } };
-  await fs.writeFile(path.join(root, 'native-skills.json'), JSON.stringify(catalog));
-  assert.equal((await b.capabilities('demo')).team.status, 'outdated');
-  assert.equal((await b.capabilities('other')).team.status, 'ready');
-  for (const minimumSkillVersion of [undefined, '0.3.1', '0.3.11']) {
-    const { id } = await createChat(request);
-    const input = { ...body(), skill: 'check', minimumSkillVersion };
-    assert.equal((await request('/chats/' + id + '/turn', input, teamHeader('demo'))).status, 202);
-    const chat = b.store.get(id);
-    await until(() => chat.state === 'failed' || fake.prompts.length);
-    assert.equal(fake.prompts.length, 0);
-    const error = chat.events.findLast(e => e.kind === 'finished').data.error;
-    assert.ok(error.includes(minimumSkillVersion === '0.3.11' ? '0.3.11' : '0.3.10'));
-  }
-});
-
-test('only the paired panel can install a scoped enterprise policy, older panels cannot revert it', async t => {
-  const { request, url, root } = await fixture(t, {
-    discoverTeam: async (_, commands, source, name, native) => {
-      assert.equal(name, native.name);
-      return { status: 'missing', packages: [] };
-    },
-  });
-  const route = '/team-plugin/config', file = path.join(root, 'native-skills.json');
-  const headers = { 'X-Vizzie-Skill-Package': 'demo' };
-  const native = { name: 'demo', version: '1.0.0', skills: { card: 'a'.repeat(64) },
-    updates: { anchor: 'card', ids: { card: '123' }, publicKey: 'b'.repeat(64) } };
-  const config = { enterpriseOnly: true, skillPackage: 'demo', configRevision: 1, native };
-  assert.equal((await fetch(url + route, { method: 'POST', body: JSON.stringify(config), headers })).status, 401);
-  assert.equal((await request(route, config)).status, 400);
-  assert.equal((await request(route, config, { 'X-Vizzie-Skill-Package': 'other' })).status, 409);
-  assert.equal((await request(route, { ...config, native: { ...native, updates: null } }, headers)).status, 409);
-  await assert.rejects(fs.access(file), { code: 'ENOENT' });
-  const result = await (await request(route, config, headers)).json();
-  assert.equal(result.team.nativeUpdates, true);
-  assert.equal(result.teamConfigProtocol, 1);
-  const other = await request('/capabilities', undefined, { 'X-Vizzie-Skill-Package': 'other' });
-  assert.equal((await other.json()).team.status, 'missing');
-  assert.ok(!JSON.stringify(result).includes(native.updates.publicKey));
-  const stat = await fs.stat(file);
-  assert.equal((await request(route, config, headers)).status, 200);
-  assert.equal((await fs.stat(file)).ino, stat.ino);
-  const revised = { ...config, minimumSkillVersion: '1.0.1' };
-  assert.equal((await request(route, revised, headers)).status, 409);
-  assert.equal((await request(route, { ...revised, configRevision: 2 }, headers)).status, 200);
-  assert.equal((await request(route, config, headers)).status, 200);
-  assert.equal(JSON.parse(await fs.readFile(file)).minimumSkillVersion, '1.0.1');
+  assert.match(b.store.get(id).events.findLast(e => e.kind === 'finished').data.error, /不可用|刷新/);
 });
 
 test('automatic updates cannot be disabled via old preferences', async t => {
@@ -2519,140 +2239,6 @@ test('16 MiB of attachments take priority over previews without losing layer met
   const mcp = await nativeClient(t, fake, chat.id);
   const context = await mcp.callTool({ name: 'figma_context', arguments: {} });
   assert.deepEqual(JSON.parse(context.content[0].text).nodes, nodes.map(({ previewDataUrl, ...node }) => node));
-});
-
-async function enterpriseSyncFixture(t, discoverTeam) {
-  const f = await fixture(t, { discoverTeam });
-  const native = { name: 'demo', version: '0.3.4', skills: { card: 'a'.repeat(64) },
-    updates: { anchor: 'card', ids: { card: '123' }, publicKey: 'b'.repeat(64) } };
-  const header = teamHeader('demo');
-  const policy = { enterpriseOnly: true, skillPackage: 'demo', configRevision: 1, native };
-  const caps = await (await f.request('/team-plugin/config', policy, header)).json();
-  return { ...f, caps, header, sync: () => f.request('/team-plugin/sync', {}, header) };
-}
-
-test('explicit team sync is scoped and uses a separate empty session before considering a greeting', async t => {
-  let ready = false;
-  const { request, caps, header, sync, fake, b } = await enterpriseSyncFixture(t, async () =>
-    ready ? {status:'ready', packages:[{source:'native',version:'0.3.4',skills:[{name:'card',verified:true,available:true}]}]}
-      : {status:'missing',packages:[]});
-  assert.equal(caps.teamSyncProtocol, 1);
-  assert.equal(caps.passiveTeamSync,true);
-  assert.equal((await b.capabilities()).teamSyncProtocol, undefined);
-  assert.equal((await request('/team-plugin/sync', {}, {...header, Authorization:'Bearer wrong'})).status, 401);
-  assert.equal((await request('/team-plugin/sync', {}, teamHeader('other'))).status, 404);
-  assert.equal((await request('/team-plugin/sync', {prompt:'custom'}, header)).status, 400);
-  await request('/refresh', {}, header);
-  assert.equal(fake.prompts.length, 0);
-  const chat = b.store.create(), before = b.store.list();
-  fake.onRegister = ({process, mcpServers}) => {
-    assert.notEqual(process, b.client);
-    assert.deepEqual(mcpServers, []);
-    ready = true;
-  };
-  const result = await (await sync()).json();
-  assert.equal(result.team.status, 'ready');
-  assert.equal(fake.prompts.length, 0);
-  assert.equal(fake.registrations.at(-1).process.closed, true);
-  assert.equal(b.client.closed, undefined);
-  assert.deepEqual(b.store.list(), before);
-  assert.equal(chat.events.length, 0);
-});
-
-test('team sync never prompts for blocked, disabled or conflicting installations', async t => {
-  let issue = 'permission';
-  const { sync, fake } = await enterpriseSyncFixture(t, async () => ({status:'unavailable', issue, packages:[]}));
-  for (issue of ['permission','source_conflict','disabled','local_access']) {
-    const result = await (await sync()).json();
-    assert.equal(result.team.issue, issue);
-  }
-  assert.equal(fake.prompts.length, 0);
-});
-
-test('a team sync in progress rejects duplicates and stops when the panel disconnects', async t => {
-  const { sync, fake, url, root, header } = await enterpriseSyncFixture(t, async () => ({status:'missing',packages:[]}));
-  const controller = new AbortController();
-  const token = await fs.readFile(path.join(root,'pairing-token'),'utf8');
-  const pending = fetch(url+'/team-plugin/sync', {method:'POST',body:'{}',signal:controller.signal,
-    headers:{...header,Authorization:'Bearer '+token}}).catch(e => e.name);
-  await until(() => fake.registrations.length === 2);
-  assert.equal((await sync()).status,409);
-  controller.abort();
-  assert.equal(await pending,'AbortError');
-  await until(() => fake.registrations[1].process.closed);
-  assert.equal(fake.prompts.length,0);
-});
-
-test('the greeting triggers discovery but only verified enterprise files complete team sync', async t => {
-  const { syncTeamSkills } = await import('../bridge/doubao-team-sync.js');
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-sync-'));
-  t.after(() => fs.rm(root, {recursive:true, force:true}));
-  const cwd = path.join(root, 'agent_mode/1234/workspace');
-  const text = '---\nname: card\ndescription: Example\n---\n';
-  const hash = createHash('sha256').update('SKILL.md\0').update(createHash('sha256').update(text).digest()).digest('hex');
-  const catalog = { name:'demo', version:'0.3.4', skills:{card:hash},
-    updates:{ anchor:'card', ids:{card:'123'}, publicKey:'b'.repeat(64) } };
-  const readTeam = async () => ({...await discoverTeamPackage('1234', [], root, 'demo', catalog), nativeUpdates:true});
-  const fake = new FakeACP(), client = fake.createClient({});
-  let elapsed = 0;
-  const wait = async ms => {
-    elapsed += ms;
-    if (!fake.prompts.length) return;
-    if (elapsed === 7000) {
-      const folder = path.join(cwd,'.skills/card');
-      await fs.mkdir(folder,{recursive:true});
-      await fs.writeFile(path.join(folder,'SKILL.md'),text);
-      assert.equal((await readTeam()).status, 'unavailable');
-      client.emit('request', {id:1, method:'session/request_permission'});
-    } else if (elapsed === 9000) {
-      const state = path.join(root,'sandbox_envs_dir/.state');
-      await fs.mkdir(state,{recursive:true});
-      const skills = [{ id:'123', name:'card', status:'READY', skill_source_type:'ENTERPRISE' }];
-      await fs.writeFile(path.join(state,'Preferences'),JSON.stringify({saman:{user_agent_workspace:{
-        remote_skill_install_info_v2:{[cwd]:{skills}},
-      }}}));
-    }
-  };
-  await syncTeamSkills({allowGreeting:true,client,cwd,readTeam,wait,checkAccount:async()=>assert.equal(elapsed,5000),
-    signal:new AbortController().signal});
-  assert.equal((await readTeam()).status,'ready');
-  assert.equal(elapsed,9000);
-  assert.equal(fake.registrations.length,1);
-  assert.deepEqual(fake.registrations[0].mcpServers,[]);
-  assert.equal(fake.prompts.length,1);
-  assert.equal(fake.prompts[0].id,fake.registrations[0].sessionId);
-  assert.equal(fake.prompts[0].text,'你好');
-  assert.equal(fake.prompts[0].blocks,undefined);
-  assert.equal(fake.responses[0].result.outcome.outcome,'cancelled');
-  assert.equal(fake.pending.size,0);
-  assert.equal(client.closed,true);
-});
-
-test('team sync rechecks the account, respects ongoing downloads and never retries a greeting', async () => {
-  const { syncTeamSkills } = await import('../bridge/doubao-team-sync.js');
-  for (const mode of ['passive','account_changed','syncing','transient_sync','timeout','failed','late_ready']) {
-    const fake = new FakeACP(), client = fake.createClient({});
-    let elapsed = 0;
-    if (mode === 'failed') fake.onPrompt = async () => { throw Error('private detail'); };
-    const run = syncTeamSkills({allowGreeting:mode!=='passive',client, cwd:'test', signal:new AbortController().signal,
-      wait: async ms => { elapsed += ms; },
-      checkAccount: async () => { if (mode === 'account_changed') throw Error('account_changed'); },
-      readTeam: async () => {
-        const syncing = mode === 'syncing' || (mode === 'transient_sync' && elapsed === 3000);
-        return { nativeUpdates:true, packages:[],
-          status: syncing ? 'unavailable' : mode === 'late_ready' && elapsed >= 5000 ? 'ready' : 'missing',
-          issue: syncing ? 'syncing' : undefined };
-      },
-    });
-    if (mode === 'passive') {assert.deepEqual(await run,{canRetryTeamSync:true});assert.equal(elapsed,5000);}
-    else if (mode === 'account_changed') await assert.rejects(run,/account_changed/);
-    else if (mode === 'failed') await assert.rejects(run,/同步会话/);
-    else await run;
-    assert.equal(fake.prompts.length, ['failed','timeout'].includes(mode) ? 1 : 0);
-    if (mode === 'late_ready') assert.equal(elapsed,5000);
-    if (['timeout','syncing','transient_sync'].includes(mode)) assert.equal(elapsed,40000);
-    assert.equal(client.closed,true);
-  }
 });
 
 function finishInspect(peer,m) {
@@ -3330,32 +2916,20 @@ test('native writes match a single local call and tolerate only floating point s
   assert.equal(peer.calls().length,1);
 });
 
-test('pasted team commands retain every character and cannot bypass enterprise verification',async t=>{
-  let verified=false, discoveries=0;
-  const {b,root,fake,request}=await fixture(t,{discoverTeam:async()=>{
-    discoveries++;
-    return {status:verified?'ready':'partial',packages:[{source:'native',version:'0.3.4',
-      skills:[{name:'card',available:true,verified,packageHash:'abc'}]}]};
-  }});
-  await fs.writeFile(path.join(root,'native-skills.json'),JSON.stringify({name:'demo',skills:{card:'abc'}}));
-  const submit=async text=>{
-    const chat=b.store.create();
-    await request('/chats/'+chat.id+'/turn',{...body(),prompt:text});
-    await until(()=>['failed','running'].includes(chat.state));
+test('pasted commands retain every character', async t => {
+  const { b, fake, request } = await fixture(t);
+  const submit = async text => {
+    const chat = b.store.create();
+    await request('/chats/' + chat.id + '/turn', { ...body(), prompt: text });
+    await until(() => ['failed', 'running'].includes(chat.state));
     return chat;
   };
-  const text='  /card   保留空格\n再换行\n';
-  assert.equal((await submit(text)).state,'failed');
-  assert.equal(fake.prompts.length,0);
-  verified=true;
-  const start=discoveries;
-  assert.equal((await submit(text)).state,'running');
-  assert.equal(discoveries,start+2);
-  assert.equal(fake.prompts[0].text,text);
-  assert.deepEqual(fake.prompts[0].blocks,[]);
-  assert.equal((await submit('/other 示例')).state,'running');
-  assert.equal(fake.prompts[1].text,'/other 示例');
-  assert.equal(discoveries,start+2);
+  const text = '  /card   保留空格\n再换行\n';
+  assert.equal((await submit(text)).state, 'running');
+  assert.equal(fake.prompts[0].text, text);
+  assert.deepEqual(fake.prompts[0].blocks, []);
+  assert.equal((await submit('/other 示例')).state, 'running');
+  assert.equal(fake.prompts[1].text, '/other 示例');
 });
 
 const historyText = (messageId, text, sessionUpdate = 'agent_message_chunk') =>
@@ -3974,38 +3548,35 @@ test('shutdown drains the service even with a stalled panel HTTP request', async
   } finally { clearTimeout(guard); }
 });
 
-test('bridge exposes general account skills, runs them without a team package, and blocks team impersonation', async t => {
-  let general = [
+test('bridge exposes unified account skills, runs team and general skills without headers, and rejects scope/key mismatches', async t => {
+  const catalog = [
+    { name: 'team-card', key: 'plugin:team-card', sourceType: 'plugin', sourceId: 't1', displayName: 'Team Card', scope: 'plugin', available: true, verified: true },
     { name: 'gen-helper', key: 'system:s1', sourceType: 'system', sourceId: 's1', displayName: 'Gen Helper', scope: 'other', available: true, verified: true },
   ];
-  const { request, fake, b } = await fixture(t, {
-    discoverSkills: async (_userId, _commands, _root, excluded) => general.filter(item => !excluded.has(item.name)),
-    discoverTeam: async () => ({ status: 'missing', packages: [], message: 'missing' }),
-  });
+  const { request, fake, b } = await fixture(t, { discoverSkills: async () => catalog });
   const caps = await (await request('/capabilities')).json();
   assert.equal(caps.accountSkillProtocol, 1);
-  assert.deepEqual(caps.skills.map(s => s.key), ['system:s1']);
+  assert.deepEqual(caps.skills.map(s => [s.key, s.scope]), [['plugin:team-card', 'plugin'], ['system:s1', 'other']]);
 
-  // General skill works even without a team package header.
-  const chat = await createChat(request);
-  const res = await request(`/chats/${chat.id}/turn`, { ...body(), skill: 'gen-helper', prompt: 'run it', expectedSkillScope: 'other', expectedSkillKey: 'system:s1' });
-  assert.equal(res.status, 202);
-  await until(() => fake.prompts.length === 1);
-  assert.equal(fake.prompts[0].text, '/gen-helper run it');
-  fake.pending.get(fake.prompts[0].id)({ stopReason: 'end_turn' });
-  await until(() => b.store.get(chat.id).state === 'done');
+  for (const [skill, key, scope] of [['team-card', 'plugin:team-card', 'plugin'], ['gen-helper', 'system:s1', 'other']]) {
+    const chat = await createChat(request);
+    const res = await request(`/chats/${chat.id}/turn`, { ...body(), skill, prompt: 'run it', expectedSkillScope: scope, expectedSkillKey: key });
+    assert.equal(res.status, 202);
+    await until(() => fake.prompts.length === (scope === 'plugin' ? 1 : 2));
+    assert.equal(fake.prompts.at(-1).text, `/${skill} run it`);
+    fake.pending.get(fake.prompts.at(-1).id)({ stopReason: 'end_turn' });
+    await until(() => b.store.get(chat.id).state === 'done');
+  }
 
-  // Changed key is rejected without sending to ACP.
-  const stale = await request(`/chats/${chat.id}/turn`, { ...body(), skill: 'gen-helper', prompt: 'stale', expectedSkillScope: 'other', expectedSkillKey: 'personal:gen-helper' });
-  assert.equal(stale.status, 202);
-  await until(() => b.store.get(chat.id).state === 'failed');
-  assert.equal(fake.prompts.length, 1);
-
-  // Team skill name in native config can never fall back to a same-name general skill.
-  await fs.writeFile(path.join(path.dirname(b.store.root), '..', 'native-skills.json'), JSON.stringify({
-    name: 'team-pkg', version: '0.3.4', skills: { 'team-only': 'a'.repeat(64) },
-  }));
-  general = [...general, { name: 'team-only', key: 'personal:team-only', sourceType: 'personal', sourceId: 'team-only', displayName: 'Fake', scope: 'other', available: true, verified: true }];
-  const capsWithNative = await (await request('/capabilities', undefined, { 'X-Vizzie-Skill-Package': 'team-pkg' })).json();
-  assert.equal(capsWithNative.skills.some(s => s.name === 'team-only'), false);
+  for (const mismatch of [
+    { skill: 'gen-helper', expectedSkillScope: 'other', expectedSkillKey: 'personal:gen-helper' },
+    { skill: 'gen-helper', expectedSkillScope: 'plugin', expectedSkillKey: 'system:s1' },
+    { skill: 'team-card', expectedSkillScope: 'other', expectedSkillKey: 'plugin:team-card' },
+  ]) {
+    const chat = await createChat(request);
+    const res = await request(`/chats/${chat.id}/turn`, { ...body(), ...mismatch, prompt: 'stale' });
+    assert.equal(res.status, 202);
+    await until(() => b.store.get(chat.id).state === 'failed');
+  }
+  assert.equal(fake.prompts.length, 2);
 });

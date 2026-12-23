@@ -71,7 +71,7 @@ export function panelSkills(records = []) {
     if (!name || result.has(name)) continue;
     const meta = row.metadata || {};
     const tier = meta.vd_tier || row.tier;
-    const team = (meta.vd_scope || row.scope) === 'plugin' || ['curated', 'community'].includes(tier);
+    const team = row.scope === 'plugin' || (!row.scope && (meta.vd_scope === 'plugin' || ['curated', 'community'].includes(tier)));
     const scope = team ? 'plugin' : 'other';
     const sourceType = team ? 'plugin' : (skillSourceLabels[row.sourceType] ? row.sourceType : '');
     const sourceId = textField(row.sourceId) || name;

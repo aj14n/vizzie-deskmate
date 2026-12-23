@@ -1,10 +1,10 @@
-import { hasNewerRelease, isVersion } from './doubao-updates.js';
+import { isVersion } from './doubao-updates.js';
 
 export const TEAM_CONFIG_SCRIPT_ID = 'vizzie-team-config';
 
 export function parseTeamConfig(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)
-      || Object.keys(value).some(key => !['skillPackage', 'installUrl', 'setupUrl', 'setupSha256', 'minimumSkillVersion', 'enterpriseOnly', 'native', 'configRevision'].includes(key))
+      || Object.keys(value).some(key => !['skillPackage', 'installUrl', 'setupUrl', 'setupSha256', 'minimumSkillVersion', 'enterpriseOnly'].includes(key))
       || !Object.hasOwn(value, 'skillPackage')) return null;
 
   const { skillPackage, installUrl, enterpriseOnly } = value;
@@ -37,20 +37,6 @@ export function parseTeamConfig(value) {
       if (!isVersion(value.minimumSkillVersion)) return null;
       result.minimumSkillVersion = value.minimumSkillVersion;
     }
-    if (Object.hasOwn(value, 'configRevision')) {
-      if (!enterpriseOnly || !Number.isSafeInteger(value.configRevision) || value.configRevision < 1) return null;
-      result.configRevision = value.configRevision;
-    }
-    if (Object.hasOwn(value, 'native')) {
-      const { native } = value;
-      if (!enterpriseOnly || result.setupUrl || !result.configRevision || !native?.updates) return null;
-      validateNativeCatalog(native, skillPackage);
-      if (Object.keys(native).some(k => !['name', 'version', 'skills', 'updates', 'minimumSkillVersion'].includes(k))
-          || Object.keys(native.updates).some(k => !['anchor', 'publicKey', 'ids'].includes(k))
-          || Array.isArray(native.updates.ids)
-          || Object.keys(native.updates.ids).some(k => !Object.hasOwn(native.skills, k))) return null;
-      result.native = native;
-    }
     return result;
   } catch {
     return null;
@@ -64,35 +50,5 @@ export function readTeamConfig(document) {
     return parseTeamConfig(JSON.parse(script.textContent));
   } catch {
     return null;
-  }
-}
-
-export function stricterMinimum(first, second) {
-  return first === undefined || hasNewerRelease(first, second) ? second : first;
-}
-
-export function applySkillMinimum(team, minimum) {
-  if (minimum === undefined || !['ready', 'partial', 'outdated'].includes(team?.status)) return team;
-  minimum = stricterMinimum(minimum, team.minimumSkillVersion);
-  const version = team.packages?.length === 1 ? team.packages[0].version : undefined;
-  if (isVersion(version) && !hasNewerRelease(version, minimum)) return team;
-  return { ...team, status: 'outdated', minimumSkillVersion: minimum,
-    message: `请将团队技能包更新到 ${minimum} 或更高版本，再点「刷新」。` };
-}
-
-export function validateNativeCatalog(catalog, name) {
-  if (catalog?.name !== name || !isVersion(catalog.version)
-      || (catalog.minimumSkillVersion !== undefined && !isVersion(catalog.minimumSkillVersion))
-      || !catalog.skills || typeof catalog.skills !== 'object' || Array.isArray(catalog.skills)
-      || !Object.keys(catalog.skills).length || Object.keys(catalog.skills).length > 128
-      || Object.entries(catalog.skills).some(([key, value]) => !/^[a-z0-9-]{1,128}$/.test(key)
-        || typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value))) throw Error('团队技能校验清单无效。');
-  if (catalog.updates !== undefined) {
-    const { anchor, ids, publicKey } = catalog.updates || {};
-    if (typeof anchor !== 'string' || !Object.hasOwn(catalog.skills, anchor)
-        || typeof publicKey !== 'string' || !/^[a-f0-9]{64}$/.test(publicKey)
-        || !ids || !Object.keys(catalog.skills).every(key => typeof ids[key] === 'string' && /^\d{1,64}$/.test(ids[key]))) {
-      throw Error('团队技能更新清单无效。');
-    }
   }
 }

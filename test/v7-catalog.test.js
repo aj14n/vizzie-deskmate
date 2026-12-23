@@ -3,9 +3,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import JSZip from 'jszip';
-import { discoverTeamPackage } from '../bridge/doubao-discovery.js';
-import { discoverManagedTeam, teamPackageManager, teamPaths } from '../bridge/doubao-team-package.js';
 import { skillVisuals } from '../bridge/doubao-skill-visuals.js';
 import { panelSkills, featuredSkills, isSkillFavorited, toggleSkillFavorite } from '../src/v7-catalog.js';
 
@@ -64,55 +61,8 @@ test('V7 catalog preserves the first runtime decision for each command and norma
   assert.deepEqual([second.displayName, second.description, second.scope, second.order, second.visibility],
     ['other', 'Long', 'other', 9999, 'normal']);
   assert.deepEqual([third.scope, third.tier, third.visibility, third.order], ['plugin', 'curated', 'hidden', 0]);
-});
-
-test('both sources deliver the same metadata and packaged art, with live verification and resource refresh', async t => {
-  const root = await temporary(t);
-  const workspace = path.join(root, 'agent_mode/123/workspace');
-  const source = path.join(workspace, 'plugins/demo');
-  const runtime = path.join(workspace, '.user_skills/check');
-  const commands = [{ name: 'check', description: 'runtime fallback' }];
-  const paths = teamPaths(path.join(root,'store'), path.join(root,'home'), 'demo');
-  let version, bytes;
-  const manager = teamPackageManager({ paths, release: async () => ({version}), download: async () => bytes });
-  const local = () => discoverTeamPackage('123', commands, root, 'demo');
-  const managed = () => discoverManagedTeam(paths, commands);
-  const previousHashes = new Map();
-  for (const [v, color] of [['0.3.1', '#ccf'], ['0.3.2', '#bbb']]) {
-    const icon = svg.replace('#ccf', color);
-    const zip = new JSZip();
-    version = v;
-    for (const [name, content] of Object.entries({
-      'plugin.json': JSON.stringify({ name: 'demo', version }),
-      'skills/check/SKILL.md': header,
-      'skills/check/vd/icon.svg': icon,
-      'skills/check/vd/artwork.png': png,
-    })) {
-      zip.file(name, content);
-      await fs.mkdir(path.dirname(path.join(source, name)), { recursive: true });
-      await fs.writeFile(path.join(source, name), content);
-    }
-    bytes = await zip.generateAsync({ type: 'nodebuffer' });
-    manager.start(version);
-    await manager.wait();
-    assert.equal(manager.status().phase, 'done');
-    assert.equal((await local()).status, 'version_mismatch');
-    assert.equal((await discoverManagedTeam(paths, [])).status, 'unavailable');
-    await fs.cp(path.join(source,'skills/check'), runtime, { recursive: true });
-    for (const fetch of [local, managed]) {
-      const result = await fetch();
-      assert.equal(result.status, 'ready');
-      const record = result.packages[0].skills[0];
-      assert.equal(record.description, 'long description');
-      const [item] = panelSkills([record]);
-      assert.deepEqual([item.displayName, item.description, item.visibility, item.order, item.author, item.verified],
-        ['Show: test', 'short', 'featured', 123, 'sample@example.com', true]);
-      assert.equal(item.icon, 'data:image/svg+xml;base64,' + Buffer.from(icon).toString('base64'));
-      assert.equal(item.artwork, 'data:image/png;base64,' + png.toString('base64'));
-      if (previousHashes.has(fetch)) assert.notEqual(item.packageHash, previousHashes.get(fetch));
-      previousHashes.set(fetch, item.packageHash);
-    }
-  }
+  const [explicitOther] = panelSkills([{ name: 'impostor', scope: 'other', metadata: { vd_scope: 'plugin', vd_tier: 'curated' } }]);
+  assert.equal(explicitOther.scope, 'other');
 });
 
 test('unsafe, missing and broken resources independently fall back without changing command eligibility', async t => {

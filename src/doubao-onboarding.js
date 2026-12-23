@@ -41,9 +41,9 @@ export function preparationInstruction({ team, setup, platform = globalThis.navi
   const config = team == null ? null : parseTeamConfig(team);
   if (team != null && !config) throw Error('团队准备信息无效，请重新打开插件。');
   const challenge = bytesToHex(sha256(setup.verifier));
-  if (config?.native && !DEV_SETUP) return quickSetup(challenge, platform);
-  const args = ['--agent', '--setup-challenge', challenge, ...(config?.native ? ['--panel-config'] : config ? ['--skill-package', config.skillPackage] : []),
-    ...(!config?.native && config?.minimumSkillVersion ? ['--skill-version', config.minimumSkillVersion] : [])];
+  if (config?.enterpriseOnly && !DEV_SETUP) return quickSetup(challenge, platform);
+  const args = ['--agent', '--setup-challenge', challenge, ...(config?.enterpriseOnly ? ['--panel-config'] : config ? ['--skill-package', config.skillPackage] : []),
+    ...(!config?.enterpriseOnly && config?.minimumSkillVersion ? ['--skill-version', config.minimumSkillVersion] : [])];
   return [
     '请在这台电脑上自动安装或更新 Figma「设计同桌」连接器。保留原有配对、会话和作品，不降级。需要我登录、扫码或授权时再暂停，完成后继续。',
     ...(DEV_SETUP ? [DEV_SETUP.instructions, DEV_SETUP.command + args.join(' ')] : publishedSetup(config, args)),
