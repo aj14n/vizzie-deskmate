@@ -765,11 +765,12 @@ test('isolated OS service rolls back a wrong version, then accepts the retried u
         function send(status, body) { res.writeHead(status,{'content-type':'application/json'}); res.end(JSON.stringify(body)); }
         if (req.url === '/health') return send(200,{product:'vizzie-deskmate',connected:true,version:${JSON.stringify(reported)}});
         if (req.headers.authorization !== 'Bearer fixture') return send(401,{});
-        if (req.url === '/chats') return send(200,[]);
+        if (req.url !== '/maintenance') return send(404,{});
         let input = ''; for await (const chunk of req) input += chunk;
-        if (JSON.parse(input).active === false) return send(200,{maintenance:false});
+        const body = JSON.parse(input);
+        if (body.active === false) return send(200,{maintenance:false});
         if (fs.existsSync(path.join(root,'busy'))) return send(409,{code:'active_tasks'});
-        send(200,{maintenance:true,instanceId:'fixture'});
+        send(200,{maintenance:true,instanceId:'fixture',idleChecked:body.update === true});
       }).listen(Number(process.env.VIZZIE_DOUBAO_PORT),'127.0.0.1');
     `);
   }
