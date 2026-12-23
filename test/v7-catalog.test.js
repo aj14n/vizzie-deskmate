@@ -46,21 +46,23 @@ async function temporary(t) {
 }
 
 test('V7 catalog preserves the first runtime decision for each command and normalizes optional display data', () => {
-  const [first, second, third, ...rest] = panelSkills([
+  const [first, second, third, tierOnly, ...rest] = panelSkills([
     { name: '  ' }, null,
-    { name: ' check ', available: true, verified: false, reason: 'pending', packageHash: 'pkg', displayName: 'Check' },
+    { name: ' check ', available: true, verified: true, displayName: 'Check' },
     { name: 'check', available: true, verified: true },
     { name: 'other', description: 'Long', metadata: { vd_visibility: 'invalid', vd_order: '1000000' } },
-    { name: 'third', metadata: { vd_tier: 'curated', vd_visibility: 'hidden', vd_order: 0 } },
+    { name: 'third', metadata: { vd_scope: 'plugin', vd_tier: 'curated', vd_visibility: 'hidden', vd_order: 0 } },
+    { name: 'tier-only', metadata: { vd_tier: 'curated', vd_order: 1 } },
   ]);
   assert.equal(rest.length, 0);
-  assert.deepEqual([first.name, first.displayName, first.available, first.verified, first.reason, first.packageHash],
-    ['check', 'Check', true, false, 'pending', 'pkg']);
+  assert.deepEqual([first.name, first.displayName, first.available, first.verified],
+    ['check', 'Check', true, true]);
   assert.notEqual(first.seed, second.seed);
   assert.equal(first.seed, panelSkills([{ name: 'check', displayName: 'Renamed' }])[0].seed);
   assert.deepEqual([second.displayName, second.description, second.scope, second.order, second.visibility],
     ['other', 'Long', 'other', 9999, 'normal']);
   assert.deepEqual([third.scope, third.tier, third.visibility, third.order], ['plugin', 'curated', 'hidden', 0]);
+  assert.equal(tierOnly.scope, 'other');
   const [explicitOther] = panelSkills([{ name: 'impostor', scope: 'other', metadata: { vd_scope: 'plugin', vd_tier: 'curated' } }]);
   assert.equal(explicitOther.scope, 'other');
 });

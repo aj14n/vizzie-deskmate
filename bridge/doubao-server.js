@@ -10,7 +10,7 @@ import { DoubaoACP, discoverModels, defaultModel } from './doubao-acp.js';
 import { historyRecovery } from './doubao-history.js';
 import { DoubaoStore, validId, historyOnlyError, onlyRejectedPrompts } from './doubao-store.js';
 import { deliverySummary, invalidateDelivery, deliveryWrite, selectDelivery, trackDelivery } from './doubao-delivery.js';
-import { account, discoverAccountSkills, nativeSessionForWorkspace } from './doubao-discovery.js';
+import { account, clearAccountSkillCache, discoverAccountSkills, nativeSessionForWorkspace } from './doubao-discovery.js';
 import { figmaContext, handleMcp } from './doubao-mcp.js';
 import { mcpConfigFile } from './doubao-mcp-connection.js';
 import { VERSION } from './doubao-version.js';
@@ -236,12 +236,35 @@ export async function createDoubaoBridge(options) {
   }
 }
 
+function cleanupLegacyTeamFiles(root) {
+  const legacyPackageDir = path.join(root, 'team-package');
+  const legacyPrefix = legacyPackageDir + path.sep;
+  try {
+    const doubaoSkillsDir = path.join(os.homedir(), 'Doubao', 'skills');
+    for (const entry of fs.readdirSync(doubaoSkillsDir, { withFileTypes: true })) {
+      if (!entry.isSymbolicLink()) continue;
+      const linkPath = path.join(doubaoSkillsDir, entry.name);
+      try {
+        const target = path.resolve(doubaoSkillsDir, fs.readlinkSync(linkPath));
+        if (target === legacyPackageDir || target.startsWith(legacyPrefix)) {
+          fs.unlinkSync(linkPath);
+        }
+      } catch { /* Best-effort cleanup of stale legacy symlinks. */ }
+    }
+  } catch { /* Directory may not exist. */ }
+  for (const name of ['native-skills.json', 'team-provider.json', 'team-providers', 'team-package']) {
+    try { fs.rmSync(path.join(root, name), { recursive: true, force: true }); }
+    catch { /* Best-effort cleanup of legacy VD team files. */ }
+  }
+}
+
 async function initializeBridge(server, { root, retryStartup = false, binary='doubao', port=4322, acpFactory=options=>new DoubaoACP(options), models, identity, discoverSkills=discoverAccountSkills, eventLimit=40000, prewarm=true, prewarmTtlMs=60000, historyDelays,
   promptIdleTimeoutMs = 5 * 60_000, toolIdleTimeoutMs = 15 * 60_000, cancelGraceMs = 8_000, canvasReconnectMs = 8_000, heartbeatMs = 20_000 }={}) {
   for (const timeout of [promptIdleTimeoutMs, toolIdleTimeoutMs, cancelGraceMs, canvasReconnectMs, heartbeatMs]) {
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2 ** 31 - 1) throw Error('豆包任务的等待时间配置无效。');
   }
   fs.mkdirSync(root,{recursive:true,mode:0o700});
+  cleanupLegacyTeamFiles(root);
   const tokenFile=path.join(root,'pairing-token');
   let token;
   try { token=fs.readFileSync(tokenFile,'utf8').trim(); }
@@ -597,6 +620,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
   }
   function nativePermissionOption(){return discovery.configOptions?.find(option=>option.id==='_permissions');}
   async function capabilities(refresh = false) {
+    if (refresh) clearAccountSkillCache();
     let skills = [];
     let accountUnavailable = false;
     try {
@@ -627,6 +651,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
     };
   }
   async function refreshDiscovery() {
+    clearAccountSkillCache();
     await checkAccount();
     await invalidatePrewarm();
     if (closing) return;

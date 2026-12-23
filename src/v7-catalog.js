@@ -71,7 +71,7 @@ export function panelSkills(records = []) {
     if (!name || result.has(name)) continue;
     const meta = row.metadata || {};
     const tier = meta.vd_tier || row.tier;
-    const team = row.scope === 'plugin' || (!row.scope && (meta.vd_scope === 'plugin' || ['curated', 'community'].includes(tier)));
+    const team = row.scope === 'plugin' || (!row.scope && meta.vd_scope === 'plugin');
     const scope = team ? 'plugin' : 'other';
     const sourceType = team ? 'plugin' : (skillSourceLabels[row.sourceType] ? row.sourceType : '');
     const sourceId = textField(row.sourceId) || name;
@@ -93,7 +93,6 @@ export function panelSkills(records = []) {
       order: /^\d{1,6}$/.test(order) ? Number(order) : 9999,
       available: row.available === true, verified: row.verified === true,
       ...(typeof row.ready === 'boolean' ? { ready: row.ready } : {}),
-      packageHash: row.packageHash, reason: row.reason,
     };
     item.key = skillKey({ ...item, key: row.key });
     result.set(name, item);

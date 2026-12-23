@@ -49,9 +49,31 @@ async function installedSkillRecords(root, workspace) {
 
 const validSkillName = name => typeof name === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(name);
 const sourceMap = { SYSTEM: 'system', STORE: 'store', ENTERPRISE: 'enterprise' };
+const recordSourceRank = { enterprise: 0, store: 1, system: 2 };
+const CACHE_TTL_MS = 10_000;
+const skillCache = new Map();
+
+export function clearAccountSkillCache() {
+  skillCache.clear();
+}
 
 function numericOrder(value, fallback = 9999) {
   return /^\d{1,6}$/.test(String(value ?? '')) ? Number(value) : fallback;
+}
+
+function recordOrder(value, fallback = 99999) {
+  if (value === null || value === undefined || value === '') return fallback;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : fallback;
+}
+
+async function statStamp(file, includeSize = false) {
+  try {
+    const stat = await fs.stat(file);
+    return includeSize ? `${stat.mtimeMs}:${stat.size}` : String(stat.mtimeMs);
+  } catch {
+    return '-';
+  }
 }
 
 export async function discoverAccountSkills(userId, commands = [], root = doubaoDataRoot()) {
@@ -59,6 +81,20 @@ export async function discoverAccountSkills(userId, commands = [], root = doubao
   const canonicalRoot = await fs.realpath(root).catch(() => null);
   if (!canonicalRoot) return [];
   const workspace = path.join(root, 'agent_mode', userId, 'workspace');
+  const preferencesFile = path.join(root, 'sandbox_envs_dir', '.state', 'Preferences');
+  const skillsDir = path.join(workspace, '.skills');
+  const userSkillsDir = path.join(workspace, '.user_skills');
+  const cacheKey = `${canonicalRoot}\0${userId}`;
+  const stamp = (await Promise.all([
+    statStamp(preferencesFile, true),
+    statStamp(skillsDir),
+    statStamp(userSkillsDir),
+  ])).join('|');
+  const cached = skillCache.get(cacheKey);
+  if (cached && cached.stamp === stamp && Date.now() - cached.at < CACHE_TTL_MS) {
+    return cached.skills;
+  }
+
   const installs = await installedSkillRecords(root, workspace).catch(error => {
     if (accessDenied(error)) throw error;
     return [];
@@ -72,22 +108,22 @@ export async function discoverAccountSkills(userId, commands = [], root = doubao
       nonReadyNames.add(name);
       continue;
     }
-    if (readyRecords.has(name)) continue;
     const sourceType = sourceMap[record.skill_source_type];
     if (!sourceType) continue;
+    const existing = readyRecords.get(name);
+    if (existing && recordSourceRank[existing.sourceType] <= recordSourceRank[sourceType]) continue;
     readyRecords.set(name, {
       name,
       sourceType,
       sourceId: typeof record.id === 'string' && record.id.trim() ? record.id.trim() : name,
-      order: Number.isFinite(Number(record.order)) ? Number(record.order) : 99999,
-      directory: path.join(workspace, '.skills', name),
+      order: recordOrder(record.order),
+      directory: path.join(skillsDir, name),
     });
   }
   const candidates = [...readyRecords.values()];
-  const userSkillsDir = path.join(workspace, '.user_skills');
   for (const entry of await fs.readdir(userSkillsDir, { withFileTypes: true }).catch(() => [])) {
     if (!entry.isDirectory() || !validSkillName(entry.name)) continue;
-    if (nonReadyNames.has(entry.name) || readyRecords.has(entry.name)) continue;
+    if (nonReadyNames.has(entry.name)) continue;
     candidates.push({
       name: entry.name,
       sourceType: 'personal',
@@ -111,12 +147,12 @@ export async function discoverAccountSkills(userId, commands = [], root = doubao
       const text = await fs.readFile(realFile, 'utf8');
       const command = commands.find(c => c?.name === candidate.name);
       const visuals = await skillVisuals(realDir, candidate.name, text, command, 'other');
-      // Only ENTERPRISE skills can be promoted to team skills via VD metadata.
-      const isTeam = candidate.sourceType === 'enterprise' &&
-        (visuals.metadata?.vd_scope === 'plugin' || ['curated', 'community'].includes(visuals.metadata?.vd_tier));
+      // Only ENTERPRISE skills marked vd_scope: plugin are promoted to team skills.
+      const isTeam = candidate.sourceType === 'enterprise' && visuals.metadata?.vd_scope === 'plugin';
+      const tierRank = isTeam ? 0 : candidate.sourceType === 'personal' ? 1 : 2;
       const scope = isTeam ? 'plugin' : 'other';
       return {
-        isTeam,
+        tierRank,
         curated: isTeam && visuals.metadata?.vd_tier === 'curated',
         order: isTeam ? numericOrder(visuals.metadata?.vd_order) : candidate.order,
         item: {
@@ -134,13 +170,25 @@ export async function discoverAccountSkills(userId, commands = [], root = doubao
       return null;
     }
   }));
-  return resolved
-    .filter(Boolean)
+
+  // Deduplicate by name using strict priority: team (0) > personal (1) > other Doubao skills (2).
+  const byName = new Map();
+  for (const entry of resolved) {
+    if (!entry) continue;
+    const prev = byName.get(entry.item.name);
+    if (!prev || entry.tierRank < prev.tierRank) {
+      byName.set(entry.item.name, entry);
+    }
+  }
+  const skills = [...byName.values()]
     .sort((a, b) =>
-      Number(b.isTeam) - Number(a.isTeam)
+      a.tierRank - b.tierRank
       || Number(b.curated) - Number(a.curated)
       || a.order - b.order
       || a.item.displayName.localeCompare(b.item.displayName)
       || a.item.name.localeCompare(b.item.name))
     .map(entry => entry.item);
+
+  skillCache.set(cacheKey, { stamp, at: Date.now(), skills });
+  return skills;
 }

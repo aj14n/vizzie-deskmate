@@ -115,16 +115,15 @@ npm run figma:dev
 ### 可选构建参数
 
 ```bash
-npm run figma:dev -- --archive "/path/to/local.zip" --team-config "/path/to/team.json"
+npm run figma:dev -- --archive "/path/to/local.zip"
 ```
 
-- `--archive` 选择可信的本机连接器 ZIP，支持普通版、当前平台准备包和团队包。默认读取 `dist-doubao` 中当前版本的普通版。构建时核对同目录下的 `<文件名>.sha256` 或 `SHA256SUMS`，复制出来的指令也会要求解压前校验。仅使用自己构建或已确认来源的安装包。
-- 企业版使用仓库外的 `team.json`，例如 `{"skillPackage":"example","enterpriseOnly":true,"configRevision":1}`。同目录需有 `native-skills.json`，包含名称、基线版本、技能摘要和用于验证后续签名版本的公钥、清单载体及技能 ID。仅在校验配置变化时递增 `configRevision`。请勿包含私钥或凭据。管理员使用原插件 ID 运行 `npm run figma:prepare -- --team-config /path/to/team.json`，核对私有制品后在 Figma 手动发布组织可见的更新。兼容的技能和连接器更新各自独立发布。
-- 其他分发模式也可用 `--team-config` 从仓库外读取团队 JSON，如 `{"skillPackage":"example","installUrl":"https://example.org/install"}`。如需版本下限，可加 `minimumSkillVersion`。使用内置团队服务的安装包时，技能包标识和安装入口需一致。团队配置本身不会提供知识包文件。
+- `--archive` 选择可信的本机连接器 ZIP，支持普通版与当前平台准备包。默认读取 `dist-doubao` 中当前版本的普通版。构建时核对同目录下的 `<文件名>.sha256` 或 `SHA256SUMS`，复制出来的指令也会要求解压前校验。仅使用自己构建或已确认来源的安装包。
+- 面板自动读取当前豆包账号下所有就绪技能，并将来源为企业插件且带 `vd_scope: plugin` 的技能置顶展示；面板本身不再内置团队配置或引导安装知识包。
 - 如需复用已有开发入口，可传 `--plugin-id vizzie-deskmate-dev-example --output figma-dev-example`。输出目录为 `output/figma-dev-example`，服务和数据仍使用开发版的 4332 环境。
 
 ### 通用构建与组织版
 
 `npm run build` 输出到 `public-doubao/`。默认插件 ID 为占位符。维护者可在构建前通过环境变量 `VIZZIE_PLUGIN_ID` 指定自己的插件 ID。组织允许使用私有插件 API 时，可设置 `VIZZIE_ENABLE_PRIVATE_PLUGIN_API=1`。请在实际 Figma 环境确认文件标识可用。
 
-开发面板与准备指令包含本机路径和可选团队配置，仅供本机验收。团队配置、签名材料和组织版制品保存在仓库外。分发通用制品时使用未注入团队配置的构建。
+开发面板与准备指令包含本机路径，仅供本机验收。组织版制品保存在仓库外，使用正式插件 ID、名称与发布序号构建。
