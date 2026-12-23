@@ -330,3 +330,111 @@ test('a paired panel upgrades in place and resumes the saved conversation withou
   check(writes.length === 1 && writes[0][0] === '/connector-update' && writes[0][1].automatic && writes[0][1].version === version,
     'unexpected writes ' + JSON.stringify(writes));
 }));
+
+test('wake, network recovery and a lost update receipt submit one upgrade, keep draft and attachments, and isolate account switches', t => runPanel(t, async ({ $, tick, native, check }) => {
+  const chat = { id:'saved', title:'原对话', state:'idle', seq:0, events:[], model:'model' };
+  const version = '0.2.26';
+  const connector = { version, size:1000, sha256:'a'.repeat(64), commit:'b'.repeat(40),
+    url:'https://github.com/aj14n/vizzie-deskmate/releases/download/v0.2.26/vizzie-deskmate-doubao-0.2.26.zip' };
+  let protocol = 6, phase = 'idle', restarting = false, accountChanged = false, loseUpdateReply = true;
+  let socket, delayedChatRead;
+  const updatePosts = [], turnPosts = [], views = [];
+  window.postMessage = ({pluginMessage:m}) => {
+    if (m?.type === 'init') native({...m, protocol:6, config:{token:'paired',chatId:chat.id}});
+  };
+  window.WebSocket = class {
+    readyState = 1;
+    static OPEN = 1;
+    constructor() { socket = this; }
+    send() {}
+    close() { this.readyState = 3; }
+  };
+  window.fetch = async (url, {body}) => {
+    const route = new URL(url).pathname;
+    if (route === '/health') return Response.json({product:'vizzie-deskmate', connected:!restarting});
+    if (restarting) throw Error('service restarting');
+    if (route === '/connector-release') return Response.json({connector});
+    if (route === '/connector-update') {
+      if (body) {
+        updatePosts.push(JSON.parse(body));
+        phase = 'preparing';
+        if (loseUpdateReply) {
+          loseUpdateReply = false;
+          throw Error('lost update reply');
+        }
+      }
+      return Response.json({phase,version,updateProtocol:2,backgroundUpdate:true});
+    }
+    if (route.endsWith('/turn')) {
+      turnPosts.push(JSON.parse(body));
+      return Response.json({});
+    }
+    if (route === '/capabilities') {
+      if (accountChanged) return Response.json({error:'豆包账号已切换', issue:'account_changed'}, {status:400});
+      return Response.json({
+        version: phase === 'done' ? version : '0.2.25',
+        connected: true,
+        releaseManifestProtocol: 1,
+        canvas: { protocol },
+        models: [{ id: 'model' }],
+      });
+    }
+    if (route === '/chats') return Response.json([chat]);
+    if (route === '/chats/late-chat') return new Promise(resolve => { delayedChatRead = resolve; });
+    if (route.startsWith('/chats/saved')) return Response.json(chat);
+    throw Error(route);
+  };
+  const watch = new MutationObserver(() => { if ($('#view-settings') || $('.vd-setup')) views.push('left chat'); });
+  watch.observe(document.documentElement,{childList:true,subtree:true});
+  if (document.readyState === 'loading') await new Promise(resolve => document.addEventListener('DOMContentLoaded',resolve));
+  while (!socket) await tick();
+  await socket.onmessage({data:JSON.stringify({type:'ready'})});
+  await tick(300);
+
+  const editor = $('[role=textbox]');
+  editor.replaceChildren('草稿内容');
+  editor.dispatchEvent(new Event('input', { bubbles: true }));
+  const drop = new DataTransfer(), input = $('input[type=file]');
+  drop.items.add(new File(['abc'], 'brief.txt'));
+  input.files = drop.files;
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+  while (!$('#draft-attachments')) await tick();
+
+  // Trigger reconnect onto protocol 5 connector. The first POST reply is lost.
+  protocol = 5;
+  window.dispatchEvent(new Event('focus'));
+  document.dispatchEvent(new Event('visibilitychange'));
+  await tick(400);
+  check(updatePosts.length === 1 && $('.vd-upgrade') && $('#send-btn').disabled, 'did not submit single in-place upgrade after lost reply');
+
+  // Hammer wake events while transitioning through waiting, installing, restart, and done.
+  for (const nextPhase of ['waiting', 'installing']) {
+    phase = nextPhase;
+    window.dispatchEvent(new Event('focus'));
+    document.dispatchEvent(new Event('visibilitychange'));
+    await tick(2200);
+  }
+  restarting = true;
+  window.dispatchEvent(new Event('focus'));
+  await tick(2200);
+  restarting = false;
+  phase = 'done';
+  protocol = 6;
+  window.dispatchEvent(new Event('focus'));
+  while (!socket || socket.readyState === 3) await tick(200);
+  await socket.onmessage({data:JSON.stringify({type:'ready'})});
+  await tick(200);
+  watch.disconnect();
+  check(updatePosts.length === 1, 'duplicate upgrade POSTs: ' + updatePosts.length);
+  check(turnPosts.length === 0, 'unexpected automatic send');
+  check(!views.length && !$('.vd-upgrade'), 'left chat view during upgrade');
+  check($('[role=textbox]').textContent.includes('草稿内容') && !!$('#draft-attachments'), 'lost draft or attachment across upgrade');
+
+  // Account switch clears old chats and ignores late responses.
+  accountChanged = true;
+  window.dispatchEvent(new Event('focus'));
+  await tick(300);
+  delayedChatRead?.(Response.json({ id: 'late-chat', title: '旧账号', state: 'idle', seq: 0, events: [] }));
+  await tick(100);
+  check($('#view-settings') && !$('#draft-attachments'), 'account switch did not isolate previous session');
+}));

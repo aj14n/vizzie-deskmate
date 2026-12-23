@@ -121,7 +121,7 @@
   let updateRead: Promise<boolean | undefined> | undefined, updateRevision = 0;
   let installed = $state({ connector: '', manifest: false });
   let releaseError = $state(false), checkingReleases = $state(false);
-  let checkedAt = 0, inventoryRevision = 0, readingInventory = 0;
+  let checkedAt = 0, inventoryRevision = 0, readingInventory = 0, inventoryRead: Promise<void> | undefined;
   let linkIssue = $state<'' | 'connector' | 'doubao' | 'authorization' | 'account'>('');
   const updateInterval = 30 * 60 * 1000;
   const updateRetryInterval = 60 * 1000;
@@ -321,7 +321,7 @@
       const follow = !awayFromLatest || state === 'waiting_permission' || state === 'waiting_input';
       if (draft && view !== 'chat') view = 'chat';
       if (waitingElsewhere.length && !state.startsWith('waiting_')) drawer = true;
-      refreshOnReturn();
+      wakePanel();
       await tick();
       if (follow) await scrollToLatest();
       minimizeButton?.focus();
@@ -836,30 +836,53 @@
     return { current, revision };
   }
 
-  async function syncInstalled() {
-    if (refreshing || readingInventory) return;
+  function syncInstalled() {
+    if (refreshing) return Promise.resolve();
+    if (inventoryRead) return inventoryRead;
     const { revision, current } = beginInventory();
     readingInventory = revision;
-    try {
-      const next = await readCapabilities();
-      if (!current()) return;
-      if (connected) validateCapabilities(next);
-      else if (connection === 'offline' || connection === 'incompatible') {
-        if (next.canvas?.protocol === executorProtocol && next.connected) void connect(connection === 'incompatible' || !draft, next);
-        else validateCapabilities(next);
-      } else recordInstalled(next);
-    } catch (e: any) {
-      if (!current()) return;
-      // A service restart is expected while the installer switches versions.
-      if (connection === 'incompatible' && (e?.network || (e?.issue === 'doubao_starting' && updating))) return;
-      connectionFailure(e);
-    } finally {
-      if (readingInventory === revision) readingInventory = 0;
-    }
+    const run = (async () => {
+      try {
+        const next = await readCapabilities();
+        if (!current()) return;
+        if (connected) validateCapabilities(next);
+        else if (connection === 'offline' || connection === 'incompatible') {
+          if (next.canvas?.protocol === executorProtocol && next.connected) void connect(connection === 'incompatible' || !draft, next);
+          else validateCapabilities(next);
+        } else recordInstalled(next);
+      } catch (e: any) {
+        if (!current()) return;
+        // A service restart is expected while the installer switches versions.
+        if (connection === 'incompatible' && (e?.network || (e?.issue === 'doubao_starting' && updating))) return;
+        connectionFailure(e);
+      } finally {
+        if (readingInventory === revision) {
+          readingInventory = 0;
+          inventoryRead = undefined;
+        }
+      }
+    })();
+    inventoryRead = run;
+    return run;
   }
 
-  function refreshOnReturn() {
-    if (!disposed && (connected || upgradeRequired) && !document.hidden && !minimized) void syncInstalled();
+  function wakePanel() {
+    if (disposed || document.hidden || minimized || !token) return;
+    if (awaitingService && !connected) {
+      if (connection === 'reconnecting' && reconnect !== null) return reconnectEvents();
+      if (connection === 'offline') return syncInstalled();
+      return;
+    }
+    if (upgradeRequired) {
+      void syncInstalled();
+      void readConnectorUpdate();
+      if (releaseError || !autoTarget) void checkReleases(true);
+      return;
+    }
+    if (connected) {
+      void checkHealth();
+      void syncInstalled();
+    }
   }
 
   function decodeUpdate(status: any): UpdateStatus {
@@ -1786,13 +1809,11 @@
       if (availableUpdate && (updater === 'unknown' || connectorUpdate.backgroundUpdate === false)) void readConnectorUpdate();
     }, updateRetryInterval);
     const healthTimer = setInterval(() => { if (connected) void checkHealth(); }, 15000);
-    window.addEventListener('focus', checkHealth);
     const inventoryTimer = setInterval(() => {
       if (connected) void syncInstalled();
     }, updateInterval);
     sendNative({ type: 'init', requestId: nativeInitId });
     return () => {
-      window.removeEventListener('focus', checkHealth);
       clearInterval(healthTimer);
       clearInterval(updateTimer); clearInterval(inventoryTimer); catalogRequest?.abort();
     };
@@ -2128,9 +2149,9 @@
 {/snippet}
 
 <svelte:head><title>{pluginName}</title></svelte:head>
-<svelte:window onfocus={refreshOnReturn} onkeydown={windowKeydown} oninput={dismiss}
+<svelte:window onfocus={wakePanel} onkeydown={windowKeydown} oninput={dismiss}
   onpointerdown={(e) => { if (popover && !footer?.contains(e.target as Node)) popover = null; }} />
-<svelte:document onvisibilitychange={refreshOnReturn} />
+<svelte:document onvisibilitychange={wakePanel} />
 
 <main id="vd-frame" class="vd-frame vd-theme-dark" class:is-minimized={minimized} class:is-busy={processing}
   bind:this={panel} style:--mini-tone={mini.color} tabindex="-1">
