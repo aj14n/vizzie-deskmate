@@ -149,4 +149,13 @@ test('discoverAccountSkills rejects invalid userId and skips symlink escapes', a
     { name: 'cross-account', id: 'x2', skill_source_type: 'ENTERPRISE', status: 'READY', order: 1 },
   ]);
   assert.deepEqual(await discoverAccountSkills('123', [], root), []);
+
+  // Redirecting the entire .skills directory to another account's .user_skills must also be rejected.
+  const hijackedWorkspace = path.join(root, 'agent_mode/789/workspace');
+  await fs.mkdir(hijackedWorkspace, { recursive: true });
+  await fs.symlink(path.join(root, 'agent_mode/456/workspace/.user_skills'), path.join(hijackedWorkspace, '.skills'), process.platform === 'win32' ? 'junction' : 'dir');
+  await recordInstall(root, hijackedWorkspace, [
+    { name: 'cross-account', id: 'x3', skill_source_type: 'ENTERPRISE', status: 'READY', order: 0 },
+  ]);
+  assert.deepEqual(await discoverAccountSkills('789', [], root), []);
 });

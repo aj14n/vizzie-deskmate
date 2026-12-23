@@ -95,13 +95,14 @@ export async function discoverAccountSkills(userId, commands = [], root = doubao
     return cached.skills;
   }
 
+  const expectedWorkspace = path.join(canonicalRoot, 'agent_mode', userId, 'workspace');
   const [canonicalSkillsDir, canonicalUserSkillsDir] = await Promise.all([
     fs.realpath(skillsDir).catch(() => null),
     fs.realpath(userSkillsDir).catch(() => null),
   ]);
-  const toPrefix = dir => dir ? (dir.endsWith(path.sep) ? dir : dir + path.sep) : null;
-  const skillsPrefix = toPrefix(canonicalSkillsDir);
-  const userSkillsPrefix = toPrefix(canonicalUserSkillsDir);
+  const toPrefix = (actual, expected) => actual === expected ? actual + path.sep : null;
+  const skillsPrefix = toPrefix(canonicalSkillsDir, path.join(expectedWorkspace, '.skills'));
+  const userSkillsPrefix = toPrefix(canonicalUserSkillsDir, path.join(expectedWorkspace, '.user_skills'));
 
   const installs = await installedSkillRecords(root, workspace).catch(error => {
     if (accessDenied(error)) throw error;

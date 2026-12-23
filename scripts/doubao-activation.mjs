@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -215,6 +216,7 @@ export async function activateInstallation({
       onSwitch: switching ? undefined : switchingStarted,
     });
     if (switching && previous) await fs.unlink(journal);
+    await cleanupLegacyTeamFiles(next.data);
     return result;
   } catch (error) {
     try {
@@ -236,5 +238,28 @@ export async function activateInstallation({
     throw error;
   } finally {
     if (!restoreFailed) await fs.rm(staging, {recursive:true, force:true}).catch(() => {});
+  }
+}
+
+async function cleanupLegacyTeamFiles(dataRoot) {
+  if (!dataRoot) return;
+  const legacyPackageDir = path.join(dataRoot, 'team-package');
+  const legacyPrefix = legacyPackageDir + path.sep;
+  try {
+    const doubaoSkillsDir = path.join(os.homedir(), 'Doubao', 'skills');
+    for (const entry of await fs.readdir(doubaoSkillsDir, { withFileTypes: true })) {
+      if (!entry.isSymbolicLink()) continue;
+      const linkPath = path.join(doubaoSkillsDir, entry.name);
+      try {
+        const target = path.resolve(doubaoSkillsDir, await fs.readlink(linkPath));
+        if (target === legacyPackageDir || target.startsWith(legacyPrefix)) {
+          await fs.unlink(linkPath);
+        }
+      } catch { /* Best-effort cleanup of stale legacy symlinks. */ }
+    }
+  } catch { /* Directory may not exist. */ }
+  for (const name of ['native-skills.json', 'team-provider.json', 'team-providers', 'team-package']) {
+    try { await fs.rm(path.join(dataRoot, name), { recursive: true, force: true }); }
+    catch { /* Best-effort cleanup of legacy VD team files. */ }
   }
 }
