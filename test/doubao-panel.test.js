@@ -3,11 +3,6 @@ import { runPanel } from './doubao-panel-browser.js';
 
 // Only the Figma host and connector are simulated. Exercise the shipped editor and controls.
 async function session({ $, tick, native, check }) {
-  const config = document.createElement('script');
-  config.id = 'vizzie-team-config';
-  config.type = 'application/json';
-  config.textContent = JSON.stringify({ skillPackage: 'team', enterpriseOnly: true, minimumSkillVersion: '1.0.0' });
-  document.head.append(config);
   const capabilities = {
     connected: true, canvas: { protocol: 4 }, detachedSelection: true, models: [{ id: 'model' }],
     permissionOptions: [{ value: 'ask_risky' }, { value: 'ask_always' }], accountSkillProtocol: 1,

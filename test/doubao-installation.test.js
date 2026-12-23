@@ -244,7 +244,7 @@ async function installation(t, { approved = true, models = [{ id: 'fixture' }],
     .finally(() => assert.rejects(fs.stat(clipboard), { code: 'ENOENT' }));
   const install = (action, extra) => execute('install-doubao.mjs', [action], extra);
   const setup = (extra, args = []) => execute('setup/first-install.mjs', args, extra);
-  const setupAgent = async ({ args = legacyArgs, exit = 0, ...extra } = {}) => {
+  const setupAgent = async ({ args = [], exit = 0, ...extra } = {}) => {
     const result = await setup(extra, ['--agent', '--setup-challenge', challenge, ...args]).catch(error => error);
     assert.equal(result.code ?? 0, exit, result.stderr);
     const { stdout, stderr } = result;
@@ -261,7 +261,7 @@ test('panel setup installs once and approves the challenge using native Doubao s
   const result = await setupAgent({ args: ['--panel-config'] });
   assert.deepEqual(result, {
     connector: { phase: 'ready', version: VERSION, existing: false }, agent: { phase: 'ready' },
-    knowledge: { phase: 'native' }, approved: true,
+    approved: true,
   });
   assert.deepEqual(requests, ['/setup/approve']);
   for (const file of ['team-provider.json', 'native-skills.json', 'team-package']) {
@@ -367,24 +367,15 @@ test('opening the packaged installer reinstalls an unregistered service and reta
   assert.equal(await fs.readFile(path.join(data, 'pairing-token'), 'utf8'), originalToken);
 });
 
-const team = { skillPackage, installUrl: 'https://example.test/install' };
-async function providerInstallation(t, options) {
-  const fixture = await installation(t, options);
-  await fs.mkdir(fixture.teamSource);
-  await fs.writeFile(path.join(fixture.teamSource, 'team.json'), JSON.stringify(team));
-  await fs.writeFile(path.join(fixture.teamSource, 'provider.mjs'), 'export const release = () => {}; export const download = () => {};');
-  return fixture;
-}
-
 test('Agent setup reuses a compatible connector, protects newer versions and can retry a failed upgrade', async t => {
-  const { base, data, install, installRecord, setupAgent, activity } = await providerInstallation(t);
+  const { base, data, install, installRecord, setupAgent, activity } = await installation(t);
   await install('setup');
   await fs.writeFile(path.join(data, 'task-fixture'), 'retained');
   const original = JSON.parse(await fs.readFile(installRecord));
   const activityBefore = await fs.readFile(activity, 'utf8');
   const reused = await setupAgent();
   assert.deepEqual(reused, { connector: { phase: 'ready', version: VERSION, existing: true }, agent: { phase: 'ready' },
-    knowledge: { phase: 'native' }, approved: true });
+    approved: true });
   assert.equal(await fs.readFile(activity, 'utf8'), activityBefore);
   await assert.rejects(fs.stat(path.join(data, 'team-provider.json')), { code: 'ENOENT' });
 
@@ -419,7 +410,6 @@ test('Agent setup reuses a compatible connector, protects newer versions and can
   const updated = await setupAgent();
   assert.deepEqual(updated.connector, { phase: 'ready', version: VERSION, existing: false });
   assert.equal(updated.approved, true);
-  assert.deepEqual(updated.knowledge, reused.knowledge);
   const afterUpdate = await fs.readFile(activity, 'utf8');
   assert.deepEqual(await setupAgent(), reused);
   assert.equal(await fs.readFile(activity, 'utf8'), afterUpdate);

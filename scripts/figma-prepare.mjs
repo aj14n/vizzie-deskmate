@@ -5,7 +5,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { parseTeamConfig, TEAM_CONFIG_SCRIPT_ID } from '../src/doubao-team-config.js';
 import { resolvePluginId } from '../src/doubao-plugin-config.js';
 import { releaseFeed, setupFeed } from '../src/doubao-updates.js';
 
@@ -15,10 +14,6 @@ const pluginName = 'Vizzie Deskmate Local 设计同桌';
 const files = ['manifest.json', 'code.js', 'index.html'];
 const checksum = bytes => createHash('sha256').update(bytes).digest('hex');
 const privateMode = info => process.platform === 'win32' || (info.mode & 0o077) === 0;
-const teamConfigElement = new RegExp(
-  `<script\\b[^>]*\\s+id\\s*=\\s*(?:"${TEAM_CONFIG_SCRIPT_ID}"|'${TEAM_CONFIG_SCRIPT_ID}'|${TEAM_CONFIG_SCRIPT_ID}(?=[\\s>]))`,
-  'i',
-);
 
 function command(program, args, { cwd = root, capture = false, env = process.env } = {}) {
   const result = spawnSync(program, args, {
@@ -37,7 +32,6 @@ async function readRegularFile(file, privateFile = false) {
 
 export function assertGenericPanel(panel) {
   if (panel['index.html'].includes('name="vizzie-development"')) throw Error('通用制品不能包含开发面板。');
-  if (teamConfigElement.test(panel['index.html'])) throw Error('通用制品不能包含团队配置。');
 }
 
 export async function readPanel(directory, onlineFeed = releaseFeed) {
@@ -58,45 +52,17 @@ export async function readPanel(directory, onlineFeed = releaseFeed) {
   return panel;
 }
 
-export async function readExternalTeamConfig(filename) {
-  const resolved = await fs.realpath(filename).catch(() => null);
-  if (!resolved) throw Error('无法读取团队配置文件。');
-  const relative = path.relative(await fs.realpath(root), resolved);
-  if (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep)) {
-    throw Error('团队配置文件须放在源码目录之外。');
-  }
-  const info = await fs.stat(resolved).catch(() => null);
-  if (!info?.isFile() || info.size === 0 || info.size > 16 * 1024) {
-    throw Error('团队配置须为不超过 16 KiB 的非空 JSON 文件。');
-  }
-  let config;
-  try {
-    config = parseTeamConfig(JSON.parse(await fs.readFile(resolved, 'utf8')));
-  } catch {
-    throw Error('无法读取团队配置 JSON。');
-  }
-  if (!config) throw Error('团队配置须指定有效的 skillPackage，并选择 enterpriseOnly 或 HTTPS installUrl。');
-  return { config, directory: path.join(path.dirname(resolved), 'figma-team-release') };
-}
-
-export function teamPanel(panel, value, figmaVersion, pluginLabel) {
+export function versionedPanel(panel, figmaVersion) {
   assertGenericPanel(panel);
-  const config = parseTeamConfig(value);
-  if (!config) throw Error('团队配置须指定有效的 skillPackage，并选择 enterpriseOnly 或 HTTPS installUrl。');
-  const html = panel['index.html'].toString('utf8');
-  const headEnd = html.indexOf('</head>');
-  if (headEnd < 0 || !html.includes(TEAM_CONFIG_SCRIPT_ID)) throw Error('所选提交的面板未支持团队配置。');
-  if (figmaVersion !== undefined && (!Number.isSafeInteger(figmaVersion) || figmaVersion < 1)) {
+  if (!Number.isSafeInteger(figmaVersion) || figmaVersion < 1) {
     throw Error('Figma 发布序号须为正整数。');
   }
+  const html = panel['index.html'].toString('utf8');
+  const headEnd = html.indexOf('</head>');
+  if (headEnd < 0) throw Error('面板 HTML 缺少 </head> 标签。');
   if (/<meta\s+name=["']vizzie-panel-version["']/i.test(html)) throw Error('面板已包含版本号，请使用未标记的构建。');
-  const version = figmaVersion === undefined ? '' : `<meta name="vizzie-panel-version" content="Ver.${figmaVersion}" />\n`;
-  // Display copy stays out of the connector's versioned verification policy.
-  const label = config.enterpriseOnly && pluginLabel
-    ? `<meta name="vizzie-team-plugin" content="${pluginLabel.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;')}" />\n` : '';
-  const json = JSON.stringify(config).replaceAll('<', '\\u003c');
-  const script = `<script id="${TEAM_CONFIG_SCRIPT_ID}" type="application/json">${json}</script>\n`;
-  return { ...panel, 'index.html': Buffer.from(html.slice(0, headEnd) + version + label + script + html.slice(headEnd)) };
+  const version = `<meta name="vizzie-panel-version" content="Ver.${figmaVersion}" />\n`;
+  return { ...panel, 'index.html': Buffer.from(html.slice(0, headEnd) + version + html.slice(headEnd)) };
 }
 
 async function readNotices(directory) {
@@ -192,36 +158,22 @@ export async function writeArtifact(base, commit, artifact) {
   return writeArtifactDirectory(base, `vizzie-deskmate-figma-${commit}`, contents);
 }
 
-export async function writeTeamArtifact(base, commit, artifact, teamConfig) {
-  const panel = teamPanel(artifact.panel, teamConfig);
-  const contents = await panelArtifactFiles(commit, { ...artifact, panel }, { variant: 'team' });
-  const revision = checksum(panel['index.html']).slice(0, 12);
-  await ensureDirectory(base, 0o700);
-  return writeArtifactDirectory(base, `vizzie-deskmate-figma-team-${commit}-${revision}`, contents, { privateArtifact: true });
-}
-
 async function main() {
   const { values } = parseArgs({ options: {
-    commit: { type: 'string' }, 'team-config': { type: 'string' }, help: { type: 'boolean', short: 'h' },
+    commit: { type: 'string' }, help: { type: 'boolean', short: 'h' },
   } });
   if (values.help) {
-    console.log('npm run figma:prepare -- [--commit <引用>] [--team-config <外部 JSON 文件>]');
+    console.log('npm run figma:prepare -- [--commit <引用>]');
     return;
   }
   if (command('git', ['status', '--porcelain'], { capture: true })) throw Error('请从干净的 Git 工作树准备制品。');
   const commit = command('git', ['rev-parse', '--verify', '--end-of-options', `${values.commit || 'HEAD'}^{commit}`], { capture: true });
-  const team = values['team-config'] === undefined ? null : await readExternalTeamConfig(values['team-config']);
   const artifact = await build(commit);
-  let output;
-  if (team) {
-    output = await writeTeamArtifact(team.directory, commit, artifact, team.config);
-  } else {
-    const local = path.join(root, '.local');
-    await ensureDirectory(local);
-    const base = path.join(local, 'figma-release');
-    await ensureDirectory(base);
-    output = await writeArtifact(base, commit, artifact);
-  }
+  const local = path.join(root, '.local');
+  await ensureDirectory(local);
+  const base = path.join(local, 'figma-release');
+  await ensureDirectory(base);
+  const output = await writeArtifact(base, commit, artifact);
   console.log(JSON.stringify({ directory: output, manifest: path.join(output, 'manifest.json'), commit, pluginId }));
 }
 

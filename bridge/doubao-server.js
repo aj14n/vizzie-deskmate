@@ -16,7 +16,6 @@ import { mcpConfigFile } from './doubao-mcp-connection.js';
 import { VERSION } from './doubao-version.js';
 import { openUpdateDesktop } from './doubao-update-desktop.js';
 import { updateIdleDelay } from '../scripts/doubao-service.js';
-import { isVersion } from '../src/doubao-updates.js';
 import { connectorUpdater, validRecovery } from './doubao-connector-update.js';
 import { publicUpdateFailure } from './doubao-update-issues.js';
 import { fetchConnectorCatalog } from './doubao-update-proof.js';
@@ -200,7 +199,6 @@ export function validateTurn(body) {
   if (body.skill && (typeof body.skill !== 'string' || !body.skill.trim())) throw Error('所选技能无效。');
   if (body.skill && body.skillOffset !== undefined &&
     (!Number.isSafeInteger(body.skillOffset) || body.skillOffset < 0 || body.skillOffset > body.prompt?.length)) throw Error('技能位置无效。');
-  if (body.skill && body.minimumSkillVersion !== undefined && !isVersion(body.minimumSkillVersion)) throw Error('最低技能包版本无效。');
   if (typeof body.prompt !== 'string' || (!body.prompt.trim() && !body.skill && !body.attachments?.length)) throw Error('请先输入消息。');
   if (body.prompt.length > 32000) throw Error('消息太长，请缩短到 32,000 字符以内。');
   if (!body.selection || !body.selection.fileKey || !body.selection.pageId || !Array.isArray(body.selection.nodes)) throw Error('未能读取当前 Figma 页面，请在设计文件中重新打开插件。');

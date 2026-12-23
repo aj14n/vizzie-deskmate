@@ -3,9 +3,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import JSZip from 'jszip';
 import { VERSION } from '../bridge/doubao-version.js';
-import { parseTeamConfig } from '../src/doubao-team-config.js';
 import { resolvePluginId } from '../src/doubao-plugin-config.js';
-import { readExternalTeamConfig, teamPanel } from './figma-prepare.mjs';
 import { connectorArchiveName } from './package-doubao.mjs';
 import { sha256 } from './release-archive.mjs';
 
@@ -14,7 +12,7 @@ const port = 4332;
 const name = 'VD Dev · 自动连接';
 const label = 'com.vizzie.deskmate.doubao.dev-' + port;
 
-async function localSetup(file, team) {
+async function localSetup(file) {
   const archive = await fs.realpath(file).catch(() => null);
   if (!archive || /[\u0000-\u001f"<>]/.test(archive) || !archive.endsWith('.zip')) {
     throw Error('请先运行 npm run package:connector 或用 --archive 指定本机可信 ZIP。');
@@ -32,13 +30,6 @@ async function localSetup(file, team) {
   const release = JSON.parse(await zip.file('release.json')?.async('string') ?? 'null');
   if (release?.product !== 'vizzie-deskmate-doubao' || release.version !== VERSION ||
       !zip.file('Install.command') || !zip.file('Install.cmd')) throw Error('需要版本为 ' + VERSION + ' 的连接器安装包。');
-  const source = zip.file('team-source/team.json');
-  if (source) {
-    const bundled = parseTeamConfig(JSON.parse(await source.async('string')));
-    if (!team || !bundled || bundled.skillPackage !== team.skillPackage || bundled.installUrl !== team.installUrl) {
-      throw Error('团队安装包需要与 --team-config 一致的技能包和安装入口。');
-    }
-  }
   const prepared = zip.file('prepared/runtime.json');
   const platform = process.platform + '-' + process.arch;
   if (prepared && JSON.parse(await prepared.async('string')).platform !== platform) throw Error('开发准备包与本机平台不匹配。');
@@ -61,14 +52,13 @@ async function localSetup(file, team) {
 
 export async function prepareDevBuild(args, root = process.cwd()) {
   const { values } = parseArgs({ args, options: {
-    archive: { type: 'string' }, 'team-config': { type: 'string' },
+    archive: { type: 'string' },
     'plugin-id': { type: 'string', default: 'vizzie-deskmate-dev' }, output: { type: 'string', default: 'figma-dev' },
   } });
   const pluginId = resolvePluginId({ VIZZIE_PLUGIN_ID: values['plugin-id'] });
   if (!pluginId.startsWith('vizzie-deskmate-dev') || pluginId === resolvePluginId()) throw Error('请选择独立的 vizzie-deskmate-dev 开发 ID。');
   if (!/^[a-z0-9][a-z0-9_-]*$/i.test(values.output)) throw Error('--output 只能是 output 下的单个目录名。');
-  const team = values['team-config'] === undefined ? null : await readExternalTeamConfig(values['team-config']);
-  const setup = await localSetup(values.archive ?? path.join(root, 'dist-doubao', connectorArchiveName), team?.config);
+  const setup = await localSetup(values.archive ?? path.join(root, 'dist-doubao', connectorArchiveName));
   const parent = path.join(root, 'output');
   const directory = path.join(parent, values.output);
   await fs.mkdir(parent, { recursive: true });
@@ -85,14 +75,13 @@ export async function prepareDevBuild(args, root = process.cwd()) {
     async writePanel() {
       const htmlFile = path.join(staging, 'index.html');
       const html = await fs.readFile(htmlFile);
-      const panel = team ? teamPanel({ 'index.html': html }, team.config)['index.html'] : html;
-      await fs.writeFile(htmlFile, panel.toString().replace('</head>', '<meta name="vizzie-development"></head>'));
+      await fs.writeFile(htmlFile, html.toString().replace('</head>', '<meta name="vizzie-development"></head>'));
       for (const file of ['code.js', 'index.html', 'manifest.json']) {
         const source = path.join(staging, file);
         await fs.chmod(source, 0o600);
         await fs.rename(source, path.join(directory, file));
       }
-      return { manifest: path.join(directory, 'manifest.json'), pluginId, port, version: VERSION, team: !!team };
+      return { manifest: path.join(directory, 'manifest.json'), pluginId, port, version: VERSION };
     },
   };
 }

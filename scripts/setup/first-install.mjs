@@ -124,7 +124,7 @@ async function setupAgent({ values }) {
     ? { phase: 'ready', version: active.installation.version, existing: previous?.installation.release === active.installation.release }
     : { ...failure(connectorError || (active ? 'incompatible' : 'verification')),
       ...(active ? { version: active.installation.version } : {}) };
-  const result = { connector, agent, knowledge: { phase: 'native' } };
+  const result = { connector, agent };
   if (connector.phase === 'ready' && agent.phase === 'ready') {
     try {
       const receipt = await requestConnector(active.installation.port, active.token, '/setup/approve', { body: { challenge } });
@@ -166,7 +166,7 @@ try {
   } }));
   else await setup();
 } catch (error) {
-  if (agentMode) console.log(JSON.stringify({ connector: failure('configuration'), agent: failure('configuration'), knowledge: failure('configuration') }));
+  if (agentMode) console.log(JSON.stringify({ connector: failure('configuration'), agent: failure('configuration') }));
   else {
     const message = error.userMessage || error.message || '安装未完成，请重新打开安装器。';
     console.error(message);

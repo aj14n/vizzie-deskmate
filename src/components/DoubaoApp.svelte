@@ -24,7 +24,6 @@
   import { updateFeedback, updateIssue } from './connector-update-feedback.js';
   import { downloadMigrationHelper } from '../doubao-migration.js';
   import { hasNewerRelease, parseConnectorCatalog, retryableConnectorFailure } from '../doubao-updates.js';
-  import { readTeamConfig } from '../doubao-team-config.js';
   import { PLUGIN_ID, CONNECTOR_PORT } from '../doubao-plugin-config.js';
 
   type View = 'setup' | 'chat' | 'skills' | 'settings';
@@ -48,8 +47,6 @@
 
   const pluginName = 'Vizzie Deskmate Local 设计同桌';
   const base = `http://localhost:${CONNECTOR_PORT}`;
-  const teamConfig = readTeamConfig(document);
-  const teamPlugin = document.querySelector<HTMLMetaElement>('meta[name=vizzie-team-plugin]')?.content;
   const syncReadTimeout = 5000;
   const activeStates = ['connecting', 'running', 'waiting_permission', 'waiting_input', 'cancelling', 'finishing'];
   const stateLabels: Record<string, string> = {
@@ -1957,15 +1954,6 @@
     }} />
 {/snippet}
 
-{#snippet installTeam(disabled = false)}
-  在豆包工作左侧点击「插件·技能」，<br />
-  {#if teamPlugin}
-    搜索并{disabled ? '启用' : '安装'}「<span class="vd-plugin-name">{teamPlugin}</span>」。
-  {:else}
-    安装或启用团队插件。
-  {/if}
-{/snippet}
-
 <svelte:head><title>{pluginName}</title></svelte:head>
 <svelte:window onfocus={refreshOnReturn} onkeydown={windowKeydown} oninput={dismiss}
   onpointerdown={(e) => { if (popover && !footer?.contains(e.target as Node)) popover = null; }} />
@@ -2037,7 +2025,7 @@
   <div id="view-chat" class="vd-body" class:vd-hidden={view !== 'chat'} inert={drawer}>
     <div id="messages-area" class="vd-messages vd-scroll" role="log" aria-label="对话" bind:this={messagesElement} onscroll={trackScroll}>
       <DoubaoWelcome visible={welcome} bind:canvas={welcomeCanvas} {skills} {skill} selectedKey={draft?.skillKey || ''} {accountScope} {favorites} {favorite} {choose} preview={previewSkill} {expand}
-        showSkills={!!teamConfig || hasSkills} suggest={(text: string) => promptInput?.suggest(text)} disabled={!draft || sending} />
+        showSkills={hasSkills} suggest={(text: string) => promptInput?.suggest(text)} disabled={!draft || sending} />
       {#if !welcome}
         <div class="vd-turns" use:watchMessages>
           <DoubaoMessages {messages} answers={draft?.answers} rejected={draft?.rejected}
@@ -2098,10 +2086,10 @@
           <input hidden type="file" multiple bind:this={attachmentInput} onchange={addFiles} />
           <button id="attach-btn" type="button" title="添加附件" aria-label="添加附件" class="vd-tool-icon" disabled={!inputDraft || addingFiles || sending || draft?.historyOnly}
             onclick={() => { popover=null; attachmentInput?.click(); }}>{@html icon('attach')}</button>
-          {#if teamConfig || hasSkills}
-            <button id="composer-skill-btn" type="button" title={hasSkills ? '选择技能 (/)' : '全部技能'} class="vd-skill-trigger"
-              class:is-active={popover==='skills'} disabled={!inputDraft || sending || draft?.historyOnly} onclick={() => hasSkills ? togglePopover('skills') : expand()}>
-              {@html icon('skill')}<span>技能</span>{#if hasSkills}<span class="vd-kbd-hint">/</span>{/if}
+          {#if hasSkills}
+            <button id="composer-skill-btn" type="button" title="选择技能 (/)" class="vd-skill-trigger"
+              class:is-active={popover==='skills'} disabled={!inputDraft || sending || draft?.historyOnly} onclick={() => togglePopover('skills')}>
+              {@html icon('skill')}<span>技能</span><span class="vd-kbd-hint">/</span>
             </button>
           {/if}
           <button id="run-settings-btn" type="button" class="vd-model-btn" title={modelTitle} aria-label={permissionMode === 'always_allow' ? '运行设置，本对话全部允许' : '运行设置'}
@@ -2137,7 +2125,7 @@
             <input id="popover-search" type="text" class="vd-search-input" bind:this={searchInput} bind:value={query}
               onkeydown={e => picker?.keydown(e)} placeholder="搜索技能名称、作者、简介或 /命令…" />
           </div>
-          <DoubaoSkillList bind:this={picker} {skills} {skill} selectedKey={draft?.skillKey || ''} {accountScope} hasTeamConfig={!!teamConfig} {favorites} {favorite} {choose} {query} compact bind:otherExpanded />
+          <DoubaoSkillList bind:this={picker} {skills} {skill} selectedKey={draft?.skillKey || ''} {accountScope} {favorites} {favorite} {choose} {query} compact bind:otherExpanded />
         </div>
       {:else if popover === 'run'}
         <DoubaoRun models={capabilities?.models || []} {model} {changeModel} bind:effort {effortLabels}
@@ -2168,7 +2156,7 @@
   </div>
 
   {#if view === 'setup'}
-    <DoubaoSetup bind:canvas={setupCanvas} team={teamConfig} {installTeam} {setup} {saveSetup}
+    <DoubaoSetup bind:canvas={setupCanvas} {setup} {saveSetup}
       existing={!!detectedVersion} connecting={!!token} ready={setupReady} expired={setupExpired} {syncDelayed} {retrySetupSync} />
   {:else if view === 'skills'}
     <div id="view-skills" class="vd-skills-page">
@@ -2192,7 +2180,7 @@
           </div>
         {/if}
       </div>
-      <DoubaoSkillList {skills} {skill} selectedKey={draft?.skillKey || ''} {accountScope} hasTeamConfig={!!teamConfig} {favorites} {favorite} {choose} {query} {tier} bind:otherExpanded />
+      <DoubaoSkillList {skills} {skill} selectedKey={draft?.skillKey || ''} {accountScope} {favorites} {favorite} {choose} {query} {tier} bind:otherExpanded />
       <div class="vd-skills-foot">
         <span>技能由豆包工作同步</span>
       </div>

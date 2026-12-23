@@ -23,12 +23,9 @@ async function fixture(t, version = VERSION, extras = {}) {
   return { root, hash, archive };
 }
 
-test('local plugin isolates the manifest, bootstrap and team config from generic release artifacts', async t => {
+test('local plugin isolates the manifest and bootstrap from generic release artifacts', async t => {
   const { root, hash, archive } = await fixture(t);
-  const file = path.join(root, 'team.json');
-  const team = { skillPackage: 'example', installUrl: 'https://example.test/install', minimumSkillVersion: '0.3.4' };
-  await fs.writeFile(file, json(team));
-  const args = ['--archive', archive, '--team-config', file, '--plugin-id', 'vizzie-deskmate-dev-test'];
+  const args = ['--archive', archive, '--plugin-id', 'vizzie-deskmate-dev-test'];
   const development = await prepareDevBuild(args, root);
   const [ui] = buildConfigs({ development });
   assert.equal(CONNECTOR_PORT, 4322);
@@ -48,10 +45,10 @@ test('local plugin isolates the manifest, bootstrap and team config from generic
   assert.ok(setup.command.includes('VIZZIE_INSTALL_ROOT='));
   assert.ok(setup.command.includes('VIZZIE_DOUBAO_DATA='));
   await fs.writeFile(path.join(development.staging, 'code.js'), '/* plugin */');
-  await fs.writeFile(path.join(development.staging, 'index.html'), '<head></head><body>vizzie-team-config</body>');
+  await fs.writeFile(path.join(development.staging, 'index.html'), '<head></head><body>panel</body>');
   const directory = path.join(root, 'output', 'figma-dev');
   assert.deepEqual(await development.writePanel(), {
-    manifest: path.join(directory, 'manifest.json'), pluginId: 'vizzie-deskmate-dev-test', port: 4332, version: VERSION, team: true,
+    manifest: path.join(directory, 'manifest.json'), pluginId: 'vizzie-deskmate-dev-test', port: 4332, version: VERSION,
   });
   const manifest = JSON.parse(await fs.readFile(path.join(directory, 'manifest.json')));
   assert.equal(manifest.id, 'vizzie-deskmate-dev-test');
@@ -60,9 +57,8 @@ test('local plugin isolates the manifest, bootstrap and team config from generic
     'http://localhost:4332', 'ws://localhost:4332',
   ]);
   const html = await fs.readFile(path.join(directory, 'index.html'), 'utf8');
-  assert.ok(html.includes(JSON.stringify(team)));
-  // Even a development panel without a team tag must never enter a connector archive.
-  await assert.rejects(connectorArchive({ 'index.html': html.replace(/<script.*<\/script>/, '') }), /开发面板/);
+  assert.ok(html.includes('<meta name="vizzie-development">'));
+  await assert.rejects(connectorArchive({ 'index.html': html }), /开发面板/);
   await assert.rejects(fs.stat(path.join(root, 'public-doubao')), { code: 'ENOENT' });
   await assert.rejects(prepareDevBuild(['--archive', archive], root), /其他插件/);
 });
@@ -76,17 +72,4 @@ test('development builds fail before packaging an unverified, stale or misdirect
   await fs.appendFile(archive, 'changed');
   await assert.rejects(build(), /SHA-256/);
   await assert.rejects(fs.stat(path.join(root, 'output')), { code: 'ENOENT' });
-});
-
-test('a private installer requires matching external team settings and accepts a per-file checksum', async t => {
-  const config = { skillPackage: 'example', installUrl: 'https://example.test/install' };
-  const { root, archive } = await fixture(t, VERSION, { 'team-source/team.json': json(config) });
-  await fs.rename(path.join(root, 'SHA256SUMS'), archive + '.sha256');
-  const file = path.join(root, 'external.json');
-  const build = () => prepareDevBuild(['--archive', archive, '--team-config', file], root);
-  await assert.rejects(prepareDevBuild(['--archive', archive], root), /团队安装包/);
-  await fs.writeFile(file, json({ ...config, skillPackage: 'other' }));
-  await assert.rejects(build(), /团队安装包/);
-  await fs.writeFile(file, json({ ...config, minimumSkillVersion: '0.3.4' }));
-  assert.equal((await build()).port, 4332);
 });

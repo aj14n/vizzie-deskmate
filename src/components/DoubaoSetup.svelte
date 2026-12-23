@@ -4,13 +4,12 @@
   import { createSetup, preparationInstruction, validSetup } from '../doubao-onboarding.js';
   import { copyInstruction } from '../doubao-update-help.js';
 
-  let { canvas = $bindable(), team, installTeam, setup, saveSetup, existing, connecting, ready, expired,
+  let { canvas = $bindable(), setup, saveSetup, existing, connecting, ready, expired,
     syncDelayed, retrySetupSync } = $props();
   const modifier = /Mac/i.test(navigator.platform) ? '⌘' : 'Ctrl';
   let copying = $state(false), manual = $state(''), message = $state(''), recopied = $state(false);
   let field = $state<HTMLTextAreaElement>();
   const waiting = $derived(!!setup || connecting);
-  const copyStep = $derived(team?.enterpriseOnly ? 2 : 1);
 
   $effect(() => {
     if (!setup) {
@@ -32,7 +31,7 @@
     try {
       const previous = setup;
       const next = validSetup(previous) ? previous : createSetup();
-      const text = preparationInstruction({ team, setup: next });
+      const text = preparationInstruction({ setup: next });
       try {
         await copyInstruction(text);
         if (previous !== setup || connecting) return;
@@ -53,7 +52,7 @@
   }
 </script>
 
-<section class="vd-setup vd-scroll" class:enterprise={team?.enterpriseOnly} class:manual={!!manual} class:ready aria-labelledby="setup-title">
+<section class="vd-setup vd-scroll" class:manual={!!manual} class:ready aria-labelledby="setup-title">
   <div class="vd-welcome-hero">
     <div class="flight"><canvas width="800" height="288" bind:this={canvas}></canvas></div>
   </div>
@@ -80,15 +79,8 @@
         {expired ? '准备指令已过期' : syncDelayed ? '连接超时' : existing ? '授权本机连接器' : '开始使用设计同桌'}
       </h2>
       <ol aria-label="首次连接步骤">
-        {#if team?.enterpriseOnly}
-          <li class="optional">
-            <span class="marker" aria-hidden="true">1</span>
-            <strong>安装团队知识包</strong><span class="optional-label">可选</span>
-            <p>{@render installTeam()}</p>
-          </li>
-        {/if}
         <li class:done={waiting && !manual} aria-current={!waiting || manual ? 'step' : undefined}>
-          <span class="marker" aria-hidden="true">{#if waiting && !manual}{@html icon('tick', 14)}{:else}{copyStep}{/if}</span>
+          <span class="marker" aria-hidden="true">{#if waiting && !manual}{@html icon('tick', 14)}{:else}1{/if}</span>
           <div class="row">
             <strong>{manual ? '手动复制指令' : waiting ? '指令已复制' : existing ? '复制授权指令' : '复制连接器安装指令'}</strong>
             {#if setup}
@@ -106,7 +98,7 @@
           {/if}
         </li>
         <li aria-current={waiting && !manual ? 'step' : undefined} class:delayed={syncDelayed}>
-          <span class="marker" aria-hidden="true">{syncDelayed ? '!' : copyStep + 1}</span>
+          <span class="marker" aria-hidden="true">{syncDelayed ? '!' : 2}</span>
           <strong>在豆包工作点击「新工作任务」，<br />粘贴并发送指令，{existing ? '完成授权' : '自动执行安装'}</strong>
           {#if syncDelayed}
             <p role="status">暂未同步成功，请确认本机连接器正在运行。</p>
@@ -132,11 +124,7 @@
 
 <style>
   .vd-setup { min-height:0; flex:1; overflow:auto; padding:clamp(4px, 13vh, 95px) 0 24px; }
-  .vd-setup.enterprise { padding-top:clamp(4px, 6vh, 48px); }
   .vd-setup.manual { padding-top:12px; }
-  .optional strong { color:var(--vd-ink-2); }
-  .optional-label { display:inline-block; margin-left:7px; border-radius:5px; padding:1px 5px; background:var(--vd-hover); font-size:10.5px; line-height:16px; }
-  .enterprise li:not(:last-child) { padding-bottom:16px; }
   .vd-setup.ready { overflow:hidden; }
   .vd-setup h2 { text-align:center; font-size:21px; font-weight:600; letter-spacing:-.04em; line-height:30px; margin:8px 0 24px; }
   .stages { display:grid; width:min(316px, 88%); margin:0 auto; }
@@ -188,9 +176,8 @@
   @keyframes halo { 0% { opacity:0; } 35% { opacity:1; } 100% { opacity:0; transform:scale(2.1); } }
   @keyframes lift { 45% { transform:translateY(-7px) scale(1.05); filter:brightness(1.18); } }
   @media (max-height:580px) {
-    .vd-setup, .vd-setup.enterprise { padding-top:8px; }
+    .vd-setup { padding-top:8px; }
     .flight { height:100px; }
-    .enterprise .flight { height:80px; }
     .vd-setup h2 { margin:2px 0 14px; }
   }
 </style>

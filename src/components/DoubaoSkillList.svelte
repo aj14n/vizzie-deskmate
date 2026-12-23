@@ -4,7 +4,7 @@
   import { isSkillFavorited } from '../v7-catalog.js';
   import DoubaoSkillRow from './DoubaoSkillRow.svelte';
 
-  let { skills, skill, selectedKey = '', accountScope = '', hasTeamConfig = false, favorites, favorite, choose, query, compact = false, tier = 'all', notice = '', otherExpanded = $bindable(false) } = $props();
+  let { skills, skill, selectedKey = '', accountScope = '', favorites, favorite, choose, query, compact = false, tier = 'all', notice = '', otherExpanded = $bindable(false) } = $props();
   let list: HTMLElement, index = $state(0), searchExpanded = $state(true);
   const hasTeamInCatalog = $derived(skills.some(s => s.scope === 'plugin'));
   const expanded = $derived(search ? searchExpanded : (!hasTeamInCatalog || otherExpanded));
@@ -23,7 +23,7 @@
   const rows = $derived([...liked, ...team, ...(expanded ? other : [])]);
   const groups = $derived([
     { key:'liked', label:'常用收藏', glyph:'heart-fill', items:liked, offset:0, show:liked.length },
-    { key:'team', label:'团队设计技能', glyph:'skill', items:team, offset:liked.length, show:team.length || (hasTeamConfig && !notice && !search && tier === 'all') },
+    { key:'team', label:'团队设计技能', glyph:'skill', items:team, offset:liked.length, show:team.length },
     { key:'other', label:'豆包其他技能', glyph:'chev-right', items:other, offset:liked.length+team.length, show:other.length }
   ].filter(g => g.show));
 

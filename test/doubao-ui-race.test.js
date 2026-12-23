@@ -8,7 +8,6 @@ import { hasNewerRelease, parseConnectorCatalog, retryableConnectorFailure } fro
 import { readUpdateInteractions } from '../src/doubao-update-interactions.js';
 import { hasUpdateDestination } from '../src/doubao-update-help.js';
 import { panelSkills } from '../src/v7-catalog.js';
-import { readTeamConfig } from '../src/doubao-team-config.js';
 import { createSetup, validSetup } from '../src/doubao-onboarding.js';
 import { MAX_ASSET_BYTES, MAX_INPUT_BYTES } from '../bridge/doubao-operation-contract.js';
 import * as session from '../src/doubao-session.js';
@@ -55,7 +54,7 @@ function view(overrides = {}) {
   session.rememberEvents(sessions, [], 'A', []).draft.prompt = 'task';
   session.rememberEvents(sessions, [], 'B', []);
   const context = vm.createContext({
-    CONNECTOR_PORT: overrides.CONNECTOR_PORT ?? 4322, crypto, readTeamConfig,
+    CONNECTOR_PORT: overrides.CONNECTOR_PORT ?? 4322, crypto,
     document: Object.assign(new EventTarget(), { hidden: false, getElementById() {}, querySelector() {} }),
     $state: Object.assign(value => value, { raw: value => value }),
   });
