@@ -27,7 +27,7 @@ export function setupAssets(mac, windows) {
   return { ...files, 'vizzie-setup.json': json({ version: VERSION, platforms }) };
 }
 
-export async function releaseFiles(commit) {
+export async function releaseFiles(commit, prepare = buildPreparedArchive) {
   if (!commitPattern.test(commit)) throw Error('构建提交必须是完整的 40 位小写 Git 哈希。');
   const panel = await readPanel(path.join(root, 'public-doubao'));
   const connector = await connectorArchive(panel);
@@ -45,14 +45,28 @@ export async function releaseFiles(commit) {
   return {
     [connectorArchiveName]: connector,
     ...setupAssets(
-      await buildPreparedArchive('darwin-arm64', panel),
-      await buildPreparedArchive('win32-x64', panel),
+      await prepare('darwin-arm64', panel),
+      await prepare('win32-x64', panel),
     ),
     'vizzie-release.json': json({ version: VERSION, commit, sha256: sha256(connector), size: connector.length }),
     [`vizzie-deskmate-figma-${VERSION}.zip`]: figma,
     [`vizzie-deskmate-migration-mac-${VERSION}.zip`]: mac,
     [`vizzie-deskmate-migration-windows-${VERSION}.zip`]: windows,
   };
+}
+
+// The signed installer is supplied by the release owner after notarization.
+export function releaseChecksums(files, macSha256 = '') {
+  const entries = Object.entries(files);
+  if (entries.length !== 10 || entries.some(([name, data]) => !data.length || !/^vizzie-[a-z0-9.-]+\.(zip|json|sh|ps1)$/.test(name))) {
+    throw Error('通用发布需要十个非空附件。');
+  }
+  const checksums = Object.fromEntries(entries.map(([name, data]) => [name, sha256(data)]));
+  if (macSha256) {
+    if (!/^[a-f0-9]{64}$/.test(macSha256)) throw Error('Mac 安装包需要完整的 SHA-256。');
+    checksums[`vizzie-deskmate-${VERSION}-darwin-arm64.pkg`] = macSha256;
+  }
+  return checksums;
 }
 
 function git(...args) {
@@ -70,10 +84,14 @@ async function main(tag) {
     cwd: root, stdio: 'inherit', env: { ...process.env, TZ: 'UTC' },
   });
   const files = await releaseFiles(commit);
+  const checksums = releaseChecksums(files, process.env.MAC_PKG_SHA256);
   const dist = path.join(root, 'dist-doubao');
   await fs.mkdir(dist, { recursive: true });
   const directory = await writeArtifactDirectory(dist, tag, files);
-  console.log(JSON.stringify({ tag, commit, directory, assets: Object.keys(files) }));
+  if (process.env.GITHUB_OUTPUT) {
+    await fs.appendFile(process.env.GITHUB_OUTPUT, `checksums=${JSON.stringify(checksums)}\n`);
+  }
+  console.log(JSON.stringify({ tag, commit, directory, assets: Object.keys(files), checksums }));
 }
 
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {

@@ -10,11 +10,10 @@
   ],
   "scripts": {
     "build": "node scripts/build.js",
-    "build:doubao": "npm run build",
     "bridge:doubao": "node bridge/doubao-server.js",
     "figma:dev": "node scripts/build.js --dev",
     "figma:prepare": "node scripts/figma-prepare.mjs",
-    "check": "npm run build && npm run test",
+    "check": "npm run build && tsc --noEmit && npm test && node scripts/check-python.mjs",
     "test": "node --test test/*.test.js",
     "package:mac": "npm run build && node scripts/package-mac.mjs",
     "package:prepared": "npm run build && node scripts/package-prepared.mjs",

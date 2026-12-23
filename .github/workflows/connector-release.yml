@@ -4,9 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing release tag (for example, v0.2.16)
+        description: Existing release tag (for example, v0.2.25)
         required: true
         type: string
+      mac_pkg_sha256:
+        description: Optional SHA-256 of the signed, stapled Mac installer already attached to the draft
+        type: string
+        default: ''
       publish:
         description: Publish the verified draft as the latest release
         default: false
@@ -25,6 +29,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       commit: ${{ steps.source.outputs.commit }}
+      checksums: ${{ steps.prepare.outputs.checksums }}
     env:
       RELEASE_TAG: ${{ inputs.tag }}
       TZ: UTC
@@ -47,6 +52,9 @@ jobs:
       - name: Install locked dependencies
         run: npm ci --registry=https://registry.npmjs.org/ --no-audit --no-fund
       - name: Build and test tagged source
+        id: prepare
+        env:
+          MAC_PKG_SHA256: ${{ inputs.mac_pkg_sha256 }}
         run: npm run release:prepare -- "$RELEASE_TAG"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -56,13 +64,16 @@ jobs:
 
   stage:
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.mac_pkg_sha256 != '' && 'macos-15' || 'ubuntu-24.04' }}
     permissions:
       contents: write
     env:
       GH_REPO: ${{ github.repository }}
       RELEASE_TAG: ${{ inputs.tag }}
       RELEASE_COMMIT: ${{ needs.build.outputs.commit }}
+      CHECKSUMS: ${{ needs.build.outputs.checksums }}
+      MAC_PKG_SHA256: ${{ inputs.mac_pkg_sha256 }}
+      MAC_TEAM_ID: ${{ vars.VIZZIE_MAC_TEAM_ID }}
       PUBLISH: ${{ inputs.publish }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -77,26 +88,46 @@ jobs:
         run: |
           version=${RELEASE_TAG#v}
           connector="vizzie-deskmate-doubao-$version.zip"
-          assets=(
-            "$connector"
-            vizzie-release.json
-            vizzie-setup.json
-            vizzie-setup.sh
-            vizzie-setup.ps1
-            "vizzie-deskmate-first-use-$version-darwin-arm64.zip"
-            "vizzie-deskmate-first-use-$version-win32-x64.zip"
-            "vizzie-deskmate-figma-$version.zip"
-            "vizzie-deskmate-migration-mac-$version.zip"
-            "vizzie-deskmate-migration-windows-$version.zip"
-          )
+          pkg="vizzie-deskmate-$version-darwin-arm64.pkg"
+          count=10
+          if [[ -n "$MAC_PKG_SHA256" ]]; then
+            [[ "$MAC_PKG_SHA256" =~ ^[0-9a-f]{64}$ && "$MAC_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]] || exit 1
+            count=11
+          fi
+          jq -e --argjson count "$count" --arg pkg "$pkg" --arg sha "$MAC_PKG_SHA256" '
+            type == "object" and length == $count and
+            all(to_entries[];
+              (.key | test("^vizzie-[a-z0-9.-]+[.](zip|json|ps1|sh)$")) or (.key == $pkg and .value == $sha and $sha != "")
+            ) and (if $sha != "" then .[$pkg] == $sha else true end)
+          ' <<< "$CHECKSUMS" >/dev/null
+          assets=()
+          while IFS= read -r name; do assets+=("$name"); done < <(jq -r 'keys[]' <<< "$CHECKSUMS")
+          [[ ${#assets[@]} -eq $count ]] || exit 1
+          if [[ -n "$MAC_PKG_SHA256" ]]; then
+            gh release download "$RELEASE_TAG" --pattern "$pkg"
+          fi
           shopt -s nullglob dotglob
           files=(*)
           [[ ${#files[@]} -eq ${#assets[@]} ]] || exit 1
+          hash() { shasum -a 256 "$1" | cut -d ' ' -f 1; }
+          size() { wc -c < "$1" | tr -d ' '; }
           for file in "${assets[@]}"; do
             [[ -f "$file" && ! -L "$file" && -s "$file" ]] || exit 1
+            [[ "$(hash "$file")" == "$(jq -er --arg file "$file" '.[$file]' <<< "$CHECKSUMS")" ]] || exit 1
           done
-          hash() { sha256sum "$1" | cut -d ' ' -f 1; }
-          size() { stat -c %s "$1"; }
+          if [[ -n "$MAC_PKG_SHA256" ]]; then
+            signature=$(pkgutil --check-signature "$pkg")
+            grep -Eq "^[[:space:]]*1[.] Developer ID Installer: .+ [(]$MAC_TEAM_ID[)]$" <<< "$signature"
+            xcrun stapler validate "$pkg"
+            spctl --assess --type install "$pkg"
+            expanded="$RUNNER_TEMP/installer"
+            pkgutil --expand-full "$pkg" "$expanded"
+            component="$expanded/Setup.pkg"
+            codesign --verify --strict -R "anchor apple generic and certificate leaf[subject.OU] = \"$MAC_TEAM_ID\"" "$component/Payload/activate"
+            [[ "$(xmllint --xpath 'string(/pkg-info/@version)' "$component/PackageInfo")" == "$version" ]] || exit 1
+            jq -e --arg version "$version" --arg commit "$RELEASE_COMMIT" \
+              '. == {version: $version, commit: $commit}' "$component/Payload/release-source.json" >/dev/null
+          fi
           jq -e --arg version "$version" --arg commit "$RELEASE_COMMIT" \
             --arg sha256 "$(hash "$connector")" --argjson size "$(size "$connector")" '
               . == {version: $version, commit: $commit, sha256: $sha256, size: $size}
@@ -150,10 +181,11 @@ jobs:
             ' <<< "$2" >/dev/null
           }
           remote=$(list_assets)
+          jq -e --argjson checksums "$CHECKSUMS" 'all(.[]; .name as $name | $checksums | has($name))' <<< "$remote" >/dev/null
           draft=$(jq -r '.isDraft' <<< "$metadata")
           for asset in "${assets[@]}"; do
             if exact_asset "$asset" "$remote"; then continue; fi
-            [[ "$draft" == true ]] || exit 1
+            [[ "$draft" == true && "$asset" != "$pkg" ]] || exit 1
             # A failed or mismatched upload stays in the draft for review.
             jq -e --arg name "$asset" 'all(.[]; .name != $name)' <<< "$remote" >/dev/null
             gh release upload "$RELEASE_TAG" "$asset"

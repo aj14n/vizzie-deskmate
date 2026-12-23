@@ -14,6 +14,8 @@
 
 如果你的组织提供了[团队技能](docs/guide.md#团队技能)，把鼠标移到「快速开始」里的技能上，就能看到对应的图案。点击技能即可把它加入对话。下图使用示例技能。
 
+在豆包工作「插件·技能」中安装、启用或更新技能，再回到设计同桌的「全部技能」点「刷新」。未启用团队技能也可以直接对话。
+
 <p align="center">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/skill-preview-still.webp">
@@ -49,6 +51,10 @@ npm run figma:dev
 
 ### 连接豆包工作
 
+已经连接过的用户直接打开插件，等待更新完成即可。已有的任务可以先做完。需要修复时，按[连接设置中的提示](docs/guide.md#更新连接器)操作。
+
+首次连接时，Windows x64 和未提供安装包的 Apple 芯片 Mac 都可以通过豆包工作连接。若 Mac 显示「允许连接」，先核对电脑上两处数字是否一致。仅在面板显示「下载 Mac 安装包」时才使用该入口。
+
 1. 在 Figma 插件里点 **复制安装指令**，保持插件打开。
 2. 在豆包工作里点 **新工作任务**，粘贴并发送一次。按提示授权或扫码登录。豆包工作会安装本机连接器，插件会自动连接。
 3. 回到 Figma，选中一个图层，在**插件里**问「这个图层叫什么？宽高是多少？请勿修改画布。」对照右侧属性面板核对结果。
@@ -76,6 +82,8 @@ For example, select a poster and ask, “Keep the metallic waveform and change t
 ## Preview team skills
 
 If your organization provides team skills, hover over a skill in **快速开始** (Quick start) to see its artwork. Click to add it to your chat. The demo uses sample skills.
+
+Manage skills in **插件·技能** in Doubao Work. After installing, enabling or updating a skill, return to **全部技能** (All skills) in the plugin and click **刷新** (Refresh).
 
 <p align="center">
   <picture>
@@ -111,6 +119,10 @@ In Figma Desktop, choose **Plugins → Development → Import plugin from manife
 <a id="connect-en"></a>
 
 ### Connect to Doubao Work
+
+If you have connected before, open the plugin and let it update. You can finish an active task first. Use **连接设置** (Connection settings) if you need to repair the connection.
+
+For first use on Windows x64 or Apple Silicon Macs without a download button, follow the steps below. On a Mac, use the installer only if the plugin offers it. If prompted to allow a connection, check that the numbers match before approving.
 
 1. In the Figma plugin, click **复制安装指令** (Copy installation instructions). Keep the plugin open.
 2. In Doubao Work, click **新工作任务** (New task). Paste the instructions and send them once. Follow any permission or QR sign-in prompts. This installs the local connector that links Figma to Doubao Work.

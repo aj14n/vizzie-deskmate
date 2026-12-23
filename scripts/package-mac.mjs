@@ -9,6 +9,9 @@ import { VERSION } from '../bridge/doubao-version.js';
 if (process.platform !== 'darwin') throw Error('请在 Mac 上构建安装包。');
 const { VIZZIE_APP_SIGN: app, VIZZIE_INSTALLER_SIGN: installer } = process.env;
 if (!!app !== !!installer) throw Error('需要同时指定应用和安装包签名。');
+const git = (...args) => execFileSync('git',args,{encoding:'utf8'}).trim();
+if (installer && git('status','--porcelain','--untracked-files=all')) throw Error('签名打包需要干净的工作树。');
+const commit = installer && git('rev-parse','HEAD');
 const dist = path.resolve('dist-doubao');
 await fs.mkdir(dist,{recursive:true});
 const output = path.join(dist,'vizzie-deskmate-' + VERSION + '-darwin-arm64' + (installer ? '' : '-local') + '.pkg');
@@ -20,6 +23,9 @@ try {
   const zip = path.join(scratch,'prepared.zip');
   await fs.writeFile(zip,await buildPreparedArchive('darwin-arm64',await readPanel(path.resolve('public-doubao'))));
   run('ditto','-x','-k',zip,root);
+  if (installer) {
+    await fs.writeFile(path.join(root,'release-source.json'),JSON.stringify({version:VERSION,commit}));
+  }
   const node = path.join(root,'prepared/node/bin/node');
   await fs.chmod(node,0o755);
   run('codesign','--verify',node);
