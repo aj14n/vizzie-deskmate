@@ -371,6 +371,7 @@ async function recoveryFixture({ $, tick, native, check }) {
         if (s.loseReply) throw Error('lost update reply');
       } else {
         s.reads++;
+        if (s.statusError) return Response.json({ error:'Status unavailable' }, { status:s.statusError });
         if (s.hold === s.reads) {
           const result = receipt();
           return new Promise(resolve => { s.release = () => resolve(result); });
@@ -477,9 +478,13 @@ test('wake, network recovery and a lost update receipt submit one upgrade, keep 
 }, recoveryFixture));
 
 test('a late idle receipt from a prior socket cannot enable sending while installing', t => runPanel(t, async ({ $, tick, check, s, ready, wake, draft }) => {
-  s.hold = 2;
   await ready(0);
   await draft();
+  s.hold = s.reads + 1;
+  $('#settings-btn').click();
+  await tick(50);
+  $('#settings-close-btn').click();
+  await tick(50);
   check(!!s.release, 'old receipt not held');
   s.sockets[0].onclose();
   s.phase = 'installing';
@@ -591,4 +596,37 @@ test('open settings drops previous account permission cards and stops reading ch
   await s.sockets[0].onmessage({ data:JSON.stringify({ type:'account_issue', issue:'account_changed' }) });
   await tick(6500);
   check(!$('.waiting-task') && !s.blockedReads, 'task=' + !!$('.waiting-task') + ' reads=' + s.blockedReads);
+}, recoveryFixture));
+
+test('account recovery cannot reuse the idle check from before the new socket was ready', t => runPanel(t, async ({ $, s, tick, check, ready, draft, wake }) => {
+  await ready(0);
+  await draft();
+  await s.sockets[0].onmessage({ data:JSON.stringify({ type:'account_issue', issue:'account_unavailable' }) });
+  await tick(50);
+  check($('#send-btn').disabled, 'account verification not paused');
+  wake();
+  for (let i = 0; i < 80 && !s.sockets[1]; i++) await tick(50);
+  check(s.sockets[1], 'missing replacement socket');
+  s.phase = 'installing';
+  s.hold = s.reads + 1;
+  await ready(1);
+  check(!!s.release && $('[role=textbox]').textContent.includes('草稿内容'), 'missing status check or draft');
+  const blocked = $('#send-btn').disabled;
+  $('#send-btn').click();
+  await tick(100);
+  s.release();
+  await tick(100);
+  check(blocked && !s.turns.length && $('#send-btn').disabled, 'blocked=' + blocked + ' turns=' + s.turns.length);
+}, recoveryFixture));
+
+test('protocol 5 offers retry after update status returns HTTP 404', t => runPanel(t, async ({ $, s, tick, check }) => {
+  s.protocol = 5;
+  s.statusError = 404;
+  await tick(48000);
+  const retry = Array.from(document.querySelectorAll('.vd-service button')).find(b => b.textContent.includes('重新检查'));
+  check(!s.posts.length && retry && !retry.disabled, 'missing retry after ' + s.reads + ' reads');
+  s.statusError = 0;
+  retry.click();
+  await tick(600);
+  check(s.posts.length === 1 && s.posts[0].automatic, 'update posts=' + s.posts.length);
 }, recoveryFixture));

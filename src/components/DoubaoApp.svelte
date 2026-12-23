@@ -753,6 +753,8 @@
             }
             return;
           }
+          // A preflight receipt may predate the switch to this socket.
+          updateStatusStale = true;
           connection = 'online';
           // The original pairing can recover while the user is still looking at the download.
           if (setup?.panel && !loginUpdate) setup = undefined;
@@ -985,12 +987,12 @@
           setLocalIssue(updateIssue(e), repairFor?.version, { receiptError: true, missingBytes: e.missingBytes });
           return false;
         }
+        if (updating || verifyingUpdate || connectorOffline || upgradeRequired || verifyingStatus) noteUpdateDelay();
         if ([404, 405].includes(e?.status)) {
           updateStatusStale = false;
           if (installed.connector) updater = 'unknown';
           return false;
         }
-        if (updating || verifyingUpdate || connectorOffline || upgradeRequired || verifyingStatus) noteUpdateDelay();
         return false;
       } finally {
         if (readRev === updateReadRevision) updateRead = undefined;
