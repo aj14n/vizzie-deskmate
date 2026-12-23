@@ -146,12 +146,26 @@ test('switching, verifyingUpdate, link issues, and unsynced events block readyTo
   assert.equal(verifying.topoLabel, '正在重新连接');
 });
 
-test('updateIssue trusts structured issue codes and falls back to local_problem for legacy text', () => {
-  assert.equal(updateIssue({ issue: 'access_denied' }), 'access_denied');
-  assert.equal(updateIssue({ error: '更新未完成，已恢复之前的连接器，可以重试。' }), 'local_problem');
-  assert.equal(updateIssue({ issue: 'unknown', error: '403 access denied' }), 'local_problem');
-  assert.equal(updateFeedback({ issue: 'disk_full', missingBytes: 1048577 }, () => true).action, 'storage');
+test('each update issue offers its own recovery and unclassified receipts never imply a permission problem', () => {
+  const expected = {
+    access_denied: 'releases', network: 'retry', release_changed: 'catalog', package_invalid: 'retry',
+    package_pending: 'catalog', doubao_login: 'login', disk_full: 'storage', restored: 'retry', repair: 'copy', interrupted: 'retry',
+    doubao_upgrade: 'retry', local_problem: 'retry', policy_blocked: 'copy', uninstalled: 'copy',
+  };
+  for (const [issue, action] of Object.entries(expected)) assert.equal(updateFeedback({ issue }, () => true).action, action);
+  assert.equal(updateFeedback({ issue: 'access_denied' }, () => true).label, '查看发布页');
+  assert.equal(updateFeedback({ issue: 'disk_full' }, () => true).action, 'storage');
   assert.equal(updateFeedback({ issue: 'disk_full' }, () => false).action, 'retry');
+  assert.match(updateFeedback({ issue: 'disk_full', missingBytes: 1048577 }, () => true).message, /2 MB/);
+  assert.doesNotMatch(updateFeedback({ issue: 'disk_full', missingBytes: -8 }, () => true).message, /MB/);
+  assert.equal(updateFeedback({ issue: 'package_invalid', failureCount: 2 }, () => true).action, 'copy');
+  assert.equal(updateFeedback({ issue: 'restored', failureCount: 2 }, () => true).action, 'retry');
+  for (const issue of ['doubao_login', 'network', 'disk_full', 'policy_blocked', 'access_denied']) {
+    assert.equal(updateFeedback({ issue, failureCount: 3 }, () => true).action, expected[issue]);
+  }
+  assert.equal(updateIssue({ error: '更新未完成，已恢复之前的连接器，可以重试。' }), 'local_problem');
+  assert.equal(updateIssue({ issue: 'unknown', error: '403 access denied at a proxy' }), 'local_problem');
+  assert.equal(updateIssue({ error: '下载没有完成。' }), 'local_problem');
 });
 
 test('classifyCanvasProtocol separates match, legacy, ahead, and unknown values', () => {

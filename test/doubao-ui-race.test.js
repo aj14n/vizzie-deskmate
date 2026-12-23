@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import ts from 'typescript';
-import { updateFeedback, updateIssue } from '../src/components/connector-update-feedback.js';
+import { updateIssue } from '../src/components/connector-update-feedback.js';
 import { classifyCanvasProtocol, deriveRecoveryState } from '../src/doubao-recovery-state.js';
-import { hasNewerRelease, parseConnectorCatalog, retryableConnectorFailure } from '../src/doubao-updates.js';
+import { hasNewerRelease, parseConnectorCatalog } from '../src/doubao-updates.js';
 import { readUpdateInteractions, stopUpdateTask } from '../src/doubao-update-interactions.js';
 import { hasUpdateDestination } from '../src/doubao-update-help.js';
 import { panelSkills } from '../src/v7-catalog.js';
@@ -62,7 +62,7 @@ function view(overrides = {}) {
   compiled.runInContext(context);
   Object.assign(context, {
     MAX_ASSET_BYTES, MAX_INPUT_BYTES, isActiveTaskState, doubaoReplies, panelSkills, ...session, sessions,
-    updateFeedback, updateIssue, classifyCanvasProtocol, deriveRecoveryState, hasUpdateDestination, retryableConnectorFailure, hasNewerRelease,
+    updateIssue, classifyCanvasProtocol, deriveRecoveryState, hasUpdateDestination, hasNewerRelease,
     parseConnectorCatalog, createSetup, setupChallenge, validSetup, AbortSignal, AbortController, setTimeout, clearTimeout,
     window: new EventTarget(), WebSocket: { OPEN: 1 }, token: 'local', executorProtocol: 4,
     connection: 'online', synchronization: 'synced', minimized: true, chatId: 'A',
@@ -138,27 +138,6 @@ function reconnectingPanel(read, readCapabilities = liveCapabilities) {
   }
   return { context, native, ws: context.socket, advance, delays };
 }
-
-test('each update issue offers its own recovery and unclassified receipts never imply a permission problem', () => {
-  const expected = {
-    access_denied: 'releases', network: 'retry', release_changed: 'catalog', package_invalid: 'retry',
-    package_pending: 'catalog', doubao_login: 'login', disk_full: 'storage', restored: 'retry', repair: 'copy', interrupted: 'retry',
-    doubao_upgrade: 'retry', local_problem: 'retry', policy_blocked: 'copy', uninstalled: 'copy',
-  };
-  for (const [issue, action] of Object.entries(expected)) assert.equal(updateFeedback({ issue }, () => true).action, action);
-  assert.equal(updateFeedback({ issue: 'access_denied' }, () => true).label, '查看发布页');
-  assert.equal(updateFeedback({ issue: 'disk_full' }, () => false).action, 'retry');
-  assert.match(updateFeedback({ issue: 'disk_full', missingBytes: 1048577 }, () => true).message, /2 MB/);
-  assert.doesNotMatch(updateFeedback({ issue: 'disk_full', missingBytes: -8 }, () => true).message, /MB/);
-  assert.equal(updateFeedback({ issue: 'package_invalid', failureCount: 2 }, () => true).action, 'copy');
-  assert.equal(updateFeedback({ issue: 'restored', failureCount: 2 }, () => true).action, 'retry');
-  for (const issue of ['doubao_login', 'network', 'disk_full', 'policy_blocked', 'access_denied']) {
-    assert.equal(updateFeedback({ issue, failureCount: 3 }, () => true).action, expected[issue]);
-  }
-  assert.equal(updateIssue({ error: '更新未完成，已恢复之前的连接器，可以重试。' }), 'local_problem');
-  assert.equal(updateIssue({ issue: 'unknown', error: '403 access denied at a proxy' }), 'local_problem');
-  assert.equal(updateIssue({ error: '下载没有完成。' }), 'local_problem');
-});
 
 function updateAccessPanel(issue = 'access_denied') {
   const calls = [], opened = [];
@@ -287,32 +266,6 @@ test('launch schedules background downloads across paired versions, even with th
     assert.deepEqual(posts, [version === '0.2.25' ? {version:next, automatic:true} : {version:next}]);
     assert.equal(context.connectorUpdate.phase, 'preparing');
   }
-});
-
-test('a paired protocol mismatch updates without a synced socket, then returns to the chat', async () => {
-  const posts = [], connections = [];
-  let protocol = 3;
-  const { context } = view({
-    installed: {connector:'',manifest:false}, releases:{}, connection:'connecting',
-    connect: back => connections.push(back),
-    api: async (route, body) => {
-      if (route === '/capabilities') return { ...liveCapabilities(), version:'0.2.16', canvas:{protocol}, releaseManifestProtocol:1 };
-      if (route === '/connector-release') return releaseCatalog;
-      assert.equal(route, '/connector-update');
-      if (body) posts.push(body.version);
-      return {phase:posts.length ? 'preparing' : 'idle', version:'0.2.16', updateProtocol:2, autoUpdate:false};
-    },
-  });
-  assert.equal(context.validateCapabilities({version:'0.2.15', releaseManifestProtocol:1, canvas:{protocol}}), false);
-  await context.readConnectorUpdate();
-  assert.equal(context.synchronized, false);
-  assert.equal(context.canAutoUpdate, true);
-  await context.updateConnector('0.2.16', undefined, true);
-  assert.deepEqual(posts, ['0.2.16']);
-  protocol = 4;
-  await context.syncInstalled();
-  assert.deepEqual(connections, [true]);
-  assert.equal(context.draft.prompt, 'task');
 });
 
 test('empty or malformed paired release data replaces stale recommendations and refreshes are throttled', async () => {
@@ -473,25 +426,6 @@ test('a mandatory upgrade shows running work and never stops a replacement turn 
   events = [...events, event(3, 'user', {}, 'new-turn')];
   await stopUpdateTask(api, task);
   assert.deepEqual(posts, [{requestId:'turn-a'}]);
-});
-
-test('a dropped submission response is reconciled without replaying the POST', async () => {
-  let posts = 0, polls = 0;
-  const { context } = view({
-    async api(route, body) {
-      if (body) { posts++; throw Object.assign(Error('restart'), { network: true }); }
-      if (++polls === 2) throw Object.assign(Error('restarting'), { network: true });
-      return polls === 1 ? { phase: 'idle', updateProtocol: 2 } : { phase: 'installing', version: '0.2.15', updateProtocol: 2 };
-    },
-  });
-  await context.updateConnector('0.2.15');
-  await settled();
-  assert.equal(context.awaitingUpdateReceipt, true);
-  await context.updateConnector('0.2.15');
-  await context.readConnectorUpdate();
-  assert.equal(context.connectorUpdate.phase, 'installing');
-  assert.equal(context.awaitingUpdateReceipt, false);
-  assert.equal(posts, 1);
 });
 
 test('both an accepted and an unacknowledged update expose recovery after a stalled restart and clear it when verified', async () => {
@@ -701,8 +635,7 @@ test('a reconnected incompatible connector cannot receive canvas calls or submit
   assert.equal(panel.native.length, 0);
 });
 
-test('a confirmed account switch discards visible and cached state and ignores older reads', async () => {
-  const previous = Promise.withResolvers();
+test('a confirmed account switch clears cached sessions, selection, capabilities and file index', async () => {
   let closed = false, failure;
   const { context: panel } = view({
     capabilities: { ...liveCapabilities(), accountSkillProtocol: 1, skills: [{ name: 'example-skill', key: 'plugin:example-skill', scope: 'plugin', available: true, verified: true }] },
@@ -710,17 +643,10 @@ test('a confirmed account switch discards visible and cached state and ignores o
     fileIndex: { chatId: 'A' },
     socket: { close: () => { closed = true; } },
     fail: error => { failure = error.message; },
-    async api(route) {
-      if (route === '/chats/B') return previous.promise;
-      throw Object.assign(Error('账号已切换'), { issue: 'account_changed' });
-    },
   });
   panel.draft.skill = 'example-skill';
   session.rememberEvents(panel.sessions, panel.chats, 'A', [user]);
-  const opening = panel.openChat('B');
-  await panel.syncInstalled();
-  previous.resolve({ state: 'done', events: [user, started] });
-  assert.equal(await opening, false);
+  panel.connectionFailure(Object.assign(Error('账号已切换'), { issue: 'account_changed' }));
   assert.equal(failure, '账号已切换');
   assert.equal(panel.capabilities, null);
   assert.equal(panel.connected, false);
@@ -751,36 +677,6 @@ test('initial pairing verifies the account before fetching any chat history', as
   assert.equal(failure, '账号已切换');
   assert.equal(panel.connection, 'offline');
   assert.equal(panel.chatId, '');
-});
-
-test('an older focus read cannot overwrite a newer skill catalog', async () => {
-  const complete = [];
-  const caps = skills => ({ ...liveCapabilities(), accountSkillProtocol: 1, skills });
-  const { context: panel } = view({
-    capabilities: caps([]),
-    api: () => new Promise(resolve => complete.push(resolve)),
-  });
-  const older = panel.syncInstalled(), newer = panel.syncInstalled();
-  assert.equal(complete.length, 1);
-  complete[0](caps([{ name: 's1', key: 'plugin:s1', scope: 'plugin', available: true, verified: true }]));
-  await Promise.all([older, newer]);
-  assert.equal(panel.capabilities.skills.length, 1);
-});
-
-test('the result of an automatic catalog refresh cannot overwrite the next connection', async () => {
-  let finish;
-  const caps = skills => ({ ...liveCapabilities(), accountSkillProtocol: 1, skills });
-  const { context: panel } = view({
-    capabilities: caps([]),
-    api: () => new Promise(resolve => { finish = resolve; }),
-  });
-  const refresh = panel.refreshConnection();
-  panel.socketGeneration++;
-  panel.validateCapabilities(caps([{ name: 's1', key: 'plugin:s1', scope: 'plugin', available: true, verified: true }]));
-  finish(caps([]));
-  await refresh;
-  assert.equal(panel.capabilities.skills.length, 1);
-  assert.equal(panel.refreshing, false);
 });
 
 test('collapse leaves the native message relay live and expansion opens the same pending approval', async () => {
@@ -1200,22 +1096,6 @@ test('an explicit disconnect is blocked by other work and can be cancelled witho
   panel.disconnect(true);
   assert.equal(panel.token, '');
   assert.equal(panel.sessions.B, undefined);
-});
-
-test('same account reconnect preserves unsent input while a new account on the same connector gets none', async () => {
-  let accountScope = 'a';
-  const { context: panel } = view({
-    api: async () => ({...liveCapabilities(), accountScope}),
-    fail: e => panel.error = e.message,
-  });
-  panel.validateCapabilities({...liveCapabilities(), accountScope});
-  await panel.syncInstalled();
-  assert.equal(panel.draft.prompt, 'task');
-  accountScope = 'b';
-  await panel.syncInstalled();
-  assert.equal(panel.sessions.A, undefined);
-  assert.equal(panel.chatId, '');
-  assert.equal(panel.connected, false);
 });
 
 test('the compact panel surfaces waiting chats without losing the current draft', async () => {

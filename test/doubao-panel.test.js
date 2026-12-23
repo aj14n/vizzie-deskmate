@@ -368,7 +368,7 @@ async function recoveryFixture({ $, tick, native, check }) {
       if (body) {
         s.posts.push(JSON.parse(body));
         s.phase = 'preparing';
-        if (s.loseReply) throw Error('lost update reply');
+        if (s.loseReply) { s.statusError = 503; throw Error('lost update reply'); }
       } else {
         s.reads++;
         if (s.statusError) return Response.json({ error:'Status unavailable' }, { status:s.statusError });
@@ -437,10 +437,12 @@ test('wake, network recovery and a lost update receipt submit one upgrade, keep 
   wake();
   await tick(400);
   check(s.posts.length === 1 && s.posts[0].automatic && $('.vd-upgrade') && $('#send-btn').disabled, 'did not submit single in-place upgrade after lost reply');
+  s.statusError = 0;
   for (const phase of ['waiting', 'installing']) {
     s.phase = phase;
     wake();
     await tick(2200);
+    check($('.vd-upgrade').textContent.includes(phase === 'waiting' ? '任务结束' : '安装更新'), 'lost receipt was not reconciled');
   }
   s.offline = true;
   wake();
@@ -465,7 +467,7 @@ test('wake, network recovery and a lost update receipt submit one upgrade, keep 
   s.account = 'changed';
   wake();
   await tick(250);
-  check($('#view-settings') && !$('#draft-attachments'), 'old draft still visible');
+  check($('#view-settings') && !$('#draft-attachments') && s.sockets[1].readyState === 3, 'old session still active');
   s.account = 'B';
   Object.assign(chat, { id:'new', title:'新账号会话' });
   $('#settings-refresh-btn').click();
@@ -629,4 +631,54 @@ test('protocol 5 offers retry after update status returns HTTP 404', t => runPan
   retry.click();
   await tick(600);
   check(s.posts.length === 1 && s.posts[0].automatic, 'update posts=' + s.posts.length);
+}, recoveryFixture));
+
+test('wake reads share one request and a new socket invalidates a late manual refresh', t => runPanel(t, async ({ $, s, tick, check, ready, wake, draft }) => {
+  await ready(0);
+  await draft();
+  const request = window.fetch;
+  const focus = Promise.withResolvers(), refresh = Promise.withResolvers();
+  let focusReads = 0, manualReads = 0;
+  window.fetch = async (url, options) => {
+    const route = new URL(url).pathname;
+    if (route === '/capabilities' && !manualReads) {
+      focusReads++;
+      await focus.promise;
+    }
+    if (route === '/refresh') {
+      manualReads++;
+      return refresh.promise;
+    }
+    return request(url, options);
+  };
+  wake();
+  wake();
+  await tick(50);
+  check(focusReads === 1, 'overlapping wake requests');
+  focus.resolve();
+  await tick(100);
+  check($('[role=textbox]').textContent.includes('草稿内容') && !$('#send-btn').disabled, 'same account lost draft');
+  $('#settings-btn').click();
+  await tick(100);
+  $('#settings-refresh-btn').click();
+  await tick(50);
+  check(manualReads === 1, 'manual refresh not pending');
+  s.sockets[0].onclose();
+  wake();
+  await ready(1);
+  refresh.resolve(Response.json({ accountScope:'A', canvas:{ protocol:5 }, version:'0.2.25', connected:true }));
+  await tick(150);
+  check($('#view-settings') && !$('#settings-refresh-btn').disabled && !s.posts.length, 'late refresh applied');
+  $('#settings-close-btn').click();
+  await tick(100);
+  check($('#draft-attachments') && $('[role=textbox]').textContent.includes('草稿内容') && !$('#send-btn').disabled, 'late refresh blocked draft');
+}, recoveryFixture));
+
+test('a changed scope on the same paired connector clears the prior draft without a socket notice', t => runPanel(t, async ({ $, s, tick, check, ready, wake, draft }) => {
+  await ready(0);
+  await draft();
+  s.account = 'B';
+  wake();
+  await tick(150);
+  check($('#view-settings') && s.sockets[0].readyState === 3 && !$('#draft-attachments') && !document.body.innerText.includes('草稿内容'), 'changed scope kept previous account');
 }, recoveryFixture));
