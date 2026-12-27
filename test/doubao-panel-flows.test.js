@@ -140,7 +140,8 @@ async function home({ $, tick, check, start, routes, calls, click, turns, starte
   enter({});
   await emit(chat, 'started', {}, first.requestId, 'running');
   check(turns().length === 1 && editor().innerText === '准备时开始', 'a delayed start queued or erased the next input');
-  const long = '允许当前会话读取并修改项目目录里的设计规范、全部图像和导出文件';
+  // Include a long path so even narrow fallback fonts on Linux require wrapping.
+  const long = '允许当前会话读取并修改项目目录 design-system/components/illustrations/exported-assets 中的设计规范、全部图像和导出文件';
   await emit(chat,'permission',{ id:'permission',tool:{title:'Read'},options:[{kind:'allow_once',optionId:'ok',name:long}] },first.requestId,'waiting_permission');
   const permission = $('.vd-interact-foot .vd-action');
   check(!!permission && permission.innerText === long && permission.offsetHeight > 30 && permission.scrollWidth <= permission.clientWidth, 'permission did not wrap');
