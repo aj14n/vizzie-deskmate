@@ -57,9 +57,11 @@ export function startAppServer({ cwd, binary = 'codex', onMessage, onClose }) {
     if (closed) throw Error('Codex 连接已断开。');
     child.stdin.write(JSON.stringify(message) + '\n');
   }
-  async function request(method, params = {}, timeout = 20_000) {
+  async function request(method, params = {}, softTimeoutMs) {
     const id = ++sequence;
-    const timer = setTimeout(close, timeout);
+    // A best-effort terminal stop must not disconnect other threads.
+    const timer = softTimeoutMs == null ? setTimeout(close, 20_000)
+      : setTimeout(() => pending.get(id)?.reject(Error('Codex 请求超时。')), softTimeoutMs);
     try {
       return await new Promise((resolve, reject) => {
         pending.set(id, { resolve, reject });
@@ -72,7 +74,7 @@ export function startAppServer({ cwd, binary = 'codex', onMessage, onClose }) {
   }
   const ready = request('initialize', {
     clientInfo: { name:'vizzie-deskmate', title:'Vizzie Deskmate', version:VERSION },
-    capabilities: { experimentalApi:false },
+    capabilities: { experimentalApi:true }, // thread/backgroundTerminals/terminate
   }).then(() => send({ method:'initialized' }));
   return { ready, request, send, close };
 }

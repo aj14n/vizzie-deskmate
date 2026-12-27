@@ -17,7 +17,9 @@ const belongs = turn => turn?.chat.agent === 'codex';
 
 export function codexConnection({ root, binary, turns, publish, ask, activity, disconnected,
   promptIdleTimeoutMs, toolIdleTimeoutMs, cancelGraceMs }) {
-  const cwd = path.join(root, 'codex');
+  const storage = path.join(root, 'codex');
+  // A new thread initially inherits the server cwd. Keep account indexes out of it.
+  const cwd = path.join(storage, 'server');
   const chats = new Map();
   let client, scope, catalog, checking, directory;
 
@@ -63,7 +65,7 @@ export function codexConnection({ root, binary, turns, publish, ask, activity, d
       throw Error('无法确认当前 Codex 账号。');
     }
     if (!scope) {
-      directory = path.join(cwd, current);
+      directory = path.join(storage, current);
       fs.mkdirSync(directory, { recursive:true, mode:0o700 });
       for (const name of fs.readdirSync(directory)) {
         if (!name.endsWith('.json') || !validId(name.slice(0, -5))) continue;
@@ -226,6 +228,26 @@ export function codexConnection({ root, binary, turns, publish, ask, activity, d
     turn.timer.unref();
   }
 
+  async function complete(turn, result) {
+    const { chat, rpc, turnId } = turn;
+    const data = codexResult(result, chat.state === 'cancelling');
+    // Interrupt leaves unified exec terminals alive. Only stop commands started
+    // by this turn, never an interaction with an older terminal or a new server.
+    if (data.state === 'cancelled' && turn.interrupting && result.id === turnId && rpc === client) {
+      clearTimeout(turn.timer);
+      const stops = [];
+      for (const item of turn.items.values()) {
+        if (item.turnId !== turnId || item.type !== 'commandExecution' ||
+            item.source !== 'unifiedExecStartup' || !item.processId) continue;
+        stops.push(rpc.request('thread/backgroundTerminals/terminate',
+          { threadId:chat.threadId, processId:item.processId }, cancelGraceMs));
+      }
+      // Older servers may only support the already-confirmed turn interruption.
+      await Promise.allSettled(stops);
+    }
+    finish(turn, data);
+  }
+
   // On transport loss read the native result once. Never turn an uncertain
   // dispatch into a second turn/start, even if the original reply was lost.
   async function reconcile(turn) {
@@ -246,7 +268,7 @@ export function codexConnection({ root, binary, turns, publish, ask, activity, d
             const data = codexItem(item);
             if (data) publish(chat, 'codex', data);
           }
-          return finish(turn, codexResult(result, chat.state === 'cancelling'));
+          return complete(turn, result);
         }
       } catch { /* An unreadable native result is not a confirmed failure. */ }
     }
@@ -300,13 +322,13 @@ export function codexConnection({ root, binary, turns, publish, ask, activity, d
       chat.requests[turn.requestId].turnId = turn.turnId;
       if (chat.state === 'cancelling') interrupt(turn);
     } else if (method === 'turn/completed') {
-      return finish(turn, codexResult(p.turn, chat.state === 'cancelling'));
+      return complete(turn, p.turn);
     } else if (method === 'item/agentMessage/delta') {
       publish(chat, 'codex', { type:'agentMessage', id:p.itemId, delta:p.delta });
     } else if (method === 'item/started' || method === 'item/completed') {
       const completed = method === 'item/completed';
       if (completed) turn.items.delete(p.item.id);
-      else turn.items.set(p.item.id, p.item);
+      else turn.items.set(p.item.id, { ...p.item, turnId });
       const data = codexItem(p.item, completed);
       if (data) publish(chat, 'codex', data);
     }
@@ -331,10 +353,11 @@ export function codexConnection({ root, binary, turns, publish, ask, activity, d
       fs.mkdirSync(chat.cwd, { recursive:true, mode:0o700 });
       const { attachments } = await saveInputs(chat, files);
       if (!current(turn)) return;
-      const options = { cwd:chat.cwd, model:model.id };
+      // Explicit cwd on thread/start can persist project trust in the user's
+      // config. Set the working directory on the turn, before any tool runs.
       const { thread } = chat.threadId
-        ? await rpc.request('thread/resume', { ...options, threadId:chat.threadId })
-        : await rpc.request('thread/start', options);
+        ? await rpc.request('thread/resume', { threadId:chat.threadId, cwd:chat.cwd, model:model.id })
+        : await rpc.request('thread/start', { model:model.id });
       if (!current(turn)) return;
       if (!thread.id || (chat.threadId && thread.id !== chat.threadId) || thread.status?.type === 'active')
         throw Error('无法确认原对话已就绪。');
@@ -349,7 +372,7 @@ export function codexConnection({ root, binary, turns, publish, ask, activity, d
       turn.submitted = true;
       watch(turn);
       const { turn:started } = await rpc.request('turn/start', {
-        threadId:thread.id, clientUserMessageId:requestId, model:chat.model, effort:chat.effort,
+        threadId:thread.id, clientUserMessageId:requestId, cwd:chat.cwd, model:chat.model, effort:chat.effort,
         input:codexInput(turn, skill, attachments),
       });
       if (!current(turn)) return;
