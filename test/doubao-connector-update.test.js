@@ -16,10 +16,10 @@ import { fixture as startBridge } from './doubao-server-fixture.js';
 import { runUpdate } from '../scripts/run-connector-update.mjs';
 import { activateInstallation } from '../scripts/doubao-activation.mjs';
 
-async function installation(t) {
-  const { base, old: installed, marker } = await installationFiles(t, { label: defaultLabel });
+async function installation(t, live) {
+  const { base, old: installed, next, marker } = await installationFiles(t, { label: defaultLabel, live });
   const { data: root, release, port, version: current } = installed;
-  return { base, root, release, port, current, installed, marker };
+  return { base, root, release, port, current, installed, next, marker };
 }
 
 test(
@@ -81,14 +81,14 @@ test('disk deficits are measured and broad filesystem permission failures do not
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
-async function controller(t, { forced = false } = {}) {
-  const info = await installation(t);
+async function controller(t, { forced = false, live = false } = {}) {
+  const info = await installation(t, live);
   const state = {
     active: false,
     checks: 0,
     released: 0,
     launches: [],
-    latest: catalogFor('0.2.29', undefined, forced ? '0.2.28' : '0.2.27'),
+    latest: catalogFor(live ? info.next.version : '0.2.29', undefined, forced ? '0.2.28' : '0.2.27'),
   };
   t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: Date.now() });
   const updater = connectorUpdater({
@@ -351,7 +351,7 @@ test('a recommendation behind an already supported installation does not trigger
 });
 
 test('CLI retries reuse verified files and reject tampering or a withdrawn release before switching', async (t) => {
-  const { info, state, updater, advance } = await controller(t);
+  const { info, state, updater, advance } = await controller(t, { live: true });
   await startBridge(t, { root: info.root, port: info.port, createUpdater: () => updater });
   const releases = path.join(info.base, 'versions');
   let downloads = 0, checks = 0, cliAttempts = 0;
