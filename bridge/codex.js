@@ -86,7 +86,9 @@ export function codexConnection({ root, binary, turns, publish, ask, activity, d
   }
 
   async function skills(rpc, forceReload) {
-    const reply = await rpc.request('skills/list', { cwds:[cwd], forceReload });
+    // Leave room in the panel's 7.5s connection probe. An explicit refresh
+    // can wait longer, but neither scan may disconnect unrelated turns.
+    const reply = await rpc.request('skills/list', { cwds:[cwd], forceReload }, forceReload ? 12_000 : 3500);
     return reply.data.flatMap(row => row.skills).filter(s => s.enabled && s.path && s.name);
   }
   async function capabilities(refresh) {

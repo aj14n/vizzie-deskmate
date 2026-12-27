@@ -79,8 +79,9 @@ test('Codex without a Doubao login recovers a lost turn/start acknowledgement wi
   assert.equal(JSON.parse(starts).threadId, 'original');
 });
 
-test('Codex scopes work to the turn and a terminal stop timeout leaves the connection open', async t => {
+test('Codex keeps models available through a skill timeout and scopes terminal cleanup to the turn', async t => {
   const { endpoint, first, id, input, request, server } = await codexChat(t, `
+    if (method === 'skills/list') return; // Models are ready but the skill scan is stalled.
     fs.appendFileSync('requests', line + '\\n');
     const threadId = 'original', turnId = 'turn';
     const emit = (method, data) => console.log(JSON.stringify({ method, params:{ threadId, turnId, ...data } }));
