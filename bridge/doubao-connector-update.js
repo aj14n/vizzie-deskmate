@@ -1,165 +1,309 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash, randomUUID } from 'node:crypto';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { VERSION } from './doubao-version.js';
-import { isUpdateIssue, publicUpdateFailure, updateFailure } from './doubao-update-issues.js';
-import { xml } from '../scripts/doubao-service.js';
-import { hasNewerRelease, retryableConnectorFailure } from '../src/doubao-updates.js';
+import { isDeepStrictEqual } from 'node:util';
+import { VERSION, hasNewerRelease, isVersion } from './doubao-version.js';
+import { fetchConnectorCatalog } from './doubao-update-proof.js';
+import { isUpdateIssue, publicUpdateFailure } from './doubao-update-issues.js';
+import { launchJob } from '../scripts/doubao-service.js';
+import { defaultLabel, platform, sha256, systemRoot } from '../scripts/doubao-files.mjs';
 
 const packageRoot = fileURLToPath(new URL('../', import.meta.url));
-const stateFile = root => path.join(root, 'connector-update.json');
-const active = new Set(['preparing', 'waiting', 'installing']);
-
-
-const validRequest = id => typeof id === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(id);
-export function validRecovery(recovery) {
-  return recovery && Object.keys(recovery).length === 2 && validRequest(recovery.attemptId) &&
-    ['doubao_login','access_denied'].includes(recovery.issue);
-}
-const oldIssues = new Map([
-  ['上次更新已中断，请重试。','interrupted'],
-  ['连接器已卸载，更新已取消。','uninstalled'],
-  ['更新未完成，已恢复之前的连接器，可以重试。','restored'],
-  ['连接器需要修复，请使用更新助手。','repair'],
-  ['正式版本已变化，请刷新连接设置后重试。','release_changed'],
-  ['请先登录本机豆包工作，再重试更新。','doubao_login'],
-  ['正式安装包尚未就绪，请稍后重试。','package_pending'],
-  ['安装包校验失败，请重新下载正式版本。','package_invalid'],
-  ['正式下载地址校验失败，请刷新后重试。','package_invalid'],
-]);
+const stateFile = (root) => path.join(root, 'connector-stable-update.json');
+const active = new Set(['preparing', 'installing']);
+const phases = new Set([...active, 'idle', 'waiting', 'done', 'failed']);
+const validRequest = (id) => typeof id === 'string' && /^[a-f0-9-]{36}$/.test(id);
 const progressFile = (root, id) => path.join(root, 'connector-update-' + id + '.json');
 
-function currentRequest(root) {
-  try { return JSON.parse(fs.readFileSync(stateFile(root), 'utf8')); }
-  catch (error) { if (error.code === 'ENOENT') return { phase: 'idle' }; throw error; }
+function readFile(file, fallback) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return fallback;
+  }
 }
 
 export function readUpdate(root) {
-  const request = currentRequest(root);
+  const request = readFile(stateFile(root), { phase: 'idle' });
   if (!validRequest(request.id)) return request;
-  try { return { ...request, ...JSON.parse(fs.readFileSync(progressFile(root, request.id), 'utf8')) }; }
-  catch (error) { if (error.code === 'ENOENT') return request; throw error; }
+  return { ...request, ...readFile(progressFile(root, request.id)) };
 }
 
 function writeState(file, state) {
   const temp = file + '.' + randomUUID();
   try {
-    fs.writeFileSync(temp, JSON.stringify({ ...state, updatedAt: Date.now() }), { mode: 0o600, flag: 'wx' });
+    fs.writeFileSync(temp, JSON.stringify({ ...state, updatedAt: Date.now() }), {
+      mode: 0o600,
+      flag: 'wx',
+    });
     fs.renameSync(temp, file);
-  } finally { fs.rmSync(temp, { force: true }); }
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
 }
 
 export function recordUpdate(root, id, changes) {
-  const state = readUpdate(root);
-  if (!validRequest(id) || state.id !== id) throw Error('本次更新已被替代。');
-  // Only the bridge replaces the active request pointer. A late worker can
-  // write to its own receipt without overwriting a newer worker's progress.
-  writeState(progressFile(root, id), { ...state, ...changes });
+  // The bridge owns the request. A late worker can update only its own
+  // receipt, never the active request or the next worker's progress.
+  if (!validRequest(id) || readFile(stateFile(root))?.id !== id) throw Error('本次更新已被替代。');
+  const file = progressFile(root, id);
+  writeState(file, { ...readFile(file), ...changes });
 }
 
 function interrupted(state) {
   return active.has(state.phase) && Date.now() - state.updatedAt >= 90000;
 }
 
-export function updateJobName(root) {
-  return 'com.vizzie.deskmate.update.' + createHash('sha256').update(root).digest('hex').slice(0, 18);
-}
+export const updateJobName = root => 'com.vizzie.deskmate.update.' + sha256(root).slice(0, 18);
 
-// Both schedulers start the updater outside the connection service's process tree.
-// The definition is private to this installation and has no login or restart trigger.
 export function launchUpdateJob(root, program, args) {
-  const name = updateJobName(root);
-  const run = (cmd, argv) => {
-    try { execFileSync(cmd, argv, { stdio:['ignore','ignore','pipe'], windowsHide:true, timeout:15000 }); }
-    catch (error) {
-      // Win32 ERROR_ACCESS_DISABLED_BY_POLICY, or its HRESULT, identifies a
-      // managed restriction. Generic access denied also occurs on broken installs.
-      if (process.platform === 'win32' && (error.status === 1260 || (error.status >>> 0) === 0x800704ec ||
-          /^\s*(?:(?:HRESULT|ERROR(?: CODE)?|错误(?:代码)?)\s*[:：=]?\s*)?0x800704ec[.)]?\s*$/im.test(String(error.stderr || '')))) throw updateFailure('policy_blocked');
-      throw publicUpdateFailure(error);
-    }
-  };
-  if (process.platform === 'darwin') {
-    const domain = 'gui/' + process.getuid(), target = domain + '/' + name;
-    const plist = path.join(root, 'connector-update.plist');
-    const items = [program, ...args].map(arg => '<string>' + xml(arg) + '</string>').join('');
-    fs.writeFileSync(plist, '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Label</key><string>' +
-      name + '</string><key>ProgramArguments</key><array>' + items +
-      '</array><key>RunAtLoad</key><true/><key>Umask</key><integer>63</integer></dict></plist>', { mode: 0o600 });
-    if (spawnSync('/bin/launchctl', ['print', target], { stdio: 'ignore' }).status === 0) run('/bin/launchctl', ['bootout', target]);
-    run('/bin/launchctl', ['bootstrap', domain, plist]);
-    return;
-  }
-  if (process.platform === 'win32') {
-    // Windows paths cannot contain double quotes. Our paths refer to files or normalized directories.
-    const argumentsText = args.map(arg => '"' + arg.replace(/(\\+)$/, '$1$1') + '"').join(' ');
-    const file = path.join(root, 'connector-update.xml');
-    const task = '<?xml version="1.0" encoding="UTF-16"?><Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">' +
-      '<Principals><Principal id="Author"><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>' +
-      '<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>' +
-      '<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings>' +
-      '<Actions Context="Author"><Exec><Command>' + xml(program) + '</Command><Arguments>' + xml(argumentsText) + '</Arguments></Exec></Actions></Task>';
-    fs.writeFileSync(file, '\ufeff' + task, { encoding: 'utf16le', mode: 0o600 });
-    run('schtasks.exe', ['/Create', '/TN', name, '/XML', file, '/F']);
-    run('schtasks.exe', ['/Run', '/TN', name]);
-    return;
-  }
-  throw Error('此系统不支持本机更新。');
+  launchJob(root, updateJobName(root), [program, ...args]);
 }
 
-export function connectorUpdater({ root, release = packageRoot, current = VERSION, launch = launchUpdateJob, ready = () => false }) {
-  const directory = fs.realpathSync(release), base = path.dirname(path.dirname(directory));
-  const installedRecord = () => JSON.parse(fs.readFileSync(path.join(base, 'installation.json'), 'utf8'));
-  function committed(version) {
-    if (!ready() || version !== current || fs.existsSync(path.join(base, 'pending-activation.json'))) return false;
+function readInstallation(base) {
+  try {
+    return readFile(path.join(base, 'installation.json'));
+  } catch {
+    return null;
+  }
+}
+
+// The OS starts the committed combination by default. The sole exception is
+// one offered trial. If its installer dies mid-boot, end that trial once.
+function trialPending(base, directory) {
+  const key = process.env.VIZZIE_TRIAL;
+  if (
+    !validRequest(key) ||
+    path.resolve(process.argv[1] || '') !== path.join(directory, 'bridge', 'doubao-server.js')
+  )
+    return () => false;
+  const deadline = Date.now() + 12000;
+  let pending = true;
+  const timer = setInterval(() => {
+    if (readInstallation(base)?.activationId === key) {
+      pending = false;
+      clearInterval(timer);
+    } else if (Date.now() >= deadline) process.exit(1);
+  }, 100);
+  timer.unref();
+  return () => pending;
+}
+
+export function connectorUpdater({
+  root,
+  port,
+  release = packageRoot,
+  current = VERSION,
+  launch = launchUpdateJob,
+  canAutoUpdate = () => true,
+  hasActiveChats = () => false,
+  releaseIdle = async () => {},
+  cliRequired = () => false,
+  catalog = fetchConnectorCatalog,
+  now = Date.now,
+}) {
+  const directory = fs.realpathSync(release);
+  const base = path.dirname(path.dirname(directory));
+  const pendingTrial = trialPending(base, directory);
+  const production =
+    launch !== launchUpdateJob ||
+    (port === 4322 &&
+      ['darwin', 'win32'].includes(process.platform) &&
+      !path.relative(systemRoot, base) &&
+      !path.relative(path.join(systemRoot, 'data'), root));
+  let count = 0,
+    idleSince = now(),
+    checking,
+    closed = false,
+    interval,
+    timer,
+    released;
+  function activeInstallation() {
+    if (!production || closed || !canAutoUpdate() || pendingTrial()) return;
+    const installed = readInstallation(base);
+    if (
+      installed?.managed &&
+      installed.version === current &&
+      installed.port === port &&
+      installed.label === defaultLabel &&
+      typeof installed.release === 'string' &&
+      typeof installed.data === 'string' &&
+      !path.relative(directory, installed.release) &&
+      !path.relative(root, installed.data)
+    ) return installed;
+  }
+  function read() {
+    if (!production) return { phase: 'idle' };
     try {
-      const installed = installedRecord();
-      return installed.version === current && fs.realpathSync(installed.release) === directory &&
-        fs.realpathSync(installed.data) === fs.realpathSync(root);
-    } catch { return false; }
-  }
-  function status() {
-    const state = readUpdate(root);
-    const {phase, version, id} = state;
-    const receipt = {...(version ? {version} : {}), ...(validRequest(id) ? {attemptId:id} : {})};
-    const stale = interrupted(state);
-    if (phase !== 'failed' && !stale) return {phase,...receipt};
-    if (committed(version)) return {phase:'done',...receipt};
-    const issue = stale ? 'interrupted' : isUpdateIssue(state.issue) ? state.issue : oldIssues.get(state.error) || 'local_problem';
-    const {userMessage,missingBytes} = updateFailure(issue,state.missingBytes);
-    const prev = state.previousFailure;
-    const failureCount = prev?.issue === issue && Number.isSafeInteger(prev.count) && prev.count > 0
-      ? Math.min(prev.count+1,Number.MAX_SAFE_INTEGER) : 1;
-    return {phase:'failed',...receipt,issue,error:userMessage,failureCount,...(missingBytes ? {missingBytes} : {})};
-  }
-  function start(version, busy = false, recovery, automatic = false) {
-    const previous = status();
-    if (automatic && (!ready() || recovery ||
-        (previous.phase === 'failed' && previous.version === version && !retryableConnectorFailure(previous)))) return previous;
-    if (recovery && (!validRecovery(recovery) || previous.phase !== 'failed' || previous.version !== version ||
-        previous.attemptId !== recovery.attemptId || previous.issue !== recovery.issue)) return previous;
-    if (active.has(previous.phase)) {
-      if (previous.version !== version) throw Error('已有更新正在进行。');
-      return previous;
+      return readUpdate(root);
+    } catch {
+      return { phase: 'failed', issue: 'local_problem' };
     }
-    if (version === current && previous.version === current && previous.phase === 'done') return previous;
-    if (!hasNewerRelease(current, version)) throw updateFailure('release_changed');
-    try {
-      const installed = installedRecord();
-      if (fs.realpathSync(installed.release) !== directory || fs.realpathSync(installed.data) !== fs.realpathSync(root)) throw Error();
-    } catch { throw updateFailure('repair'); }
-    const id = randomUUID();
-    const old = currentRequest(root);
-    const previousFailure = previous.phase === 'failed' && previous.version === version
-      ? {issue:previous.issue,count:previous.failureCount} : null;
-    writeState(stateFile(root), { id, version, phase: busy && !automatic ? 'waiting' : 'preparing',
-      ...(previousFailure ? {previousFailure} : {}), ...(recovery ? {recovery} : {}) });
-    if (validRequest(old.id)) fs.rmSync(progressFile(root, old.id), {force:true});
-    try { launch(root, process.execPath, [path.join(directory, 'scripts', 'run-connector-update.mjs'), base, root, id]); }
-    catch (error) { recordUpdate(root, id, {phase:'failed',issue:publicUpdateFailure(error).issue}); }
-    return status();
   }
-  return { status, start };
+  function required(state) {
+    return pendingTrial() || hasNewerRelease(current, state.minSupportedVersion) || !!cliRequired();
+  }
+  // The worker probes and the scheduler both use the same idle window.
+  function delayUntilIdle(state) {
+    if (closed || hasActiveChats()) return Infinity;
+    if (required(state)) return 0;
+    return count ? Infinity : Math.max(0, idleSince + 30000 - now());
+  }
+  const eligible = () => delayUntilIdle(read()) === 0;
+  function status() {
+    const state = read();
+    const phase = interrupted(state) || !phases.has(state.phase) ? 'failed' : state.phase;
+    return {
+      phase,
+      required: required(state),
+      ...(isVersion(state.catalog?.version) && { version: state.catalog.version }),
+      ...(isUpdateIssue(state.issue) && { issue: state.issue }),
+    };
+  }
+  // Repeated authenticated capability checks must not reacquire the CLI
+  // after releaseIdle and before the worker can take its maintenance lease.
+  // The durable phase survives worker handoff and external CLI contention.
+  function draining() {
+    if (!activeInstallation()) return false;
+    const { phase, required } = status();
+    return required && (phase === 'waiting' || phase === 'installing') && !hasActiveChats();
+  }
+  function replace(state) {
+    const old = readFile(stateFile(root));
+    writeState(stateFile(root), state);
+    if (validRequest(old?.id)) fs.rmSync(progressFile(root, old.id), { force: true });
+  }
+  function schedule(ms, fn = advance) {
+    clearTimeout(timer);
+    if (closed) return;
+    timer = setTimeout(() => void fn().catch(() => {}), ms);
+    timer.unref();
+  }
+  function start(stage, { catalog, cliOnly, minSupportedVersion, candidate }) {
+    const id = randomUUID();
+    const phase = stage === 'prepare' ? 'preparing' : 'installing';
+    replace({ id, stage, phase, catalog, cliOnly, minSupportedVersion, candidate: cliOnly ? undefined : candidate });
+    const worker = path.join(directory, 'scripts/run-connector-update.mjs');
+    try {
+      launch(root, process.execPath, [worker, base, root, id]);
+    } catch (error) {
+      recordUpdate(root, id, { phase: 'failed', issue: publicUpdateFailure(error).issue });
+    }
+    schedule(1000);
+  }
+  async function advance() {
+    if (!activeInstallation()) return;
+    const state = read();
+    if (interrupted(state)) return check();
+    if (active.has(state.phase)) return schedule(1000);
+    if (state.phase === 'failed') {
+      const blocked = ['restored', 'repair', 'policy_blocked', 'service_disabled', 'uninstalled'];
+      if (!blocked.includes(state.issue)) schedule(60000, check);
+      return;
+    }
+    if (state.phase !== 'waiting' || !Number.isFinite(delayUntilIdle(state))) return;
+    if (released !== state.id) {
+      released = state.id;
+      await releaseIdle();
+      if (!activeInstallation() || read().id !== state.id) return;
+    }
+    const delay = Math.max(delayUntilIdle(state), (state.retryAt || 0) - now());
+    if (delay === 0) start('switch', state);
+    else if (Number.isFinite(delay)) schedule(delay);
+  }
+  function retry(available = () => true) {
+    return check((state) =>
+      (state.phase === 'failed' || interrupted(state)) &&
+      state.issue !== 'uninstalled' &&
+      required(state) &&
+      !hasActiveChats() &&
+      available()
+    );
+  }
+  async function check(retryAllowed) {
+    const installed = activeInstallation();
+    if (!installed) return;
+    const state = read();
+    if (retryAllowed && (!validRequest(installed.activationId) || !retryAllowed(state))) return;
+    // A panel click can join a scheduled catalog read. Its permission is
+    // scoped to this failed request and is never saved for the next check.
+    if (checking) {
+      if (checking.id === state.id && checking.owner === installed.activationId)
+        checking.retryAllowed ??= retryAllowed;
+      return checking.promise;
+    }
+    if (active.has(state.phase) && !interrupted(state)) return schedule(1000);
+    const job = { id: state.id, owner: installed.activationId, retryAllowed };
+    checking = job;
+    job.promise = reconcile(job).finally(() => { checking = null; });
+    return job.promise;
+  }
+
+  async function reconcile(job) {
+    let latest;
+    try {
+      latest = await catalog();
+    } catch {
+      return schedule(60000, check);
+    }
+    const installed = activeInstallation();
+    if (!installed || installed.activationId !== job.owner) return;
+    const state = read();
+    if (state.id !== job.id || (job.retryAllowed && !job.retryAllowed(state))) return;
+
+    // Withdrawing a recommendation cannot lower a previously confirmed floor.
+    const floor = state.minSupportedVersion;
+    const minSupportedVersion = hasNewerRelease(latest.minSupportedVersion, floor)
+      ? floor : latest.minSupportedVersion;
+    if (hasNewerRelease(current, minSupportedVersion) && hasNewerRelease(latest.version, minSupportedVersion)) {
+      replace({ phase: 'failed', minSupportedVersion, issue: 'release_changed' });
+      return schedule(60000, check);
+    }
+    const cliOnly = !hasNewerRelease(current, latest.version);
+    if (cliOnly && !cliRequired()) return replace({ phase: 'idle', minSupportedVersion });
+
+    const prior = state.catalog;
+    const sameCombination = prior?.version === latest.version &&
+      prior.connector?.sha256 === latest.connector.sha256 &&
+      prior.platforms?.[platform]?.sha256 === latest.platforms[platform]?.sha256;
+    if (sameCombination && !job.retryAllowed && state.phase === 'failed' &&
+        ['restored', 'repair'].includes(state.issue)) {
+      if (floor !== minSupportedVersion)
+        replace({ phase: 'failed', issue: state.issue, catalog: latest, minSupportedVersion });
+      return;
+    }
+    const reuse = state.cliOnly === cliOnly && floor === minSupportedVersion &&
+      isDeepStrictEqual(prior, latest);
+    if (reuse && state.phase === 'waiting') return advance();
+    const candidate = reuse && !cliOnly && state.stage === 'prepare' ? state.candidate : undefined;
+    start('prepare', { catalog: latest, minSupportedVersion, cliOnly, candidate });
+  }
+
+  function activity() {
+    idleSince = now();
+    released = undefined;
+    if (activeInstallation()) schedule(0);
+  }
+  function panels(open) {
+    if (open === count) return;
+    const first = !count && open > 0;
+    count = open;
+    activity();
+    if (first && production) {
+      void check().catch(() => {});
+      interval = setInterval(() => void check().catch(() => {}), 30 * 60_000);
+      interval.unref();
+    } else if (!count) clearInterval(interval);
+  }
+  function close() {
+    closed = true;
+    clearTimeout(timer);
+    clearInterval(interval);
+  }
+  // A prepared job can outlive its originating panel or bridge process.
+  if (production && ['waiting', 'preparing', 'installing', 'failed'].includes(read().phase))
+    schedule(1000);
+  return { status, draining, panels, activity, close, eligible, check, retry };
 }

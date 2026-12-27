@@ -38,7 +38,7 @@ export function readElicitation(message, schema) {
 
 export function validateElicitationAnswer(form, values) {
   if (!record(values)) throw Error('请选择或填写答案。');
-  const content = [], answers = [];
+  const content = [], answerPairs = [];
   const allowed = new Set();
   for (const field of form.fields) {
     allowed.add(field.key);
@@ -47,24 +47,24 @@ export function validateElicitationAnswer(form, values) {
     const custom = field.custom && Object.hasOwn(values, field.custom.key) ? values[field.custom.key] : undefined;
     if (value !== undefined && custom !== undefined) throw Error('请选择一个答案。');
     if (value === undefined && custom === undefined) {
-      if (field.required) throw Error('请回答所有必填问题。');
+      if (field.required) throw Error('请回答「' + field.title + '」。');
       continue;
     }
     if (field.options && custom === undefined) {
       const option = field.options.find(option => option.value === value);
       if (!option) throw Error('这个选项已不可用。');
       content.push([field.key, value]);
-      answers.push(option.title);
+      answerPairs.push({ title: field.title, answer: option.title });
       continue;
     }
     const target = custom === undefined ? field : field.custom;
     const text = custom ?? value;
-    if (typeof text !== 'string' || !text.trim() || text.length < target.minLength || text.length > target.maxLength) {
-      throw Error('请检查填写的答案。');
-    }
+    if (typeof text !== 'string' || !text.trim()) throw Error('请填写「' + field.title + '」。');
+    if (text.length < target.minLength) throw Error('「' + field.title + '」至少填写 ' + target.minLength + ' 个字符。');
+    if (text.length > target.maxLength) throw Error('「' + field.title + '」最多填写 ' + target.maxLength + ' 个字符。');
     content.push([target.key, text]);
-    answers.push(text);
+    answerPairs.push({ title: field.title, answer: text });
   }
-  if (!content.length || Object.keys(values).some(key => !allowed.has(key))) throw Error('请选择或填写有效的答案。');
-  return { content: Object.fromEntries(content), answers };
+  if (!content.length || Object.keys(values).some(key => !allowed.has(key))) throw Error('请至少回答一项。');
+  return { content: Object.fromEntries(content), answerPairs, answers: answerPairs.map(pair => pair.answer) };
 }

@@ -1,37 +1,35 @@
 <script module lang="ts">
+  import IconButton from './IconButton.svelte';
+  import Button from './Button.svelte';
   import { SvelteSet } from 'svelte/reactivity';
   const placing = new SvelteSet<string>();
   const placed = new SvelteSet<string>();
 </script>
 
 <script lang="ts">
-  import { CONNECTOR_PORT } from '../doubao-plugin-config.js';
+  import { fetchReplyAsset, fileExtension, formatBytes } from './reply-assets.js';
   import { icon } from '../v7-icons.js';
-  import { requestPlacement } from '../doubao-placement.js';
 
   let { asset, chatId, token, compact = false, output = false, attachment = false,
-    sendNative, fileKey = '', toast }: {
-    asset: { id: string; name?: string; mimeType?: string; bytes?: number; width?: number; height?: number };
+    requestPlacement, fileKey = '', toast }: {
+    asset: { id: string; name?: string; mimeType?: string; bytes?: number; width?: number; height?: number; unsaved?: boolean; fallback?: string };
     chatId: string; token: string; compact?: boolean; output?: boolean; attachment?: boolean;
-    fileKey?: string; sendNative?: (message: any) => void; toast?: (text: string) => void;
+    fileKey?: string; requestPlacement?: (message: any) => Promise<any>; toast?: (text: string) => void;
   } = $props();
   let url = $state(''), error = $state(''), dimensions = $state(''), retry = $state(0);
   let blob: Blob | undefined;
+  // Replaying later messages can replace the descriptor without changing the asset.
+  const assetId = $derived(asset.id);
+  const mime = $derived(asset.mimeType);
+  const alternate = $derived(asset.fallback);
   const imageName = $derived(asset.name || '图片');
   const kind = $derived(asset.mimeType?.startsWith('image/')
     ? asset.mimeType.slice(6).toUpperCase().replace('JPEG', 'JPG')
-    : imageName.includes('.') ? imageName.split('.').at(-1)?.toUpperCase().slice(0, 4) : 'FILE');
-  const key = $derived(fileKey + '/' + chatId + '/' + asset.id);
-  const shouldPreview = $derived(!attachment || /^image\/(png|jpeg|webp)$/.test(asset.mimeType || ''));
+    : fileExtension(imageName));
+  const key = $derived(fileKey + '/' + chatId + '/' + assetId);
+  const shouldPreview = $derived(!asset.unsaved && (!attachment || /^image\/(png|jpeg|webp)$/.test(mime || '')));
   const originalSize = $derived(asset.width && asset.height ? asset.width + ' × ' + asset.height : dimensions);
-  const meta = $derived(attachment ? [kind, sizeLabel(asset.bytes)] : [originalSize, kind]);
-
-  function sizeLabel(bytes?: number) {
-    if (!bytes) return '';
-    if (bytes < 1024) return bytes + ' B';
-    if (bytes < 1024 * 1024) return Math.round(bytes / 1024) + ' KB';
-    return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
-  }
+  const meta = $derived(attachment ? [kind, asset.bytes && formatBytes(asset.bytes)] : [originalSize, kind]);
 
   $effect(() => {
     if (!shouldPreview) return;
@@ -40,15 +38,13 @@
     let objectUrl: string;
     url = error = dimensions = '';
     blob = undefined;
-    void fetch(`http://localhost:${CONNECTOR_PORT}/chats/${chatId}/assets/${asset.id}`, {
-      headers: { Authorization: 'Bearer ' + token },
-      signal: abort.signal,
-    }).then(async response => {
+    const mimeType = mime;
+    void fetchReplyAsset(chatId, token, 'assets/' + assetId, alternate, abort.signal).then(async response => {
       if (!response.ok) throw Error();
       const data = await response.blob();
       if (abort.signal.aborted) return;
-      blob = data;
-      url = objectUrl = URL.createObjectURL(data);
+      blob = data.type === 'application/octet-stream' && mimeType ? data.slice(0, data.size, mimeType) : data;
+      url = objectUrl = URL.createObjectURL(blob);
     }).catch(() => {
       if (!abort.signal.aborted) error = '图片加载失败。';
     });
@@ -59,10 +55,10 @@
   });
 
   $effect(() => {
-    if (!output || !sendNative) return;
+    if (!output || !requestPlacement) return;
     let active = true;
     const resource = key;
-    void requestPlacement(sendNative, { action: 'lookup', fileKey, chatId, assetId: asset.id })
+    void requestPlacement({ action: 'lookup', fileKey, chatId, assetId })
       .then(result => {
         if (!active || placing.has(resource)) return;
         if (result.existing) placed.add(resource);
@@ -71,20 +67,20 @@
   });
 
   async function place() {
-    if (!sendNative || placing.has(key)) return;
+    if (!requestPlacement || placing.has(key)) return;
     const resource = key;
     const locate = placed.has(resource);
     if (!locate && !blob) return;
     placing.add(resource);
     error = '';
     try {
-      const ack = await requestPlacement(sendNative, {
+      const ack = await requestPlacement({
         action: locate ? 'locate' : 'place', fileKey, chatId, assetId: asset.id, name: imageName,
         bytes: locate ? undefined : new Uint8Array(await blob!.arrayBuffer()),
       });
       if (ack.missing) {
         placed.delete(resource);
-        error = '原图层已删除，可重新放入画布。';
+        error = '未找到图层，可重新放入画布。';
       } else {
         placed.add(resource);
         toast?.(ack.existing ? '已定位「' + imageName + '」' : '已放入画布并定位');
@@ -99,12 +95,9 @@
 
 {#snippet download()}
   {#if url}
-    <a class="vd-icon-btn is-small" href={url} download={imageName} aria-label={'下载 ' + imageName} title="下载原图">
-      {@html icon('download')}
-    </a>
+    <IconButton small icon="download" href={url} download={imageName} label={'下载 ' + imageName} title="下载原图" />
   {:else}
-    <button type="button" class="vd-icon-btn is-small" disabled={!error} title="重新加载图片"
-      aria-label="重新加载图片" onclick={() => retry++}>{@html icon('refresh', 13)}</button>
+    <IconButton small icon="refresh" disabled={!error} label="重新加载图片" onclick={() => retry++} />
   {/if}
 {/snippet}
 
@@ -121,11 +114,11 @@
       <span class="vd-msg-att-sub">{meta.filter(Boolean).join(' · ')}</span>
     </span>
     {#if output}
-      <button type="button" class="vd-action is-compact vd-img-canvas-btn" class:is-placed={placed.has(key)}
+      <Button size="compact" class="vd-img-canvas-btn" tone={placed.has(key) ? 'canvas' : 'default'} icon="place-canvas"
         disabled={placing.has(key) || !url && !placed.has(key)} onclick={place}
         title={placed.has(key) ? '定位已有图层' : '放入 Figma 画布并定位'}>
-        {@html icon('place-canvas')}<span>{placed.has(key) ? '定位图层' : '放入并定位'}</span>
-      </button>
+        <span>{placed.has(key) ? '定位图层' : '放入并定位'}</span>
+      </Button>
       {@render download()}
     {/if}
   </div>
@@ -143,6 +136,4 @@
   .compact img { height: 150px; }
   figcaption { display: flex; align-items: center; gap: 8px; justify-content: space-between; padding: 5px 7px; color: var(--vd-muted); font-size: 11px; }
   figcaption span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  a { color: var(--vd-muted); text-decoration: none; }
-  a:hover { color: var(--vd-ink); }
 </style>

@@ -2,7 +2,7 @@
 
 ![Vizzie Deskmate · 设计同桌](docs/images/Vizzie-Deskmate-4K.webp)
 
-**中文** · [English](#english) · [使用指南](docs/guide.md) · [Releases](https://github.com/aj14n/vizzie-deskmate/releases/latest)
+**中文** · [English](#english) · [使用指南](docs/guide.md) · [Releases](https://github.com/aj14n/vizzie-deskmate/releases)
 
 **设计同桌**是一款 Figma 插件。选中图层，在插件里告诉豆包工作你想怎么改，结果会直接出现在画布上。改完的文字、颜色和布局都可以继续在 Figma 里编辑。
 
@@ -14,6 +14,8 @@
 
 如果你的组织提供了[团队技能](docs/guide.md#团队技能)，把鼠标移到「快速开始」里的技能上，就能看到对应的图案。点击技能即可把它加入对话。下图使用示例技能。
 
+在豆包工作「插件·技能」中安装、启用或更新技能，再回到设计同桌的「全部技能」点「刷新」。未启用团队技能也可以直接对话。
+
 <p align="center">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/skill-preview-still.webp">
@@ -23,7 +25,7 @@
 
 ## 怎么开始？
 
-在同一台电脑（Apple 芯片 Mac 或 Windows x64）上安装 [Figma 桌面版](https://www.figma.com/downloads/)和[豆包工作](https://www.doubao.com/work)。登录豆包工作，在 Figma 里打开一个可编辑的设计文件。编辑和导出画板无需安装团队技能。
+在 Apple 芯片 Mac 或 Windows x64 上打开 [Figma 桌面版](https://www.figma.com/downloads/)，选择一个你能编辑的文件。首次准备还需要一个能在本机执行命令的 AI 助手。[豆包工作 App](https://www.doubao.com/work) 和团队技能均可选。
 
 **如果你的组织已经提供「设计同桌」**，在 Figma 里打开插件，直接[连接豆包工作](#connect-zh)。
 
@@ -33,7 +35,7 @@
 
 按下面的步骤即可在本机生成插件和连接器，无需另外下载安装包。请先确认你能在 Figma 中导入开发插件。插件还需要[读取当前文件的标识](https://developers.figma.com/docs/plugins/api/figma/#filekey)才能操作画布。
 
-安装 [Git](https://git-scm.com/downloads) 和 [Node.js 24](https://nodejs.org/en/download)（含 npm），然后在终端或 PowerShell 中运行以下命令。
+开发构建需要 [Git](https://git-scm.com/downloads)、[Node.js 24](https://nodejs.org/en/download)（含 npm）和豆包 CLI 2.42.1 或更高版本。准备好后在终端或 PowerShell 中运行以下命令。
 
 ```sh
 git clone https://github.com/aj14n/vizzie-deskmate.git
@@ -49,11 +51,11 @@ npm run figma:dev
 
 ### 连接豆包工作
 
-1. 在 Figma 插件里点 **复制安装指令**，保持插件打开。
-2. 在豆包工作里点 **新工作任务**，粘贴并发送一次。按提示授权或扫码登录。豆包工作会安装本机连接器，插件会自动连接。
-3. 回到 Figma，选中一个图层，在**插件里**问「这个图层叫什么？宽高是多少？请勿修改画布。」对照右侧属性面板核对结果。
+1. 在插件里点 **复制安装指令**。已经连接过的用户只需在面板提示迁移时操作一次。
+2. 在同一台电脑的 AI 助手里粘贴并发送，按提示允许执行本机命令。连接器会准备独立的 Node.js 和所需的豆包 CLI。需要登录时，在 Figma 面板里扫码，无需回填配对码。
+3. 在空白测试页发送「画一个 320 × 180 的绿色矩形。」点回复中的作品名可以定位到图层，再说「把它改成蓝色。」检查同一图层的颜色。
 
-**第一次编辑建议用测试文件。** 新对话可能默认「全部允许」，豆包工作可以直接修改画布。如果 **运行设置 → 权限管理** 中有「始终询问」，建议先选它。
+**新对话默认全部允许。** 豆包支持该模式时，从第一条消息开始就可以调用工具。若想逐次批准，请在发送前打开 **运行设置**，选择 **始终询问**。已有对话沿用原权限。
 
 连接器在本机运行。豆包工作可能在线处理选区文字、图层属性、预览和附件，请只使用允许分享的内容。
 
@@ -77,6 +79,8 @@ For example, select a poster and ask, “Keep the metallic waveform and change t
 
 If your organization provides team skills, hover over a skill in **快速开始** (Quick start) to see its artwork. Click to add it to your chat. The demo uses sample skills.
 
+Manage skills in **插件·技能** in Doubao Work. After installing, enabling or updating a skill, return to **全部技能** (All skills) in the plugin and click **刷新** (Refresh).
+
 <p align="center">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/skill-preview-still.webp">
@@ -86,7 +90,7 @@ If your organization provides team skills, hover over a skill in **快速开始*
 
 ## Getting started
 
-Install [Figma Desktop](https://www.figma.com/downloads/) and [Doubao Work](https://www.doubao.com/work) on the same Apple Silicon Mac or Windows x64 PC. Sign in to Doubao Work and open a Figma design file you can edit. Editing and exporting frames require no team skills. The plugin interface is in Chinese.
+Open an editable file in [Figma Desktop](https://www.figma.com/downloads/) on an Apple Silicon Mac or Windows x64 PC. For initial setup, use an AI assistant that can run commands on that computer. The [Doubao Work app](https://www.doubao.com/work) and team skills are optional. The plugin interface is in Chinese.
 
 **If your organization already provides Vizzie Deskmate**, open it in Figma and skip to [Connect to Doubao Work](#connect-en).
 
@@ -94,9 +98,9 @@ Install [Figma Desktop](https://www.figma.com/downloads/) and [Doubao Work](http
 
 ### Install from GitHub
 
-You can build the plugin and local connector from source without downloading anything from [Releases](https://github.com/aj14n/vizzie-deskmate/releases/latest). Make sure you can import development plugins in Figma. The plugin also needs access to the [current file key](https://developers.figma.com/docs/plugins/api/figma/#filekey) to work on the canvas.
+You can build the plugin and local connector from source without downloading anything from [Releases](https://github.com/aj14n/vizzie-deskmate/releases). Make sure you can import development plugins in Figma. The plugin also needs access to the [current file key](https://developers.figma.com/docs/plugins/api/figma/#filekey) to work on the canvas.
 
-Install [Git](https://git-scm.com/downloads) and [Node.js 24](https://nodejs.org/en/download) with npm, then run these commands in a terminal or PowerShell.
+For a development build, install [Git](https://git-scm.com/downloads), [Node.js 24](https://nodejs.org/en/download) with npm, and Doubao CLI 2.42.1 or later. Then run these commands in a terminal or PowerShell.
 
 ```sh
 git clone https://github.com/aj14n/vizzie-deskmate.git
@@ -112,11 +116,11 @@ In Figma Desktop, choose **Plugins → Development → Import plugin from manife
 
 ### Connect to Doubao Work
 
-1. In the Figma plugin, click **复制安装指令** (Copy installation instructions). Keep the plugin open.
-2. In Doubao Work, click **新工作任务** (New task). Paste the instructions and send them once. Follow any permission or QR sign-in prompts. This installs the local connector that links Figma to Doubao Work.
-3. Once connected, select a layer in Figma. In the **plugin chat**, send “What’s the name, width, and height of this layer? Leave the canvas unchanged.” Compare the reply with Figma’s properties panel.
+1. In Figma, click **复制安装指令** (Copy installation instructions). If you are upgrading an older installation, do this once when prompted.
+2. Paste the instructions into your local AI assistant and send them once. Allow the setup commands to run. The connector manages its own Node.js runtime and prepares the Doubao CLI. If prompted, scan the QR code in Figma to sign in. Pairing finishes automatically.
+3. In a blank test page, ask the plugin to draw a green 320 × 180 rectangle. Click the result name to locate it. Ask for a blue fill and check that the original layer changes color.
 
-**Try your first edit in a test file.** New chats may default to **全部允许** (Allow all), which lets Doubao Work edit the canvas directly. To review actions first, choose **运行设置 → 权限管理 → 始终询问** (Run settings → Permissions → Always ask) if available.
+**New chats default to 全部允许 (Allow all)** when available. This applies from the first message. To review each tool call, choose **始终询问** (Always ask) in **运行设置** (Run settings) before sending. Existing chats keep their own permissions.
 
 The connector runs on your computer. Doubao Work may process selected text, layer properties, previews, and attachments online. Only share content you have permission to send.
 

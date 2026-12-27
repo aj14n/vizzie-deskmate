@@ -23,37 +23,57 @@ function rand(seed) {
   return () => (seed = (Math.imul(1664525, seed) + 1013904223) >>> 0) / 4294967296;
 }
 const ramp = ' .:-=+*x%#@/\\|';
-function glyphs(colors, size = 5) {
-  const a = surface(16 * 8, colors.length * 8, 2);
-  a.font = '600 ' + size + 'px Menlo,Consolas,monospace';
-  a.textAlign = 'center';
-  a.textBaseline = 'middle';
+// Text is rasterized once per palette at the artwork's native pixel density.
+function glyphs(chars, colors, cell, size, scale = 1) {
+  const atlas = surface(chars.length * cell, colors.length * cell, scale);
+  atlas.font = '600 ' + size + 'px Menlo,Consolas,monospace';
+  atlas.textAlign = 'center';
+  atlas.textBaseline = 'middle';
   colors.forEach((color, y) => {
-    a.fillStyle = color;
-    [...ramp].forEach((ch, x) => a.fillText(ch, x * 8 + 4, y * 8 + 4.3));
+    atlas.fillStyle = color;
+    [...chars].forEach((ch, x) => atlas.fillText(ch, (x + 0.5) * cell, (y + 0.5) * cell + (scale === 2 ? 0.3 : 0.4)));
   });
-  return (c, x, y, g, tone, k = 1) =>
-    c.drawImage(a.canvas, g * 16, tone * 16, 16, 16, x - 4 * k, y - 4 * k, 8 * k, 8 * k);
+  const step = cell * scale;
+  return (ctx, x, y, glyph, tone, dim) =>
+    ctx.drawImage(atlas.canvas, glyph * step, tone * step, step, step, x - dim / 2, y - dim / 2, dim, dim);
 }
+
+function halo(ctx, radius, scale, center, edge) {
+  const glow = ctx.createRadialGradient(0, 0, 0, 0, 0, radius);
+  glow.addColorStop(0, center);
+  glow.addColorStop(1, edge);
+  const size = radius + 1;
+  return (x, y) => {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(1, scale);
+    ctx.fillStyle = glow;
+    ctx.fillRect(-size, -size, size * 2, size * 2);
+    ctx.restore();
+  };
+}
+
+function drawMask(context, path, stroke = 0) {
+  const trace = typeof path === 'string' ? new Path2D(path) : path;
+  if (stroke) {
+    context.lineWidth = stroke;
+    context.stroke(trace);
+  } else context.fill(trace);
+}
+
+function disc(x, y, radius) {
+  const path = new Path2D();
+  path.arc(x, y, radius, 0, tau);
+  return path;
+}
+
 const count = 1350;
 function butterflyMask() {
   const c = surface(216, 132);
   c.translate(108, 66);
-  function path(d, b, stroke = 0) {
-    c.fillStyle = c.strokeStyle = 'rgb(' + b + ' ' + b + ' ' + b + ')';
-    if (stroke) {
-      c.lineWidth = stroke;
-      c.stroke(new Path2D(d));
-    } else c.fill(new Path2D(d));
-  }
-  function disc(x, y, radius, b, w = 0) {
-    c.beginPath();
-    c.arc(x, y, radius, 0, PI * 2);
-    c.fillStyle = c.strokeStyle = 'rgb(' + b + ' ' + b + ' ' + b + ')';
-    if (w) {
-      c.lineWidth = w;
-      c.stroke();
-    } else c.fill();
+  function path(d, brightness, stroke) {
+    c.fillStyle = c.strokeStyle = 'rgb(' + [brightness, brightness, brightness] + ')';
+    drawMask(c, d, stroke);
   }
   for (const sign of [-1, 1]) {
     c.save();
@@ -67,13 +87,13 @@ function butterflyMask() {
       const x = 78 - 3 * j,
         y = -46 + j * 8;
       path('M4 9 Q' + (28 + j * 3) + ' ' + (y * 0.7 + 9) + ' ' + x + ' ' + y, 236, 1.6);
-      disc(x + 4, y, 2.5, 255);
+      path(disc(x + 4, y, 2.5), 255);
     }
     for (let j = 0; j < 6; j++) {
       const x = 24 + j * 6,
         y = 44 - j * j * 0.68;
       path('M5 10 L' + x + ' ' + y, 212, 2);
-      disc(x, y, 2, 244);
+      path(disc(x, y, 2), 244);
     }
     path('M3 4 Q4 -16 20 -22', 255, 1.4);
     c.restore();
@@ -101,7 +121,8 @@ function sampleForm(c, seed) {
     const p = points[Math.floor(r() * points.length)];
     points.push({ x: p.x + r() * 9 - 4.5, y: p.y + r() * 9 - 4.5, z: p.z * 0.36, phase: r() });
   }
-  return points.sort((a, b) => atan2(a.y, a.x) - atan2(b.y, b.x));
+  for (const point of points) point.theta = atan2(point.y, point.x);
+  return points.sort((a, b) => a.theta - b.theta);
 }
 // L2 — standalone copy of the approved dark art lab motifs and glyph atlas.
 const palettes = [
@@ -117,77 +138,40 @@ const palettes = [
 ];
 const N = 2304;
 function artStyle(seed) {
-  return { seed, type: (seed + 5) % 12, palette: (seed >>> 12) % palettes.length };
+  return { seed, type: (seed + 5) % pixelMasks.length, palette: palettes[(seed >>> 12) % palettes.length] };
 }
 // Reduce the motif to a few strokes at list scale. Independent of the canvas.
+const pixelMasks = [
+  (x, y, d, a, phase) => abs(d - 3.45 - 1.34 * cos(3 * a + phase)) < 0.91,
+  (x, y) => abs(hypot(abs(x) - 2.5, y) - 2.45) < 0.84,
+  (x, y, d, a, phase) => abs(abs(y - 1.45 * sin(x * 0.76 + phase)) - 1.8) < 0.9,
+  (x, y, d, a, phase) => abs(y) < 1 + 3.3 * (0.5 + 0.5 * sin(x * 0.87 + phase)) && x % 2 === 0,
+  (x, y) => abs(x) + abs(y) === 5 || abs(x) + abs(y) < 3,
+  (x, y) => abs(x) < 5 && y <= 4 && y >= -5 + abs(x) * 1.4 && abs(x) !== 2,
+  (x, y, d) => d < 3.3 || abs(y + x * 0.4) < 0.78,
+  (x, y, d, a, phase) => abs(abs(y) - 3.3 * abs(sin(x * 0.55 + phase))) < 0.84,
+  (x, y, d, a, phase) => d < 1.5 || (d > 2 && d < 3.7 + 1.7 * cos(5 * a + phase)),
+  (x, y, d, a, phase) => d < 5.3 && cos(1.84 * d - a + phase) > 0.19,
+  (x, y) => abs(x) > 0 && abs(y) > 0 && abs(x) < 5 && abs(y) < 5,
+  (x, y) => abs(x) <= 4 && [-3, 0, 3].includes(y - floor(abs(x) * -0.5) - 1),
+];
 export function pixel(skill) {
-  const s = artStyle(skillSeed(skill.name));
-  const r = rand(s.seed),
-    phase = r() * tau,
-    flip = r() > 0.5 ? 1 : -1;
-  const color = paintInk(rampColor(palettes[s.palette], 0.44));
+  const { seed, type, palette } = artStyle(skillSeed(skill.name));
+  const random = rand(seed);
+  const phase = random() * tau;
+  const flip = random() > 0.5 ? 1 : -1;
+  const on = pixelMasks[type];
+  const color = rampColor(palette, 0.44);
   let cells = '';
-  for (let j = 0; j < 11; j++)
+  for (let j = 0; j < 11; j++) {
     for (let i = 0; i < 11; i++) {
-      const x = (i - 5) * flip,
-        y = j - 5,
-        d = hypot(x, y),
-        a = atan2(y, x);
-      let on;
-      switch (s.type) {
-        case 0:
-          on = abs(d - 3.45 - 1.34 * cos(3 * a + phase)) < 0.91;
-          break;
-        case 1:
-          on = abs(hypot(abs(x) - 2.5, y) - 2.45) < 0.84;
-          break;
-        case 2:
-          on = abs(abs(y - 1.45 * sin(x * 0.76 + phase)) - 1.8) < 0.9;
-          break;
-        case 3:
-          on = abs(y) < 1 + 3.3 * (0.5 + 0.5 * sin(x * 0.87 + phase)) && x % 2 === 0;
-          break;
-        case 4:
-          on = abs(x) + abs(y) === 5 || abs(x) + abs(y) < 3;
-          break;
-        case 5:
-          on = abs(x) < 5 && y <= 4 && y >= -5 + abs(x) * 1.4 && abs(x) !== 2;
-          break;
-        case 6:
-          on = d < 3.3 || abs(y + x * 0.4) < 0.78;
-          break;
-        case 7:
-          on = abs(abs(y) - 3.3 * abs(sin(x * 0.55 + phase))) < 0.84;
-          break;
-        case 8:
-          on = d < 1.5 || (d > 2 && d < 3.7 + 1.7 * cos(5 * a + phase));
-          break;
-        case 9:
-          on = d < 5.3 && cos(1.84 * d - a + phase) > 0.19;
-          break;
-        case 10:
-          on = abs(x) > 0 && abs(y) > 0 && abs(x) < 5 && abs(y) < 5;
-          break;
-        case 11:
-          on = abs(x) <= 4 && [-3, 0, 3].includes(y - floor(abs(x) * -0.5) - 1);
-      }
-      if (on)
-        cells +=
-          '<rect x="' +
-          i +
-          '" y="' +
-          j +
-          '" width=".95" height=".95" opacity="' +
-          (0.66 + r() * 0.34).toFixed(2) +
-          '"/>';
+      const x = (i - 5) * flip, y = j - 5;
+      if (!on(x, y, hypot(x, y), atan2(y, x), phase)) continue;
+      const opacity = (0.66 + random() * 0.34).toFixed(2);
+      cells += `<rect x="${i}" y="${j}" width=".95" height=".95" opacity="${opacity}"/>`;
     }
-  return (
-    '<svg fill="currentColor" style="color:' +
-    color +
-    '" viewBox="-1 -1 13 13" aria-hidden="true">' +
-    cells +
-    '</svg>'
-  );
+  }
+  return `<svg fill="currentColor" style="color:${color}" viewBox="-1 -1 13 13" aria-hidden="true">${cells}</svg>`;
 }
 // Every generator produces the same number of 3D samples. Each skill owns only
 // a stable key. Typography, light, projection and motion are shared by all forms.
@@ -198,24 +182,34 @@ function geometry(skill) {
     k = r(),
     h = r(),
     sign = r() > 0.5 ? 1 : -1;
-  const add = (x, y, z, light, hue) => pts.push({ x, y, z, l: light, c: hue, noise: r() });
+  // Normalize the silhouette once. Preserve depth for parallax and light.
+  const angle =
+    [-0.38, 0.12, -0.12, -0.06, 0.09, 0.08, -0.36, -0.29, -0.1, 0.1, -0.04, 0.13][skill.type] *
+      sign +
+    (k - 0.5) * 0.38;
+  const tilt =
+    [0.17, 0.12, 0.11, 0.07, 0.04, 0.1, 0, 0.1, 0.3, 0.33, 0.01, 0.08][skill.type] * sign;
+  let left = Infinity,
+    right = -Infinity,
+    top = Infinity,
+    bottom = -Infinity,
+    depth = 0;
+  function add(u, v, w, light, hue) {
+    const x = u * cos(angle) - v * sin(angle),
+      vertical = u * sin(angle) + v * cos(angle),
+      y = vertical * cos(tilt) - w * sin(tilt),
+      z = w * cos(tilt) + vertical * sin(tilt);
+    left = min(left, x);
+    right = max(right, x);
+    top = min(top, y);
+    bottom = max(bottom, y);
+    depth = max(depth, abs(z));
+    pts.push({ x, y, z, l: light, c: sat(hue), phase: r() });
+  }
   function grid(cols, fn) {
     const rows = N / cols;
     for (let j = 0; j < rows; j++)
       for (let i = 0; i < cols; i++) fn(i / cols, j / (rows - 1), i, j, rows);
-  }
-  function ball(u, v, rad, X = 0, Y = 0, Z = 0) {
-    const z = 1 - 2 * v,
-      d = sqrt(max(0, 1 - z * z)),
-      x = d * cos(u),
-      y = d * sin(u);
-    add(
-      X + rad * x,
-      Y + rad * y,
-      Z + rad * z,
-      0.42 + 0.4 * z + 0.28 * abs(x - y),
-      0.5 + 0.42 * y + 0.12 * x
-    );
   }
   function panel(a, b, c, nu, nv, shade, tint) {
     for (let j = 0; j < nv; j++)
@@ -359,7 +353,12 @@ function geometry(skill) {
     }
     case 6: {
       // Oblique orbital disks around a shaded core
-      for (let i = 0; i < N / 2; i++) ball(i * 2.39996, i / (N / 2), 0.59);
+      for (let i = 0; i < N / 2; i++) {
+        const z = 1 - 2 * i / (N / 2);
+        const d = sqrt(1 - z * z);
+        const x = d * cos(i * 2.39996), y = d * sin(i * 2.39996);
+        add(0.59 * x, 0.59 * y, 0.59 * z, 0.42 + 0.4 * z + 0.28 * abs(x - y), 0.5 + 0.42 * y + 0.12 * x);
+      }
       for (let j = 0; j < 9; j++)
         for (let i = 0; i < 128; i++) {
           const a = (i * PI) / 64 + p,
@@ -480,30 +479,6 @@ function geometry(skill) {
       break;
     }
   }
-  // Normalize the silhouette once. Preserve depth for parallax and light.
-  const angle =
-    [-0.38, 0.12, -0.12, -0.06, 0.09, 0.08, -0.36, -0.29, -0.1, 0.1, -0.04, 0.13][skill.type] *
-      sign +
-    (k - 0.5) * 0.38;
-  const tilt =
-    [0.17, 0.12, 0.11, 0.07, 0.04, 0.1, 0, 0.1, 0.3, 0.33, 0.01, 0.08][skill.type] * sign;
-  let left = Infinity,
-    right = -Infinity,
-    top = Infinity,
-    bottom = -Infinity,
-    depth = 0;
-  for (const a of pts) {
-    const x = a.x * cos(angle) - a.y * sin(angle),
-      y = a.x * sin(angle) + a.y * cos(angle);
-    a.x = x;
-    a.y = y * cos(tilt) - a.z * sin(tilt);
-    a.z = a.z * cos(tilt) + y * sin(tilt);
-    left = min(left, x);
-    right = max(right, x);
-    top = min(top, a.y);
-    bottom = max(bottom, a.y);
-    depth = max(depth, abs(a.z));
-  }
   const hScale = min(114 / (bottom - top), 200 / (right - left)),
     wScale = min(hScale * 1.23, 207 / (right - left));
   for (const a of pts) {
@@ -511,8 +486,7 @@ function geometry(skill) {
     a.y = (a.y - (top + bottom) / 2) * hScale;
     a.z = a.z / depth;
     a.l = sat(a.l + 0.18 * a.z);
-    a.c = sat(a.c);
-    a.order = atan2(a.y, a.x) + 0.05 * a.noise;
+    a.order = atan2(a.y, a.x) + 0.05 * a.phase;
   }
   return pts.sort((a, b) => a.order - b.order);
 }
@@ -523,13 +497,13 @@ function rampColor(pal, t) {
   const x = sat(t) * (pal.length - 1),
     a = floor(x),
     b = min(pal.length - 1, a + 1);
-  return [0, 2, 4].map((i) =>
+  const rgb = [0, 2, 4].map((i) =>
     Math.round(
       mix(parseInt(pal[a].slice(i, i + 2), 16), parseInt(pal[b].slice(i, i + 2), 16), x - a)
     )
   );
+  return 'rgb(' + rgb.join(',') + ')';
 }
-const paintInk = (rgb) => 'rgb(' + rgb.join(',') + ')';
 // Decode artwork only on demand. An obsolete request cannot replace the current hover.
 async function artworkForm(skill) {
   try {
@@ -548,11 +522,10 @@ async function artworkForm(skill) {
   }
 }
 const miniStates = {
-  idle: ['空闲', '#d4ff3f', palettes[1]],
+  idle: ['Vizzie', '#d4ff3f', palettes[1]],
   running: ['正在处理', '#d4ff3f', ['a987ff', '74c3fc', 'a0f8db', 'd4ff5a', 'ffffdc']],
   waiting_permission: ['等待授权', '#ffcb7a', ['d37863', 'ffa655', 'ffdb77', 'fff1b8']],
   waiting_input: ['等待回答', '#ffcf87', ['d78aea', 'ffa58e', 'ffcd7d', 'ffefc0']],
-  done: ['任务完成', '#72edb5', ['38bece', '63e8bc', 'b2f88b', 'ecffaf']],
   failed: ['处理失败', '#ff8783', ['d44d86', 'ff6d7a', 'ff9081', 'ffd1ad']],
   interrupted: ['连接中断', '#c3b3ff', ['7370cb', '9e94ff', 'bec3ff', 'b1e2ff']],
 };
@@ -560,32 +533,20 @@ const miniStates = {
 export function miniStatus(status) {
   const mode = Object.hasOwn(miniStates, status) ? status : 'idle';
   const [name, color] = miniStates[mode];
-  const label = status === 'cancelled' ? '已停止' : mode === 'idle' ? 'Vizzie' : name;
-  return { mode, label, color };
+  return { mode, label: status === 'cancelled' ? '已停止' : name, color };
 }
 
 // One clock owns both canvases. The panel keeps them mounted across view changes.
 export function createMotion(panel, sky, miniCanvas) {
   const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
-  let destroyed = false,
-    visible = true,
-    home = false,
-    minimized = false,
-    welcome = false;
-  let status = 'idle',
-    skill = null,
-    beat = 0,
-    lastFrame = 0;
+  let scene = {}, visible = true, beat = 0, lastFrame = 0;
+  const listeners = new AbortController();
+  const { signal } = listeners;
   const flight = sky.getContext('2d'),
     mini = miniCanvas.getContext('2d');
-  sky.width = 800;
-  sky.height = 288;
-  sky.setAttribute('aria-hidden', 'true');
-  flight.scale(2, 2);
-  miniCanvas.width = 228;
-  miniCanvas.height = 114;
-  miniCanvas.setAttribute('aria-hidden', 'true');
-  const mark = glyphs([
+  flight.setTransform(2, 0, 0, 2, 0, 0);
+  mini.setTransform(3, 0, 0, 3, mini.canvas.width / 2, mini.canvas.height / 2);
+  const mark = glyphs(ramp, [
     '#9584fb',
     '#aa98fc',
     '#bfa9fc',
@@ -598,7 +559,16 @@ export function createMotion(panel, sky, miniCanvas) {
     '#91beff',
     '#dbedff',
     '#fffef3',
-  ]);
+  ], 8, 5, 2);
+  const haze = halo(flight, 137, 0.52, '#9e71fc35', '#9988fe00');
+  const cursor = new Path2D('M0 0L16 9 9 10 6 17Z');
+  const beam = flight.createLinearGradient(0, 0, -206, 0);
+  ['#cefaa6aa', '#99f7df55', '#9c93fa26', '#c488fd00'].forEach((v, i) =>
+    beam.addColorStop(i / 3, v)
+  );
+  const rays = Array.from({ length: 27 }, (_, i) =>
+    new Path2D(`M0 0 L-208 ${-i * 3} L-208 ${i * 2.8}Z`)
+  );
   const dust = rand(393);
   const sparkles = Array.from({ length: 83 }, () => [
     dust() * 386 + 7,
@@ -613,78 +583,60 @@ export function createMotion(panel, sky, miniCanvas) {
     pointerY = 0;
   const book = new Map(),
     tones = 21;
-  function atlas(index, palette = palettes[index]) {
-    if (book.has(index)) return book.get(index);
-    const sprites = document.createElement('canvas');
-    sprites.width = chars.length * 24;
-    sprites.height = (tones + 1) * 24;
-    const c = sprites.getContext('2d');
-    c.textBaseline = 'middle';
-    c.textAlign = 'center';
-    c.font = '600 17px Menlo,Consolas,monospace';
-    for (let j = 0; j <= tones; j++) {
-      c.fillStyle = j === tones ? '#ffffed' : paintInk(rampColor(palette, j / (tones - 1)));
-      for (let i = 0; i < chars.length; i++) c.fillText(chars[i], i * 24 + 12, j * 24 + 12.4);
+  function atlas(palette) {
+    if (!book.has(palette)) {
+      const colors = Array.from({ length: tones }, (_, i) => rampColor(palette, i / (tones - 1)));
+      book.set(palette, glyphs(chars, [...colors, '#ffffed'], 24, 17));
     }
-    const pen = (c, x, y, g, tone, dim) =>
-      c.drawImage(sprites, g * 24, tone * 24, 24, 24, x - dim / 2, y - dim / 2, dim, dim);
-    book.set(index, pen);
-    return pen;
+    return book.get(palette);
   }
 
-  const idleForm = sampleForm(butterflyMask(), 894);
-  let activeShape = idleForm,
-    activeSkill = null,
-    activePalette = null;
-  // Keep the last projected positions, even when a new hover interrupts a morph.
-  // Both samplers sort by angle, so different sample counts can share the transition.
-  const motes = Array.from({ length: N }, () => ({}));
-  let source = null,
-    drawn = 0;
-  function setShape(shape, palette = null) {
-    if (shape === activeShape) return;
-    if (activeShape === idleForm) {
-      gaze.last = null;
-      for (const p of wingDots) p.kick = p.heat = 0;
-    }
-    source = drawn && !reduceMotion.matches ? motes.slice(0, drawn).map((p) => ({ ...p })) : null;
-    activeShape = shape;
-    activePalette = palette;
-    targetAt = heroTime;
-
-    if (reduceMotion.matches && canDrawHome()) paintFlight(0);
-  }
+  const idleShape = { form: sampleForm(butterflyMask(), 894) };
+  const forms = new Map();
+  const motes = [];
+  let activeShape = idleShape, requestedShape = idleShape;
+  let source = null, drawn = [];
 
   // Bound cached geometry and share decoding across interrupted hovers. Refresh
   // on a change to packaged PNG bytes, even if the skill identifier is unchanged.
-  const forms = new Map();
   async function showSkillForm(next) {
-    if (!next) {
-      activeSkill = null;
-      setShape(idleForm);
-      return;
+    let entry = idleShape;
+    if (next) {
+      const name = next.name.trim(),
+        artwork = next.artwork?.startsWith('data:image/png;base64,') ? next.artwork : '';
+      entry = forms.get(name);
+      if (entry?.artwork !== artwork) entry = { artwork, seed: skillSeed(name) };
+      if (entry === requestedShape) return;
+      forms.delete(name);
+      forms.set(name, entry);
+      if (forms.size > 8) forms.delete(forms.keys().next().value);
     }
-    const name = next.name.trim(),
-      artwork = next.artwork?.startsWith('data:image/png;base64,') ? next.artwork : '';
-    if (activeSkill?.name === name && activeSkill.artwork === artwork) return;
-    let entry = forms.get(name);
-    if (!entry || entry.artwork !== artwork) entry = { name, artwork, seed: skillSeed(name) };
-    forms.delete(name);
-    forms.set(name, entry);
-    if (forms.size > 8) forms.delete(forms.keys().next().value);
-    activeSkill = entry;
-    if (!entry.form && artwork) {
+    requestedShape = entry;
+    if (!entry.form && entry.artwork) {
       entry.loading ??= artworkForm(entry);
       const form = await entry.loading;
-      if (destroyed || activeSkill !== entry) return;
-      entry.form = form;
+      if (signal.aborted || requestedShape !== entry) return;
+      // Re-entering the same hover can resume two waiters. Keep the first fallback.
+      entry.form ??= form;
     }
+    if (activeShape === entry) return;
     if (!entry.form) {
       const style = artStyle(entry.seed);
       entry.form = geometry(style);
       entry.palette = style.palette;
     }
-    setShape(entry.form, entry.palette);
+    if (activeShape === idleShape) {
+      gaze.last = null;
+      for (const p of wingDots) p.kick = p.heat = 0;
+    }
+    // Snapshot only the last painted glyphs, even when a hover interrupts a morph.
+    // Angular sample order keeps different point counts aligned.
+    source = drawn.length && !reduceMotion.matches
+      ? drawn.map(({ x, y, opacity, pen, glyph, hue, size }) => ({ x, y, opacity, pen, glyph, hue, size }))
+      : null;
+    activeShape = entry;
+    targetAt = heroTime;
+    if (reduceMotion.matches && canDrawHome()) paintFlight(0);
   }
   // Flight rig: the original V7 samples stay in rest coordinates. Each point
   // rides a curved strip hinged to the thorax. q.z is ink, not spatial depth.
@@ -692,12 +644,21 @@ export function createMotion(panel, sky, miniCanvas) {
   const wingCols = 24,
     wingRows = 26,
     stride = wingCols + 1;
-  const membrane = Array.from({ length: 2 * stride * (wingRows + 1) }, () => ({
-    x: 0,
-    y: 0,
-    z: 0,
-  }));
-  const wingDots = idleForm.map((q) => {
+  const membrane = Array.from({ length: 2 * stride * (wingRows + 1) }, () => ({}));
+  const wingPen = atlas([
+    '6961c4',
+    '907df7',
+    'b99eff',
+    'efaaf0',
+    'ffc296',
+    'ffedba',
+    'caffa0',
+    '8ef5d7',
+    '77cdea',
+    '8b9dff',
+    'a18cf5',
+  ]);
+  const wingDots = idleShape.form.map((q) => {
     const u = max(0, abs(q.x) - 2) / 4,
       v = (q.y + 70) / 5.5;
     const side = q.x < 0 ? -1 : 1,
@@ -707,6 +668,7 @@ export function createMotion(panel, sky, miniCanvas) {
     return {
       cell,
       side,
+      pen: wingPen,
       s: sat(u - col),
       r: sat(v - row),
       x: 200,
@@ -720,20 +682,7 @@ export function createMotion(panel, sky, miniCanvas) {
       body: abs(q.x) <= 4 && q.y > -6 && q.y < 39,
     };
   });
-  const paintOrder = wingDots.map((_, i) => i);
-  const wingPen = atlas('iridescence', [
-    '6961c4',
-    '907df7',
-    'b99eff',
-    'efaaf0',
-    'ffc296',
-    'ffedba',
-    'caffa0',
-    '8ef5d7',
-    '77cdea',
-    '8b9dff',
-    'a18cf5',
-  ]);
+  const paintOrder = wingDots.slice();
   const gaze = { x: 0, y: 0, vx: 0, vy: 0, tx: 0, ty: 0, beamX: 0, beamY: 0, last: null };
   function releaseGaze(reset = false) {
     gaze.tx = gaze.ty = 0;
@@ -798,6 +747,7 @@ export function createMotion(panel, sky, miniCanvas) {
       sb = sin(bank);
     // A single, steady phase keeps the wings from snapping at each reversal.
     const beat = 1.78 * t;
+    const twist = 0.055 * gaze.x + 0.105 * Math.tanh(gaze.vx * 0.2);
     let n = 0;
     for (const side of [-1, 1])
       for (let j = 0; j <= wingRows; j++) {
@@ -818,7 +768,7 @@ export function createMotion(panel, sky, miniCanvas) {
             0.14 * cos(u * PI) -
             0.09 * tail +
             0.042 * sin(y0 * 0.047 + phase) +
-            side * (0.055 * gaze.x + 0.105 * Math.tanh(gaze.vx * 0.2));
+            side * twist;
           if (i) {
             span += 4 * cos(angle);
             depth += 4 * sin(angle);
@@ -848,7 +798,7 @@ export function createMotion(panel, sky, miniCanvas) {
     let top = 0,
       bottom = 0;
     for (let i = 0; i < count; i++) {
-      const q = idleForm[i],
+      const q = idleShape.form[i],
         p = wingDots[i],
         { cell, side, s, r } = p;
       const a = membrane[cell],
@@ -916,14 +866,15 @@ export function createMotion(panel, sky, miniCanvas) {
       const edge = abs(q.x) > 48 && p.vein > 0.32;
       p.opacity = sat(0.16 + 0.81 * ink + 0.22 * rim + 0.1 * edge + z * 0.002);
       p.size = (5.55 + 1.92 * ink + 0.92 * q.phase) * scale * butterflyScale;
-      const line = atan2(
-        uy * abs(q.x) + vy * (q.y - 6) * 0.73,
-        ux * abs(q.x) + vx * (q.y - 6) * 0.73
-      );
-      p.angle = line;
-      const stroke =
-        abs(sin(line)) > 0.86 ? 13 : abs(sin(line)) < 0.23 ? 3 : sin(2 * line) > 0 ? 12 : 11;
-      p.glyph = q.phase < 0.26 ? stroke : max(1, Math.round(sat(ink + z * 0.002) * 10));
+      if (q.phase < 0.26) {
+        const line = atan2(
+          uy * abs(q.x) + vy * (q.y - 6) * 0.73,
+          ux * abs(q.x) + vx * (q.y - 6) * 0.73
+        );
+        const vertical = abs(sin(line));
+        p.angle = line;
+        p.glyph = vertical > 0.86 ? 13 : vertical < 0.23 ? 3 : sin(2 * line) > 0 ? 12 : 11;
+      } else p.glyph = max(1, Math.round(sat(ink + z * 0.002) * 10));
       p.kick *= settle;
     }
     // Anchor the body at rest. Reframe only as the viewer turns the wings.
@@ -937,75 +888,13 @@ export function createMotion(panel, sky, miniCanvas) {
         cy +
         butterflyScale * (abs(y) < 60 ? y : Math.sign(y) * (60 + 4 * Math.tanh((abs(y) - 60) / 4)));
     }
-    paintOrder.sort((a, b) => wingDots[a].z - wingDots[b].z);
+    paintOrder.sort((a, b) => a.z - b.z);
   }
 
-  function paintFlight(t, dt = 0) {
-    const c = flight;
-    const butterfly = activeShape === idleForm,
-      procedural = activePalette !== null;
-    if (dt) moveGaze(dt);
-    const gx = gaze.x,
-      gy = gaze.y;
-    const cx = 200 + gx * 7,
-      cy = 72 + (butterfly ? 1.1 : 1.8) * sin(t * 1.6) + gy * 1.5;
-    const posX = 329 + 8 * cos(t * 0.8) + gaze.beamX * 22,
-      posY = 88 + 10 * sin(t * 0.8) + gaze.beamY * 24;
-    const focusX = cx + gaze.beamX * 58,
-      focusY = cy + gaze.beamY * 36 + 13 * sin(0.94 * t);
-    const slope = (posY - focusY) / (posX - focusX);
-    if (butterfly) projectButterfly(t, dt, cx, cy, posX - cx, posY - cy, slope);
-    c.clearRect(0, 0, 400, 144);
-    c.save();
-    const hazeX = 200 - gx * 6,
-      hazeY = 73 - gy * 5;
-    c.save();
-    c.translate(hazeX, hazeY);
-    c.scale(1, 0.52);
-    const glow = c.createRadialGradient(0, 0, 0, 0, 0, 137);
-    glow.addColorStop(0, '#9e71fc35');
-    glow.addColorStop(1, '#9988fe00');
-    c.fillStyle = glow;
-    c.fillRect(-138, -138, 276, 276);
-    c.restore();
-    // A grazing shaft points at the same spot as the light on the wings.
-    c.save();
-    c.translate(posX, posY);
-    c.rotate(Math.atan(slope));
-    const beam = c.createLinearGradient(0, 0, -206, 0);
-    ['#cefaa6aa', '#99f7df55', '#9c93fa26', '#c488fd00'].forEach((v, i) =>
-      beam.addColorStop(i / 3, v)
-    );
-    c.fillStyle = beam;
-    for (let i = 0; i < 27; i++) {
-      c.globalAlpha = 0.052;
-      c.beginPath();
-      c.moveTo(0, 0);
-      c.lineTo(-208, -i * 3);
-      c.lineTo(-208, i * 2.8);
-      c.fill();
-    }
-    c.fillStyle = '#e8ffed';
-    for (const [x, y, v] of grain) {
-      c.globalAlpha = (1 - x / 145) * v * 0.38;
-      c.fillRect(-x, y * x * 0.63, 0.7, 0.7);
-    }
-    c.restore();
-    for (const [x, y, w, q] of sparkles) {
-      c.globalAlpha = (0.12 + 0.63 * sqSin(w + t * 0.83)) * sat((abs(x - 200) - 42) / 57);
-      const layer = q > 0.905 ? 16 : q > 0.52 ? -6 : -2;
-      mark(
-        c,
-        x + 4 * sin(t * 0.5 + w) + layer * gx,
-        y + 5 * cos(t * 0.62 + w) + layer * gy * 0.65,
-        q > 0.905 ? 5 : 1,
-        Math.floor(w * 1.7),
-        q > 0.905 ? 1.8 : 1.3
-      );
-    }
-    const progress = reduceMotion.matches ? 1 : sat((t - targetAt) / 0.72);
-    if (progress === 1) source = null;
-    const pen = butterfly ? wingPen : procedural ? atlas(activePalette) : mark;
+  function projectMotes(t, cx, cy, posX, posY, progress) {
+    const { form, palette } = activeShape;
+    const butterfly = activeShape === idleShape;
+    const pen = butterfly ? wingPen : palette ? atlas(palette) : mark;
     const beamY = sin(t * 0.8),
       shade = sin(t) * 0.08;
     const turn = 0.17 * sin(0.79 * t) + pointerX * 0.46,
@@ -1014,22 +903,17 @@ export function createMotion(panel, sky, miniCanvas) {
       st = sin(turn),
       ca = cos(tilt),
       sa = sin(tilt);
-    drawn = max(activeShape.length, source?.length || 0);
-    for (let i = 0; i < drawn; i++) {
-      const p = motes[i],
-        idx = floor((i * activeShape.length) / drawn),
-        q = activeShape[idx];
-      let x, y, hue, glyph, size, opacity;
+    const length = max(form.length, source?.length || 0);
+    motes.length = length;
+    for (let i = 0; i < length; i++) {
+      const p = (motes[i] ??= {}),
+        idx = floor((i * form.length) / length),
+        q = form[idx];
+      let x, y, hue, glyph, size, opacity, brush = pen;
       if (butterfly) {
-        const dot = wingDots[idx];
-        x = dot.x;
-        y = dot.y;
-        hue = dot.hue;
-        glyph = dot.glyph;
-        size = dot.size;
-        opacity = dot.opacity;
-      } else if (procedural) {
-        const n = q.noise,
+        ({ x, y, hue, glyph, size, opacity } = wingDots[idx]);
+      } else if (palette) {
+        const n = q.phase,
           depth = q.z * 34,
           z = depth * ct - q.x * st,
           scale = 1 + z * 0.0015;
@@ -1043,23 +927,15 @@ export function createMotion(panel, sky, miniCanvas) {
           value > 0.955 || (lit > 0.75 && n > 0.53)
             ? tones
             : Math.round(sat(q.c + shade + 0.09 * swing + (0.07 * z) / 40) * (tones - 1));
-        glyph =
-          n < 0.24
-            ? swing > 0.45
-              ? 11
-              : pulse > 0.45
-                ? 12
-                : 13
-            : n > 0.95
-              ? 14
-              : floor(value * 10.6);
+        if (n < 0.24) glyph = swing > 0.45 ? 11 : pulse > 0.45 ? 12 : 13;
+        else glyph = n > 0.95 ? 14 : floor(value * 10.6);
         size = (6.05 + 2.2 * value) * (0.88 + 0.24 * n);
         opacity = sat(0.09 + value * 1.04);
       } else {
         x = q.x;
         y = q.y;
         const u = abs(x) / 90,
-          theta = atan2(y, x),
+          theta = q.theta,
           f = sin(t * 1.9 + u * 4 + y * 0.042);
         const wave = sin(x * 0.046 + y * 0.044 - 1.44 * t);
         x += 2.3 * wave;
@@ -1075,47 +951,91 @@ export function createMotion(panel, sky, miniCanvas) {
           edge = sin(angle) * cos(angle);
         const stroke = abs(edge) < 0.18 ? (abs(sin(angle)) > 0.7 ? 13 : 3) : edge > 0 ? 12 : 11;
         glyph = q.phase < 0.29 && value > 0.27 ? stroke : max(1, Math.round(value * 10));
-        size = 0.94;
+        size = 8 * 0.94;
         opacity = sat(0.08 + value * 1.1);
       }
       if (!butterfly) {
         x = cx + x;
         y = cy + y * 0.95;
       }
-      p.pen = pen;
-      p.size = size;
-      p.glyph = glyph;
-      p.hue = hue;
       if (source) {
-        const j = floor((i * source.length) / drawn),
+        const j = floor((i * source.length) / length),
           o = source[j];
-        const a = ease(sat(progress * 1.26 - (q.noise ?? q.phase) * 0.26)),
+        const a = ease(sat(progress * 1.26 - q.phase * 0.26)),
           drift = a * (1 - a);
         x = mix(o.x, x, a) + drift * 73 * sin(i * 5.47 + t * 3);
         y = mix(o.y, y, a) + drift * 67 * cos(i * 1.09 + t * 4);
         // A repeated sample fades in/out instead of doubling its brightness.
-        const start = j === floor(((i - 1) * source.length) / drawn) ? 0 : o.opacity;
-        const end = idx === floor(((i - 1) * activeShape.length) / drawn) ? 0 : opacity;
+        const start = j === floor(((i - 1) * source.length) / length) ? 0 : o.opacity;
+        const end = idx === floor(((i - 1) * form.length) / length) ? 0 : opacity;
         opacity = mix(start, end, a) * (1 - drift * 1.65);
-        if (a < 0.5) {
-          p.pen = o.pen;
-          p.size = o.size;
-          p.glyph = o.glyph;
-          p.hue = o.hue;
-        }
+        if (a < 0.5) ({ pen: brush, size, glyph, hue } = o);
       }
+      p.pen = brush;
+      p.size = size;
+      p.glyph = glyph;
+      p.hue = hue;
       p.x = x;
       p.y = y;
       p.opacity = opacity;
     }
-    for (let i = 0; i < drawn; i++) {
-      const j = butterfly && !source ? paintOrder[i] : i,
-        p = motes[j];
+    return motes;
+  }
+
+  function paintFlight(t, dt = 0) {
+    const c = flight;
+    const butterfly = activeShape === idleShape;
+    if (dt) moveGaze(dt);
+    const gx = gaze.x,
+      gy = gaze.y;
+    const cx = 200 + gx * 7,
+      cy = 72 + (butterfly ? 1.1 : 1.8) * sin(t * 1.6) + gy * 1.5;
+    const posX = 329 + 8 * cos(t * 0.8) + gaze.beamX * 22,
+      posY = 88 + 10 * sin(t * 0.8) + gaze.beamY * 24;
+    const focusX = cx + gaze.beamX * 58,
+      focusY = cy + gaze.beamY * 36 + 13 * sin(0.94 * t);
+    const slope = (posY - focusY) / (posX - focusX);
+    if (butterfly) projectButterfly(t, dt, cx, cy, posX - cx, posY - cy, slope);
+    c.clearRect(0, 0, 400, 144);
+    c.save();
+    haze(200 - gx * 6, 73 - gy * 5);
+    // A grazing shaft points at the same spot as the light on the wings.
+    c.save();
+    c.translate(posX, posY);
+    c.rotate(Math.atan(slope));
+    c.fillStyle = beam;
+    c.globalAlpha = 0.052;
+    for (const ray of rays) c.fill(ray);
+    c.fillStyle = '#e8ffed';
+    for (const [x, y, v] of grain) {
+      c.globalAlpha = (1 - x / 145) * v * 0.38;
+      c.fillRect(-x, y * x * 0.63, 0.7, 0.7);
+    }
+    c.restore();
+    for (const [x, y, w, q] of sparkles) {
+      c.globalAlpha = (0.12 + 0.63 * sqSin(w + t * 0.83)) * sat((abs(x - 200) - 42) / 57);
+      const layer = q > 0.905 ? 16 : q > 0.52 ? -6 : -2;
+      mark(
+        c,
+        x + 4 * sin(t * 0.5 + w) + layer * gx,
+        y + 5 * cos(t * 0.62 + w) + layer * gy * 0.65,
+        q > 0.905 ? 5 : 1,
+        Math.floor(w * 1.7),
+        8 * (q > 0.905 ? 1.8 : 1.3)
+      );
+    }
+    const progress = reduceMotion.matches ? 1 : sat((t - targetAt) / 0.72);
+    if (progress === 1) source = null;
+    // Settled wings already contain the projected glyphs. Keep their sample order
+    // for the next morph and paint in depth order without copying them each frame.
+    const settled = butterfly && !source;
+    drawn = settled ? wingDots : projectMotes(t, cx, cy, posX, posY, progress);
+    for (const p of settled ? paintOrder : drawn) {
       c.globalAlpha = p.opacity;
-      if (butterfly && !source && p.glyph >= 11) {
+      if (settled && p.glyph >= 11) {
         c.save();
         c.translate(p.x, p.y);
-        c.rotate(0.35 * sin(2 * wingDots[j].angle));
+        c.rotate(0.35 * sin(2 * p.angle));
         p.pen(c, 0, 0, p.glyph, p.hue, p.size);
         c.restore();
       } else p.pen(c, p.x, p.y, p.glyph, p.hue, p.size);
@@ -1126,7 +1046,6 @@ export function createMotion(panel, sky, miniCanvas) {
     c.fillStyle = '#fcfff5';
     c.strokeStyle = '#15151e';
     c.lineWidth = 1.25;
-    const cursor = new Path2D('M0 0L16 9 9 10 6 17Z');
     c.stroke(cursor);
     c.fill(cursor);
     c.restore();
@@ -1147,7 +1066,7 @@ export function createMotion(panel, sky, miniCanvas) {
     pointerY = (e.clientY - frame.top) / frame.height - 0.5;
     gaze.tx = mix(0.5 * pointerX, Math.tanh((x - 200) / 86), near);
     gaze.ty = mix(0.5 * pointerY, Math.tanh((y - 72) / 42), near);
-    if (activeShape === idleForm && y >= 0 && y <= 144) traceWing(x, y, e.timeStamp);
+    if (activeShape === idleShape && y >= 0 && y <= 144) traceWing(x, y, e.timeStamp);
     else gaze.last = null;
   }
   const miniCount = 332;
@@ -1160,39 +1079,35 @@ export function createMotion(panel, sky, miniCanvas) {
     miniRand() * 66 - 33,
     miniRand() * 32 - 16,
     miniRand() * tau,
-  ]);
-  let miniMode = '',
+  ]).filter(([x, y]) => abs(x) >= 16 || abs(y) >= 11);
+  let miniShape,
     miniTime = 0,
     miniStart = 0,
     miniFrom = null;
   const miniForms = new Map();
 
+  function miniSamples(points) {
+    return miniDots.map((_, index) => points[floor(((index + 0.5) * points.length) / miniCount)]);
+  }
+
   function makeMiniForm(mode) {
     const pts = [];
     if (mode === 'idle') {
-      for (let i = 0; i < miniCount; i++) {
-        const a = idleForm[floor(((i + 0.5) * idleForm.length) / miniCount)];
-        pts.push({ x: a.x * 0.247, y: (a.y - 3) * 0.233, z: a.z });
-      }
+      for (const a of miniSamples(idleShape.form)) pts.push({ x: a.x * 0.247, y: (a.y - 3) * 0.233, z: a.z });
     } else if (mode === 'running') {
-      // Eight parallel threads around a figure-eight curve. Compute a normal
-      // per sample so the band twists at the central crossing.
+      // Per-sample normals twist the figure-eight band at the central crossing.
       for (let i = 0; i < miniCount; i++) {
         const a = (tau * (i % 83)) / 83,
-          b = (tau * floor(i / 83)) / 4;
-        pts.push({ x: 22 * cos(a), y: 9 * sin(2 * a), a, b });
+          b = (tau * floor(i / 83)) / 4 + 2 * a,
+          dx = -22 * sin(a),
+          dy = 18 * cos(2 * a);
+        pts.push({ x: 22 * cos(a), y: 9 * sin(2 * a), a, b, dx, dy, tangent: hypot(dx, dy) });
       }
     } else {
       const mask = surface(64, 36, 4);
       mask.translate(32, 18);
       mask.lineJoin = mask.lineCap = 'round';
-      const path = (d, w = 0) => {
-        const trace = new Path2D(d);
-        if (w) {
-          mask.lineWidth = w;
-          mask.stroke(trace);
-        } else mask.fill(trace);
-      };
+      const path = (d, width) => drawMask(mask, d, width);
       if (mode === 'waiting_permission') {
         path('M0 -13 Q6 -9 13 -9 Q13 7 0 14 Q-13 7 -13 -9 Q-6 -9 0 -13 Z', 3.2);
         path('M-1.3 0 A3.4 3.4 0 1 1 1.3 0 L2.4 5 H-2.4Z');
@@ -1201,13 +1116,7 @@ export function createMotion(panel, sky, miniCanvas) {
           'M-11 -11 H11 Q18 -11 18 -4 V3 Q18 9 11 9 H-2 L-10 14 L-9 9 H-11 Q-18 9 -18 3 V-4 Q-18 -11 -11 -11Z',
           2.85
         );
-        for (const x of [-8, 0, 8]) {
-          mask.beginPath();
-          mask.arc(x, -1, 2.15, 0, tau);
-          mask.fill();
-        }
-      } else if (mode === 'done') {
-        path('M-16 -1 L-6 10 L16 -11', 6.6);
+        for (const x of [-8, 0, 8]) path(disc(x, -1, 2.15));
       } else if (mode === 'failed') {
         path('M-11 -11 L11 11 M-11 11 L11 -11', 6.6);
       } else {
@@ -1228,38 +1137,27 @@ export function createMotion(panel, sky, miniCanvas) {
         }
     }
     pts.sort((a, b) => atan2(a.y, a.x) - atan2(b.y, b.x));
-    return Array.from(
-      { length: miniCount },
-      (_, i) => pts[floor(((i + 0.5) * pts.length) / miniCount)]
-    );
+    const [, color, palette] = miniStates[mode];
+    return {
+      mode,
+      form: pts.length === miniCount ? pts : miniSamples(pts),
+      pen: atlas(palette),
+      glow: halo(mini, 23, 0.73, color + '1d', color + '00'),
+    };
   }
 
   function drawMini() {
-    const mode = miniMode,
+    const { mode, form, pen, glow } = miniShape,
       t = reduceMotion.matches ? 0 : miniTime,
       age = reduceMotion.matches ? 2 : t - miniStart;
-    const form = miniForms.get(mode),
-      pen = atlas(mode, miniStates[mode][2]);
     if (age >= 0.62) miniFrom = null;
-    function prepare(ctx, scale) {
-      ctx.setTransform(scale, 0, 0, scale, ctx.canvas.width / 2, ctx.canvas.height / 2);
-      ctx.clearRect(-40, -20, 80, 40);
-      ctx.save();
-      ctx.scale(1, 0.73);
-      const glow = ctx.createRadialGradient(0, 0, 0, 0, 0, 23);
-      glow.addColorStop(0, miniStates[mode][1] + '1d');
-      glow.addColorStop(1, miniStates[mode][1] + '00');
-      ctx.fillStyle = glow;
-      ctx.fillRect(-24, -24, 48, 48);
-      ctx.restore();
-      for (const [x, y, w] of miniDust) {
-        if (abs(x) < 16 && abs(y) < 11) continue;
-        ctx.globalAlpha = (0.17 + 0.5 * sqSin(t * 0.74 + w)) * (abs(x) > 28 ? 0.55 : 1);
-        pen(ctx, x, y + 0.6 * sin(t + w), w > 5.65 ? 5 : 0, floor(w * 3), w > 5.65 ? 2.1 : 2.6);
-      }
-      ctx.globalAlpha = 1;
+    mini.clearRect(-40, -20, 80, 40);
+    glow(0, 0);
+    for (const [x, y, w] of miniDust) {
+      mini.globalAlpha = (0.17 + 0.5 * sqSin(t * 0.74 + w)) * (abs(x) > 28 ? 0.55 : 1);
+      pen(mini, x, y + 0.6 * sin(t + w), w > 5.65 ? 5 : 0, floor(w * 3), w > 5.65 ? 2.1 : 2.6);
     }
-    prepare(mini, 3);
+    mini.globalAlpha = 1;
     const flap = 0.94 - 0.35 * Math.pow(0.5 + 0.5 * cos(2.3 * t + 1.8), 4);
     const cycle = age % 2.2;
     const shakeTime = max(0, cycle - 0.42);
@@ -1279,13 +1177,10 @@ export function createMotion(panel, sky, miniCanvas) {
         y += edge * (5 * (flap - 0.94) + 0.6 * sin(2 * t + edge));
         light = 0.15 * z;
       } else if (mode === 'running') {
-        const a = q.a,
-          b = q.b + 2 * a - t * 2.2,
-          dx = -22 * sin(a),
-          dy = 18 * cos(2 * a);
-        const arm = (3.2 * cos(b)) / hypot(dx, dy);
-        x -= arm * dy;
-        y += arm * dx + 1.5 * sin(3 * a - t * 2);
+        const a = q.a, b = q.b - t * 2.2;
+        const arm = (3.2 * cos(b)) / q.tangent;
+        x -= arm * q.dy;
+        y += arm * q.dx + 1.5 * sin(3 * a - t * 2);
         z = 0.6 * sin(b) + 0.4 * sin(a);
         light = 0.45 * Math.pow(0.5 + 0.5 * cos(a - 2.6 * t), 10) + 0.17 * z;
       } else if (mode === 'waiting_permission') {
@@ -1302,8 +1197,6 @@ export function createMotion(panel, sky, miniCanvas) {
           y -= 2 * pulse;
           light = 0.15 + 0.36 * pulse;
         }
-      } else if (mode === 'done') {
-        light = 0.5 * exp(-((x + 35 - 42 * cycle) ** 2) / 28);
       } else if (mode === 'failed') {
         x += shake;
         light = 0.32 * exp(-((hypot(x, y) + 7 - 17 * cycle) ** 2) / 16);
@@ -1313,12 +1206,12 @@ export function createMotion(panel, sky, miniCanvas) {
         light = 0.34 * sqSin(t * 2 + Math.sign(x));
       }
       const shimmer = sin(0.17 * x + 0.22 * y - t * 1.1);
-      let tone = sat(0.5 + 0.33 * sin(0.084 * x - 0.13 * y + t * 0.55) + 0.15 * shimmer + 0.06 * z);
-      if (mode === 'idle')
-        tone = sat(0.48 + 0.36 * sin(abs(x) * 0.23 + y * 0.08 - t * 0.49) + 0.14 * z);
+      const tone = mode === 'idle'
+        ? 0.48 + 0.36 * sin(abs(x) * 0.23 + y * 0.08 - t * 0.49) + 0.14 * z
+        : 0.5 + 0.33 * sin(0.084 * x - 0.13 * y + t * 0.55) + 0.15 * shimmer + 0.06 * z;
       let alpha = sat(0.59 + n * 0.31 + 0.12 * shimmer + light);
       let glyph = n < 0.19 ? (shimmer > 0.05 ? 11 : 12) : [3, 5, 5, 6, 7, 8, 9, 10][floor(n * 8)];
-      if (light > 0.35 || n > 0.97) tone = 1.05;
+      let color = light > 0.35 || n > 0.97 ? tones : Math.round(sat(tone) * (tones - 1));
       let brush = pen;
       if (miniFrom) {
         const o = miniFrom[i],
@@ -1327,19 +1220,14 @@ export function createMotion(panel, sky, miniCanvas) {
         x = mix(o.x, x, u) + arc * 14 * cos(w + age * 5);
         y = mix(o.y, y, u) + arc * 11 * sin(w + age * 4);
         alpha = mix(o.alpha, alpha, u) * (1 - 1.55 * arc);
-        if (u < 0.5) {
-          brush = o.brush;
-          tone = o.tone;
-          glyph = o.glyph;
-        }
+        if (u < 0.5) ({ brush, color, glyph } = o);
       }
       p.x = x;
       p.y = y;
       p.alpha = alpha;
-      p.tone = tone;
+      p.color = color;
       p.glyph = glyph;
       p.brush = brush;
-      const color = Math.round(tone * (tones - 1));
       const size = (mode === 'idle' || mode === 'running' ? 2.3 : 1.68) + n * 0.63;
       mini.globalAlpha = alpha;
       brush(mini, x, y, glyph, color, size * 1.32);
@@ -1348,25 +1236,25 @@ export function createMotion(panel, sky, miniCanvas) {
   }
 
   function syncMini() {
-    const { mode } = miniStatus(status);
-    if (miniMode !== mode) {
-      miniFrom = miniMode && !reduceMotion.matches ? miniDots.map((p) => ({ ...p })) : null;
-      miniMode = mode;
+    const { mode } = miniStatus(scene.status);
+    if (miniShape?.mode !== mode) {
+      miniFrom = miniShape && !reduceMotion.matches ? miniDots.map((p) => ({ ...p })) : null;
       miniStart = miniTime;
       if (!miniForms.has(mode)) miniForms.set(mode, makeMiniForm(mode));
+      miniShape = miniForms.get(mode);
     }
     drawMini();
   }
 
   function canDrawHome() {
-    return visible && !document.hidden && !minimized && home && sky.isConnected;
+    return visible && !document.hidden && !scene.mini && scene.home && sky.isConnected;
   }
   function tick(ms) {
     beat = 0;
-    if (ms - lastFrame >= 1000 / (minimized ? 30 : 36)) {
+    if (ms - lastFrame >= 1000 / (scene.mini ? 30 : 36)) {
       const dt = min(0.05, (ms - lastFrame) / 1000);
       lastFrame = ms;
-      if (minimized) {
+      if (scene.mini) {
         miniTime += dt;
         drawMini();
       } else {
@@ -1381,10 +1269,10 @@ export function createMotion(panel, sky, miniCanvas) {
     cancelAnimationFrame(beat);
     beat = 0;
     if (!canDrawHome() || reduceMotion.matches) releaseGaze(true);
-    if (destroyed || !visible || document.hidden) return;
-    if (minimized) syncMini();
+    if (signal.aborted || !visible || document.hidden) return;
+    if (scene.mini) syncMini();
     else if (canDrawHome()) {
-      showSkillForm(skill);
+      showSkillForm(scene.skill);
       paintFlight(reduceMotion.matches ? 0 : heroTime);
     } else return;
     if (!reduceMotion.matches) beat = requestAnimationFrame(tick);
@@ -1397,7 +1285,7 @@ export function createMotion(panel, sky, miniCanvas) {
   }
 
   function animateWelcome() {
-    if (!welcome || reduceMotion.matches || entrance.length > 1) return;
+    if (!scene.welcome || reduceMotion.matches || entrance.length > 1) return;
     // The bridge may deliver the first catalog after the hero is already mounted.
     // Animate the initial rows once, without restarting the hero on refresh.
     const selector = entrance.length ? '.vd-welcome-card' : '.vd-welcome-hero,.vd-welcome-card';
@@ -1422,22 +1310,15 @@ export function createMotion(panel, sky, miniCanvas) {
   }
 
   function update(next) {
-    if (destroyed) return;
-    const sceneChanged = home !== next.home || minimized !== next.mini;
-    const stateChanged = status !== next.status;
-    home = next.home;
-    minimized = next.mini;
-    status = next.status;
-    skill = next.skill;
-    const showWelcome = next.welcome ?? home;
-    if (welcome !== showWelcome) {
-      welcome = showWelcome;
-      clearEntrance();
-    }
+    if (signal.aborted) return;
+    const previous = scene;
+    scene = next;
+    if (previous.welcome !== next.welcome) clearEntrance();
     if (canDrawHome()) animateWelcome();
-    if (!minimized) miniMode = '';
-    if (sceneChanged || (minimized && stateChanged)) syncMotion();
-    else if (canDrawHome()) showSkillForm(skill);
+    if (!scene.mini) miniShape = null;
+    if (previous.home !== next.home || previous.mini !== next.mini ||
+        next.mini && previous.status !== next.status) syncMotion();
+    else if (canDrawHome()) showSkillForm(scene.skill);
   }
 
   function changePreference() {
@@ -1452,21 +1333,16 @@ export function createMotion(panel, sky, miniCanvas) {
   });
   observer.observe(panel);
   const leave = () => releaseGaze();
-  panel.addEventListener('pointermove', pointerMove);
-  panel.addEventListener('pointerleave', leave);
-  window.addEventListener('blur', leave);
-  document.addEventListener('visibilitychange', syncMotion);
-  reduceMotion.addEventListener('change', changePreference);
+  panel.addEventListener('pointermove', pointerMove, { signal });
+  panel.addEventListener('pointerleave', leave, { signal });
+  window.addEventListener('blur', leave, { signal });
+  document.addEventListener('visibilitychange', syncMotion, { signal });
+  reduceMotion.addEventListener('change', changePreference, { signal });
 
   function destroy() {
-    destroyed = true;
     cancelAnimationFrame(beat);
     observer.disconnect();
-    panel.removeEventListener('pointermove', pointerMove);
-    panel.removeEventListener('pointerleave', leave);
-    window.removeEventListener('blur', leave);
-    document.removeEventListener('visibilitychange', syncMotion);
-    reduceMotion.removeEventListener('change', changePreference);
+    listeners.abort();
     clearEntrance();
     forms.clear();
     book.clear();

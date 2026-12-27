@@ -3,18 +3,15 @@ import path from 'node:path';
 import svelte from 'rollup-plugin-svelte';
 import resolve from '@rollup/plugin-node-resolve';
 import commonjs from '@rollup/plugin-commonjs';
-import image from '@rollup/plugin-image';
 import terser from '@rollup/plugin-terser';
 import typescript from '@rollup/plugin-typescript';
 import postcss from 'rollup-plugin-postcss';
 import cssnano from 'cssnano';
 import autoprefixer from 'autoprefixer';
 import htmlBundle from 'rollup-plugin-html-bundle';
-import { migrationPlugin } from './scripts/migration/resources.mjs';
 import { CONNECTOR_PORT, resolvePluginId, resolvePrivatePluginApi } from './src/doubao-plugin-config.js';
 
-export default function buildConfigs({ development } = {}) {
-  const outputDir = development?.staging ?? 'public-doubao';
+export default function buildConfigs({ development, outputDir = development?.staging ?? 'public-doubao' } = {}) {
   const pluginId = development?.pluginId ?? resolvePluginId();
   const enablePrivatePluginApi = !!development || resolvePrivatePluginApi();
   const pluginConfigModule = path.resolve('src/doubao-plugin-config.js');
@@ -33,8 +30,9 @@ export default function buildConfigs({ development } = {}) {
   manifest.id = pluginId;
   if (development) {
     manifest.name = development.name;
-    manifest.networkAccess.allowedDomains = manifest.networkAccess.allowedDomains.map(domain =>
-      domain.replace('localhost:' + CONNECTOR_PORT, 'localhost:' + development.port));
+    manifest.networkAccess.allowedDomains = manifest.networkAccess.allowedDomains
+      .map(domain => domain.replace('localhost:' + CONNECTOR_PORT, 'localhost:' + development.port)
+        .replace('localhost:' + (CONNECTOR_PORT + 1), 'localhost:' + (development.port + 1)));
   }
   if (enablePrivatePluginApi) manifest.enablePrivatePluginApi = true;
   else delete manifest.enablePrivatePluginApi;
@@ -57,8 +55,6 @@ function bundles(outputDir, pluginConfigPlugin) {
       },
       plugins: [
         pluginConfigPlugin,
-        migrationPlugin(),
-        image(),
         svelte({ compilerOptions: { dev: false } }),
         resolve({
           browser: true,
@@ -80,6 +76,7 @@ function bundles(outputDir, pluginConfigPlugin) {
         name: 'code',
       },
       plugins: [
+        pluginConfigPlugin,
         typescript({ tsconfig: './tsconfig.json', sourceMap: false, declaration: false }),
         commonjs(),
         terser(),

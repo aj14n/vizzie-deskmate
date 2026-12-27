@@ -1,16 +1,19 @@
 <script lang="ts">
+  import { retryInput } from '../doubao-session.js';
   import { icon } from '../v7-icons.js';
 
-  let { draft, selected, submit, slash, picker, dismiss, disabled, hasSkills } = $props();
+  let { draft, selected, submit, slash, picker, disabled, hasSkills } = $props();
   let node: HTMLDivElement;
   let composing = $state(false);
+  const empty = $derived(!draft?.skill && !draft?.prompt);
   let caret: Range | null = null, prefix: Range | null = null;
 
-  function tokenFor(name: string, label: string) {
+  function tokenFor(name: string, label: string, key = '') {
     const token = document.createElement('span');
     token.className = 'vd-inline-token';
     token.contentEditable = 'false';
     token.dataset.skill = name;
+    if (key) token.dataset.skillKey = key;
     token.innerHTML = icon('skill') + '<span></span>';
     token.lastElementChild!.textContent = token.title = label;
     return token;
@@ -18,22 +21,26 @@
 
   // Only restore from the model on a draft change or when a send clears it.
   // Rewriting the DOM while the IME owns it would reset composition and the caret.
-  let current: any;
+  let current: any, restored: string | undefined;
   let lastExample = '';
   $effect(() => {
-    if (current !== draft || (!draft?.skill && !draft?.prompt && node.textContent)) {
+    const retryId = retryInput(draft)?.requestId;
+    if (current !== draft || restored !== retryId || (empty && node.textContent)) {
       current = draft;
+      restored = retryId;
       lastExample = '';
       prefix = caret = null;
       const text = draft?.prompt || '';
-      node.replaceChildren(text);
       if (draft?.skill) {
         const at = draft.skillOffset || 0;
-        node.replaceChildren(text.slice(0, at), tokenFor(draft.skill, selected?.displayName || draft.skill), text.slice(at));
-      }
+        node.replaceChildren(text.slice(0, at), tokenFor(draft.skill, selected?.displayName || draft.skill, draft.skillKey || ''), text.slice(at));
+      } else node.replaceChildren(text);
     }
     const label = node.querySelector<HTMLElement>('.vd-inline-token');
-    if (label && selected && label.title !== selected.displayName) {
+    if (label && !draft?.skill && !composing) {
+      label.remove();
+      prefix = caret = null;
+    } else if (label && selected && label.title !== selected.displayName) {
       label.lastElementChild!.textContent = label.title = selected.displayName;
     }
   });
@@ -50,7 +57,7 @@
     const token = node.querySelector<HTMLElement>('[data-skill]');
     let text = '';
     function collect(el: Node) {
-      if (el === token) { draft.skillOffset = text.length; return; }
+      if (el === token) { draft.skillOffset = text.replace(/\u200b/g, '').length; return; }
       if (el.nodeType === Node.TEXT_NODE) { text += el.textContent; return; }
       if (el.nodeName === 'BR') {
         // Chromium can leave an empty text node after its trailing caret break.
@@ -65,11 +72,11 @@
     collect(node);
     draft.prompt = text.replace(/\u00a0/g, ' ').replace(/\u200b/g, '');
     draft.skill = token?.dataset.skill || '';
+    draft.skillKey = token?.dataset.skillKey || '';
     remember();
   }
 
   function input() {
-    dismiss();
     if (composing || !draft) return;
     read();
     const start = caret?.startContainer;
@@ -102,7 +109,7 @@
   }
 
   export function insert(item: any) {
-    const token = tokenFor(item.name, item.displayName);
+    const token = tokenFor(item.name, item.displayName, item.key || '');
     if (prefix && node.contains(prefix.startContainer)) {
       prefix.deleteContents();
       caret = prefix;
@@ -143,9 +150,10 @@
 </script>
 
 <svelte:document onselectionchange={remember} />
-<div id="prompt-editor" class="vd-editor" class:is-empty={!composing && !draft?.skill && !draft?.prompt} bind:this={node}
+<div id="prompt-editor" class="vd-editor" class:is-empty={!composing && empty} bind:this={node}
   contenteditable={disabled ? 'false' : 'true'} role="textbox" tabindex="0" aria-label="设计需求" aria-multiline="true"
   data-placeholder={hasSkills ? '描述你的设计需求，或键入 / 选择技能…' : '描述你的设计需求…'} onkeydown={keydown} oninput={input}
-  oncompositionstart={() => composing = true} oncompositionend={() => { composing = false; input(); }}
+  oncompositionstart={() => { composing = true; if (draft) draft.composing = true; }}
+  oncompositionend={() => { composing = false; if (draft) delete draft.composing; input(); }}
   onpaste={e => { e.preventDefault(); document.execCommand('insertText', false, e.clipboardData?.getData('text/plain') || ''); }}
   ondrop={e => e.preventDefault()}></div>

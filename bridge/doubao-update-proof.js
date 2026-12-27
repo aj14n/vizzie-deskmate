@@ -1,112 +1,147 @@
-import fs from 'node:fs/promises';
-import path from 'node:path';
+import { sha256 } from '../scripts/doubao-files.mjs';
+import { isDeepStrictEqual } from 'node:util';
+import { hasNewerRelease, isVersion, releasesPage, stableFeed } from './doubao-version.js';
 import { updateFailure } from './doubao-update-issues.js';
-import { connectorReleaseUrl, parseConnectorCatalog, readReleaseJson, releaseFeed, releasesPage } from '../src/doubao-updates.js';
 
-const manifestName = 'vizzie-release.json';
-const taggedManifestPrefix = releasesPage + '/download/v';
-const assetOrigins = new Set(['https://release-assets.githubusercontent.com', 'https://objects.githubusercontent.com']);
-const redirects = new Set([301, 302, 303, 307, 308]);
-const invalidRelease = () => updateFailure('package_invalid');
-const releaseAbsent = response => response.status === 404 || response.status === 410;
+export const platforms = ['darwin-arm64', 'win32-x64'];
+export const connectorName = (version) => 'vizzie-deskmate-doubao-' + version + '.zip';
+export const runtimeName = (version, platform) =>
+  'vizzie-node-' + version + '-' + platform + '.zip';
+export const scriptName = (platform) =>
+  platform === 'win32-x64' ? 'vizzie-setup.ps1' : 'vizzie-setup.sh';
+const invalid = () => updateFailure('package_invalid');
+export const tagged = (version, name) => releasesPage + '/download/v' + version + '/' + name;
 
-function requestAsset(url, signal, method) {
-  return fetch(url, {
-    method, signal, credentials: 'omit', redirect: 'manual', cache: 'no-store', referrerPolicy: 'no-referrer',
-  });
+// Local archives, network responses and published files have the same proof.
+export function verifyAsset(entry, bytes) {
+  if (!bytes || bytes.length !== entry.size || sha256(bytes) !== entry.sha256) throw invalid();
+  return bytes;
 }
 
-async function discard(response) {
-  await response.body?.cancel().catch(() => {});
+export function releaseAssets(catalog) {
+  const { connector, platforms, scripts } = validateCatalog(catalog);
+  return [connector, ...Object.values(platforms), ...Object.values(scripts)];
 }
 
-function redirectTarget(response, from) {
-  const location = response.headers.get('location');
-  if (!location) throw invalidRelease();
-  try {
-    return new URL(location, from);
-  } catch {
-    throw invalidRelease();
+const hash = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const shape = (obj, keys) =>
+  obj &&
+  typeof obj === 'object' &&
+  !Array.isArray(obj) &&
+  Object.keys(obj).length === keys.length &&
+  keys.every((key) => Object.hasOwn(obj, key));
+
+function asset(entry, name, limit, extra = []) {
+  if (
+    !shape(entry, ['name', 'size', 'sha256', ...extra]) ||
+    entry.name !== name ||
+    !hash(entry.sha256) ||
+    !Number.isSafeInteger(entry.size) ||
+    entry.size <= 0 ||
+    entry.size > limit
+  )
+    throw invalid();
+}
+
+// Never take a URL, executable path or install command from the network.
+export function validateCatalog(record) {
+  if (
+    !shape(record, [
+      'schema',
+      'version',
+      'minSupportedVersion',
+      'commit',
+      'connector',
+      'platforms',
+      'scripts',
+    ]) ||
+    record.schema !== 1 ||
+    !isVersion(record.version) ||
+    !isVersion(record.minSupportedVersion) ||
+    hasNewerRelease(record.version, record.minSupportedVersion) ||
+    typeof record.commit !== 'string' ||
+    !/^[a-f0-9]{40}$/.test(record.commit) ||
+    !shape(record.platforms, platforms) ||
+    !shape(record.scripts, platforms)
+  )
+    throw invalid();
+  asset(record.connector, connectorName(record.version), 32 * 1024 * 1024);
+  for (const platform of platforms) {
+    const node = record.platforms[platform];
+    if (!isVersion(node?.version) || !hash(node.executableSha256)) throw invalid();
+    asset(node, runtimeName(node.version, platform), 64 * 1024 * 1024, [
+      'version',
+      'executableSha256',
+    ]);
+    asset(record.scripts[platform], scriptName(platform), 64 * 1024);
   }
+  return record;
 }
 
-async function fetchReleaseAsset(url, signal, method = 'GET') {
+const assetOrigins = new Set([
+  'https://release-assets.githubusercontent.com',
+  'https://objects.githubusercontent.com',
+]);
+const redirects = new Set([301, 302, 303, 307, 308]);
+async function get(url, signal, assetRequest = false) {
   for (let hop = 0; ; hop++) {
-    const response = await requestAsset(url, signal, method);
-    if (!redirects.has(response.status)) return response;
-    await discard(response);
-    const next = redirectTarget(response, url);
-    if (hop === 3 || !assetOrigins.has(next.origin) || next.username || next.password || next.hash) {
-      throw invalidRelease();
-    }
+    const response = await fetch(url, {
+      signal,
+      credentials: 'omit',
+      redirect: 'manual',
+      cache: 'no-store',
+      referrerPolicy: 'no-referrer',
+    });
+    if (response.status === 200 && response.body) return response;
+    await response.body?.cancel().catch(() => {});
+    if (!redirects.has(response.status))
+      throw updateFailure([404, 410].includes(response.status) ? 'release_changed' : 'network');
+    const location = response.headers.get('location');
+    if (!assetRequest || !location || hop === 3) throw invalid();
+    const next = new URL(location, url);
+    if (!assetOrigins.has(next.origin) || next.username || next.password || next.hash)
+      throw invalid();
     url = next.href;
   }
 }
 
-export function fetchConnectorAsset(version, signal, method) {
-  return fetchReleaseAsset(connectorReleaseUrl(version), signal, method);
+// Streaming limits apply even if Content-Length is unavailable or false.
+// A failed iteration cancels the HTTP body before returning to the caller.
+export async function readBytes(response, limit, exact = true) {
+  if (Number(response.headers.get('content-length')) > limit) {
+    await response.body.cancel().catch(() => {});
+    throw invalid();
+  }
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of response.body) {
+    size += chunk.byteLength;
+    if (size > limit) throw invalid();
+    chunks.push(chunk);
+  }
+  if (exact && size !== limit) throw invalid();
+  return Buffer.concat(chunks, size);
 }
 
 export async function fetchConnectorCatalog(signal = AbortSignal.timeout(10000)) {
-  const latest = await requestAsset(releaseFeed, signal, 'GET');
-  await discard(latest);
-  if (releaseAbsent(latest)) return {};
-  if (!redirects.has(latest.status)) throw invalidRelease();
-  const taggedManifest = redirectTarget(latest, releaseFeed).href;
-  const manifestSuffix = '/' + manifestName;
-  if (!taggedManifest.startsWith(taggedManifestPrefix) || !taggedManifest.endsWith(manifestSuffix)) throw invalidRelease();
-  const version = taggedManifest.slice(taggedManifestPrefix.length, -manifestSuffix.length);
-  const url = connectorReleaseUrl(version);
-  const response = await fetchReleaseAsset(taggedManifest, signal);
-  if (response.status !== 200) {
-    await discard(response);
-    if (releaseAbsent(response)) return {};
-    throw invalidRelease();
-  }
-  const manifest = await readReleaseJson(response);
-  if (manifest?.version !== version || Object.keys(manifest).length !== 4 || Object.hasOwn(manifest, 'url')) {
-    throw invalidRelease();
-  }
-  const catalog = parseConnectorCatalog({ connector: { ...manifest, url } });
-  const asset = await fetchConnectorAsset(version, signal, 'HEAD');
-  await discard(asset);
-  if (releaseAbsent(asset)) return {};
-  if (asset.status !== 200 || asset.headers.get('content-length') !== String(catalog.connector.size)) {
-    throw invalidRelease();
-  }
-  return catalog;
-}
-
-function releaseError(updateError) {
-  return Object.assign(updateFailure(updateError === 'release_unavailable' ? 'network' : updateError), { updateError });
-}
-
-export async function currentConnectorRelease(version) {
-  let release;
+  // A fresh query is required even after a long wait with a verified candidate.
+  const response = await get(stableFeed + '?check=' + Date.now(), signal);
+  const bytes = await readBytes(response, 8192, false);
   try {
-    release = (await fetchConnectorCatalog()).connector;
+    return validateCatalog(JSON.parse(bytes));
   } catch {
-    throw releaseError('release_unavailable');
+    throw invalid();
   }
-  if (!release || release.version !== version) throw releaseError('release_changed');
-  return release;
 }
 
-// A long-running design task may outlive the release recommendation.
-export async function confirmConnectorRelease(version, proof) {
-  const released = await currentConnectorRelease(version);
-  const owner = process.env.VIZZIE_UPDATE_REQUEST_ID;
-  if (owner) {
-    const root = process.env.VIZZIE_DOUBAO_DATA;
-    const pointer = await fs.readFile(path.join(root, 'connector-update.json'), 'utf8').then(JSON.parse);
-    const invalid = () => releaseError('release_changed');
-    if (!/^[a-f0-9-]{36}$/.test(owner) || pointer.id !== owner) throw invalid();
-    const progress = await fs.readFile(path.join(root, 'connector-update-' + owner + '.json'), 'utf8').then(JSON.parse);
-    const heartbeatAge = Date.now() - progress.updatedAt;
-    if (progress.id !== owner || !Number.isSafeInteger(progress.updatedAt) ||
-        heartbeatAge < 0 || heartbeatAge >= 90000) throw invalid();
-  }
-  if (proof?.version !== version || proof.commit !== released.commit || proof.sha256 !== released.sha256) {
-    throw releaseError('release_changed');
-  }
+export async function confirmConnectorRelease(proof, fetchCatalog = fetchConnectorCatalog) {
+  validateCatalog(proof);
+  const current = await fetchCatalog();
+  if (!isDeepStrictEqual(proof, current)) throw updateFailure('release_changed');
+}
+
+export async function fetchReleaseAsset(catalog, entry) {
+  if (!releaseAssets(catalog).includes(entry)) throw invalid();
+  const response = await get(tagged(catalog.version, entry.name), AbortSignal.timeout(180000), true);
+  return verifyAsset(entry, await readBytes(response, entry.size));
 }

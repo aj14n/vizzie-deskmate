@@ -1,14 +1,9 @@
 <script lang="ts">
+  import IconButton from './IconButton.svelte';
   import { tick } from 'svelte';
   import { icon } from '../v7-icons.js';
 
-  let { models, model, changeModel, effort = $bindable(), effortLabels, permissions, permissionMode, changePermissionMode, refresh, close } = $props();
-  const selected = $derived(models.find(m => m.id === model));
-  const options = [
-    { value: 'ask_always', label: '始终询问', title: '每次调用工具前均需确认' },
-    { value: 'ask_risky', label: '按需确认', title: '高风险修改操作前弹窗确认' },
-    { value: 'always_allow', label: '全部允许', title: '自动允许当前会话所有工具调用' }
-  ];
+  let { models, selected, changeModel, effort = $bindable(), effortLabels, permissions, permissionModes, permissionMode, changePermissionMode, refresh, close } = $props();
   let open = $state(false);
   let panel: HTMLElement, button = $state<HTMLButtonElement>(), menu = $state<HTMLElement>();
 
@@ -45,7 +40,7 @@
       <strong id="run-title">运行设置</strong>
       <div class="vd-header-actions">
         {@render refresh('run','运行设置')}
-        <button id="run-close-btn" type="button" class="vd-icon-btn is-small" aria-label="关闭运行设置" onclick={close}>{@html icon('close')}</button>
+        <IconButton id="run-close-btn" small label="关闭运行设置" icon="close" onclick={close} />
       </div>
     </div>
   </div>
@@ -53,12 +48,12 @@
     <div class="vd-run-sec-head"><strong>模型选择</strong></div>
     <div id="run-model-list" class="vd-run-model-list vd-scroll" role="radiogroup" tabindex="-1" aria-label="模型选择" onkeydown={move} onscroll={() => open=false}>
       {#each models as m (m.id)}
-        <div class="vd-run-model-row" class:is-selected={m.id === model}>
-          <button type="button" class="vd-run-model-pick" data-run-model={m.id} role="radio" aria-checked={m.id===model}
-            tabindex={m.id===model ? 0 : -1} onclick={() => { changeModel(m.id); open=false; }}>
+        <div class="vd-run-model-row" class:is-selected={m.id === selected?.id}>
+          <button type="button" class="vd-run-model-pick" data-run-model={m.id} role="radio" aria-checked={m.id===selected?.id}
+            tabindex={m.id===selected?.id ? 0 : -1} onclick={() => { changeModel(m.id); open=false; }}>
             {@html icon('run-check')}<span class="vd-run-model-name" title={m.name}>{m.name || m.id}</span>
           </button>
-          {#if m.id === model && m.efforts?.length}
+          {#if m.id === selected?.id && m.efforts?.length}
             <button type="button" class="vd-effort-dd-btn" class:is-open={open} data-effort-toggle="1" bind:this={button}
               aria-expanded={open} title="选择思考深度" onclick={toggle}>
               <span>思考 · {effortLabels[effort] || effort}</span>{@html icon('run-chev-9')}
@@ -82,12 +77,12 @@
   {/if}
   {#if permissions?.length}
     <div class="vd-run-section">
-      <div class="vd-run-sec-head"><strong>权限管理</strong></div>
-      <div id="run-perm-grid" class="vd-segments" role="radiogroup" tabindex="-1" aria-label="权限管理" onkeydown={move}>
-        {#each options as option}
-          <button type="button" role="radio" data-run-perm={option.value} title={option.title} aria-checked={option.value === permissionMode}
-            tabindex={option.value === permissionMode ? 0 : -1} class:is-active={option.value === permissionMode} disabled={!permissions.some(p => p.value === option.value)}
-            onclick={() => changePermissionMode(option.value)}>{option.label}</button>
+      <div class="vd-run-sec-head"><strong>本对话的工具权限</strong></div>
+      <div id="run-perm-grid" class="vd-segments" role="radiogroup" tabindex="-1" aria-label="本对话的工具权限" onkeydown={move}>
+        {#each Object.keys(permissionModes) as value}
+          <button type="button" role="radio" data-run-perm={value} title={permissionModes[value].title} aria-checked={value === permissionMode}
+            tabindex={value === permissionMode ? 0 : -1} class:is-active={value === permissionMode} disabled={!permissions.some(p => p.value === value)}
+            onclick={() => changePermissionMode(value)}>{permissionModes[value].label}</button>
         {/each}
       </div>
     </div>

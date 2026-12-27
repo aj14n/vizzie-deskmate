@@ -2,42 +2,34 @@
   import { CONNECTOR_PORT, DEV_SETUP } from '../doubao-plugin-config.js';
   import { icon } from '../v7-icons.js';
 
-  let {
-    connected, pending, detected, label, connectorVersion, updating,
-    disconnect, setupAction, recovery, disconnectDisabled,
-    latest = false, phase = 'idle',
-  } = $props();
-
+  let { connected, pending, service, label } = $props();
   const pluginVersion = DEV_SETUP ? '开发版' : document.querySelector('meta[name=vizzie-panel-version]')?.content || '本地版';
-  const address = $derived(connected ? `localhost:${CONNECTOR_PORT}` : detected ? `localhost:${CONNECTOR_PORT} · 就绪` : `端口 ${CONNECTOR_PORT} · 未启动`);
-  const connectionDot = $derived(pending ? 'is-waiting' : connected ? 'is-online' : 'is-offline');
-  const leftTag = $derived(connected || label === '正在连接豆包工作' ? '已授权' : detected ? '待授权' : '未连接');
-  const steps = ['下载并校验', '安装更新', '重新连接'];
-  const step = $derived(phase === 'done' ? 3 : phase === 'installing' ? 2 : 1);
-  const formatVersion = (value) => String(value).replace(/^v?/, 'v');
+  const local = $derived(service.local);
+  const leftTag = $derived(service.stage === 'authorize' ? '待授权' : local ? '已连接' : '未连接');
+  const address = `localhost:${CONNECTOR_PORT}`;
 </script>
 
 {#snippet conduit(right)}
-  {@const pulse = connected || (!right && label === '等待系统确认')}
+  {@const pulse = right ? connected : local}
   {@const dot = !pulse ? '' : pending ? 'is-pending' : right ? 'is-ai' : 'is-live'}
   <div class="vd-topo-conduit">
     <svg class="vd-conduit-svg" viewBox="0 0 64 16" fill="none" aria-hidden="true">
-      <line x1="3" y1="8" x2="61" y2="8" class="vd-conduit-base" class:is-broken={!connected && !right} />
+      <line x1="3" y1="8" x2="61" y2="8" class="vd-conduit-base" class:is-broken={!pulse} />
       {#if pulse}
         <line x1="3" y1="8" x2="61" y2="8" class="vd-conduit-pulse" class:is-pending={pending} class:is-ai={right && !pending} />
       {/if}
       <circle cx="3" cy="8" r="2" class="vd-conduit-dot {dot}" />
       <circle cx="61" cy="8" r="2" class="vd-conduit-dot {dot}" />
     </svg>
-    <span class="vd-conduit-tag" class:is-broken={!right && !detected} title={right ? '连接器与豆包工作的通信协议 · ACP' : undefined}>
-      {right ? connected ? '已连接' : '未连接' : leftTag}
+    <span class="vd-conduit-tag" class:is-broken={!pulse && !pending} title={right ? '连接器与豆包工作的通信协议 · ACP' : undefined}>
+      {right ? connected ? '已连接' : label : leftTag}
     </span>
   </div>
 {/snippet}
 
-<div id="settings-topo-stage" class="vd-topo-stage" class:is-updating={pending} class:is-unpaired={!pending && !connected} aria-live="polite">
+<div id="settings-topo-stage" class="vd-topo-stage" class:is-updating={pending} aria-live="polite">
   <div class="vd-topo-top">
-    <span class="vd-topo-state"><span class="vd-status-dot {connectionDot}" aria-hidden="true"></span>{label}</span>
+    <span class="vd-topo-state"><span class="vd-status-dot {pending ? 'is-waiting' : 'is-online'}" aria-hidden="true"></span>{label}</span>
     <span class="vd-topo-tel" title={connected ? '本机连接地址 · WebSocket (WS)' : '本机连接地址'}>{address}</span>
   </div>
   <div class="vd-topo-graph">
@@ -51,9 +43,9 @@
     {@render conduit(false)}
     <div class="vd-topo-node">
       <div class="vd-node-tile-wrap">
-        {#if detected}<span class="vd-hub-ring"></span>{/if}
-        <div class="vd-node-tile is-hub" class:is-dim={!detected}>{@html icon('topo-hub')}</div>
-        <span class="vd-node-ver" title="连接器版本">{connectorVersion?.replace(/^v/, '') || '未检测'}</span>
+        {#if local}<span class="vd-hub-ring"></span>{/if}
+        <div class="vd-node-tile is-hub" class:is-dim={!local}>{@html icon('topo-hub')}</div>
+        <span class="vd-node-ver" title="连接器版本">{service.version?.replace(/^v/, '') || (local ? '已响应' : '未检测')}</span>
       </div>
       <span class="vd-node-title">本机连接器</span>
     </div>
@@ -67,67 +59,19 @@
   </div>
 </div>
 
-{#snippet moduleLead(symbol, accent, title, subtitle, mono = false)}
-  <div class="vd-module-lead">
-    <span class="vd-module-ico" class:is-accent={accent}>
-      {#if symbol === 'mod-spark'}
-        <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 1c.9 4.15 2.85 6.1 7 7-4.15.9-6.1 2.85-7 7-.9-4.15-2.85-6.1-7-7 4.15-.9 6.1-2.85 7-7z"/></svg>
-      {:else}
-        {@html icon(symbol)}
-      {/if}
-    </span>
-    <div class="vd-module-title-wrap">
-      <div class="vd-module-title-line"><span>{title}</span></div>
-      {#if subtitle}<span class="vd-module-sub" class:is-mono={mono}>{subtitle}</span>{/if}
+{#snippet moduleRow(symbol, title, subtitle)}
+  <div class="vd-module-card">
+    <div class="vd-module-row">
+      <div class="vd-module-lead">
+        <span class="vd-module-ico">{@html icon(symbol, 16)}</span>
+        <div class="vd-module-title-wrap">
+          <div class="vd-module-title-line">{title}</div>
+          <span class="vd-module-sub">{subtitle}</span>
+        </div>
+      </div>
     </div>
   </div>
 {/snippet}
 
-{#if connected || updating}
-  <div id="settings-connector-card" class="vd-module-card" aria-live="polite">
-    <div class="vd-module-row">
-      {@render moduleLead('mod-bridge', false, '本机连接器', connectorVersion && formatVersion(connectorVersion), true)}
-      {#if updating}
-        <span class="vd-status-pill is-pending">{phase === 'waiting' ? '等待空闲后安装' : '更新中'}</span>
-      {:else if latest && connectorVersion}
-        <span class="vd-status-pill is-online">✓ 已是最新</span>
-      {/if}
-    </div>
-    {#if updating}
-      <div class="vd-progress-wrap">
-        <div class="vd-progress-track" aria-hidden="true">
-          <div class="vd-progress-bar" style:width={[34, 70, 96][step - 1] + '%'}></div>
-        </div>
-        <div class="vd-stepper">
-          {#each steps as title, i}
-            <span class="vd-step-item" class:is-done={i + 1 < step} class:is-active={i + 1 === step} aria-current={i + 1 === step ? 'step' : undefined}>
-              <span class="vd-step-dot"></span>0{i + 1} {title}
-            </span>
-          {/each}
-        </div>
-      </div>
-    {/if}
-    {@render recovery?.()}
-  </div>
-{:else}
-  {@render recovery?.()}
-{/if}
-{#if connected}
-  <div id="settings-pair-card" class="vd-module-card">
-    <div class="vd-module-row">
-      {@render moduleLead('mod-shield', false, '画布权限', '已允许读写当前画布')}
-      <button id="settings-unpair-btn" type="button" class="vd-action is-compact is-quiet is-danger" disabled={updating || disconnectDisabled} onclick={() => disconnect()}>断开连接</button>
-    </div>
-  </div>
-{:else if !updating}
-  <div id="settings-pair-card" class="vd-module-card">
-    <div class="vd-module-row">
-      {#if detected}
-        {@render moduleLead('mod-shield', true, '本机连接器', connectorVersion && formatVersion(connectorVersion), true)}
-      {:else}
-        {@render moduleLead('mod-spark', true, '准备设计环境', '使用豆包工作自动连接')}
-      {/if}
-      {@render setupAction?.()}
-    </div>
-  </div>
-{/if}
+{#if local}{@render moduleRow('mod-bridge', '本机连接器', service.version || '已响应')}{/if}
+{#if connected}{@render moduleRow('mod-shield', '画布权限', '已允许读写当前画布')}{/if}

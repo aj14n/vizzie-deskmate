@@ -1,218 +1,82 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
-import JSZip from 'jszip';
-import { prepareConnectorRelease, prepareLocalConnectorRelease } from '../bridge/doubao-release-download.js';
+import { zipFiles } from '../scripts/release-archive.mjs';
+import { prepareConnectorRelease } from '../bridge/doubao-release-download.js';
+import { confirmConnectorRelease, fetchConnectorCatalog, validateCatalog } from '../bridge/doubao-update-proof.js';
+import { releasesPage, stableFeed } from '../bridge/doubao-version.js';
+import { scratch, catalogFor, testRelease } from './doubao-release-fixture.js';
 
-import { releaseFeed } from '../src/doubao-updates.js';
-import { confirmConnectorRelease, fetchConnectorCatalog } from '../bridge/doubao-update-proof.js';
+const version = '1.2.3';
+const packageBytes = async (extra, change) => zipFiles(await testRelease(version, extra, change));
 
-const version = '1.2.3', commit = 'a'.repeat(40);
-const name = 'vizzie-deskmate-doubao-' + version + '.zip';
-const download = 'https://github.com/aj14n/vizzie-deskmate/releases/download/v' + version + '/' + name;
-const cdn = 'https://release-assets.githubusercontent.com/fixture/connector';
-const latestManifest = 'https://github.com/aj14n/vizzie-deskmate/releases/latest/download/vizzie-release.json';
-const taggedManifest = download.replace(name, 'vizzie-release.json');
-const cdnManifest = 'https://release-assets.githubusercontent.com/fixture/manifest';
-const sha = bytes => createHash('sha256').update(bytes).digest('hex');
-
-async function packageBytes(extra = {}, changeRecord = () => {}) {
-  const zip = new JSZip();
-  const sources = { 'scripts/install-doubao.mjs': 'test fixture; never execute', ...extra };
-  const files = {};
-  for (const [name, contents] of Object.entries(sources)) {
-    files[name] = sha(contents);
-    zip.file(name, contents, { createFolders: false });
-  }
-  const record = { product: 'vizzie-deskmate-doubao', version, files };
-  changeRecord(record);
-  zip.file('release.json', JSON.stringify(record), { createFolders: false });
-  return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
-}
-
-function mockFeed(t, zip, downloadResponse) {
-  const manifest = { version, commit, sha256: sha(zip), size: zip.length };
-  const responses = {
-    ['GET ' + latestManifest]: () => Response.redirect(taggedManifest, 302),
-    ['GET ' + taggedManifest]: () => Response.redirect(cdnManifest, 302),
-    ['GET ' + cdnManifest]: () => Response.json(manifest),
-    ['HEAD ' + download]: () => Response.redirect(cdn, 302),
-    ['HEAD ' + cdn]: () => new Response(null, {headers:{'content-length':String(zip.length)}}),
-    ['GET ' + download]: () => Response.redirect(cdn, 302),
-    ['GET ' + cdn]: () => new Response(zip),
-  };
-  const requests = [];
-  t.mock.method(globalThis, 'fetch', async (url, options) => {
-    assert.equal(options.credentials, 'omit');
-    assert.equal(options.headers, undefined);
-    assert.equal(options.referrerPolicy, 'no-referrer');
-    assert.equal(options.redirect, 'manual');
-    const request = (options.method || 'GET') + ' ' + url;
-    requests.push(request);
-    if (downloadResponse && options.method === 'GET' && [download, cdn].includes(url)) return downloadResponse(url);
-    assert.ok(responses[request], 'Unexpected request: ' + request);
-    return responses[request]();
+test('the protected feed is anonymous and fresh, validates the exact tag asset and ignores Latest',async t=>{
+  const directory=await scratch(t), zip=await packageBytes();
+  const catalog=catalogFor(version,zip);
+  const url=releasesPage+'/download/v'+version+'/'+catalog.connector.name;
+  const cdn='https://release-assets.githubusercontent.com/fixture';
+  let redirect=cdn, bytes=zip;
+  const calls=[];
+  t.mock.method(globalThis,'fetch',async (href,options)=>{
+    assert.equal(options.redirect,'manual');
+    assert.equal(options.credentials,'omit');
+    assert.equal(options.cache,'no-store');
+    calls.push(href);
+    if(href.startsWith(stableFeed+'?check='))return Response.json(catalog);
+    if(href===url)return Response.redirect(redirect);
+    if(href===cdn)return new Response(bytes);
+    assert.fail(href);
   });
-  return { manifest, requests, responses };
-}
-
-async function privateDirectory(t) {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-release-check-'));
-  t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  return directory;
-}
-
-test('local selection requires the exact ZIP and the same live release proof as a download', async t => {
-  const directory = await privateDirectory(t), zip = await packageBytes();
-  mockFeed(t, zip);
-  const input = path.join(directory, 'selected');
-  await fs.writeFile(input, zip);
-  const prepared = await prepareLocalConnectorRelease(version, directory, input);
-  assert.equal(await fs.readFile(path.join(prepared, 'scripts/install-doubao.mjs'), 'utf8'), 'test fixture; never execute');
-  assert.equal(JSON.parse(await fs.readFile(path.join(prepared, 'release.json'))).version, version);
-  if (process.platform !== 'win32') assert.equal((await fs.stat(prepared)).mode & 0o777, 0o700);
-  const changed = Buffer.from(zip);
-  changed[0] ^= 1;
-  await fs.writeFile(input, changed);
-  await assert.rejects(prepareLocalConnectorRelease(version, directory, input), { issue: 'package_invalid' });
-  await assert.rejects(prepareLocalConnectorRelease('1.2.2', directory, input), { issue: 'release_changed' });
+  const proof=await fetchConnectorCatalog();
+  const prepared=await prepareConnectorRelease(proof,directory);
+  assert.equal(await fs.readFile(path.join(prepared,'scripts/install-doubao.mjs'),'utf8'),'install');
+  assert.deepEqual(calls.slice(1),[url,cdn]);
+  bytes=Buffer.alloc(zip.length);
+  await assert.rejects(prepareConnectorRelease(proof,directory),{issue:'package_invalid'});
+  redirect='https://example.invalid/not-approved';
+  await assert.rejects(prepareConnectorRelease(proof,directory),{issue:'package_invalid'});
+  catalog.minSupportedVersion=version;
+  await assert.rejects(confirmConnectorRelease(proof),{issue:'release_changed'});
+  catalog.minSupportedVersion='0.2.27';
+  catalog.platforms['win32-x64'].sha256='e'.repeat(64);
+  await assert.rejects(confirmConnectorRelease(proof),{issue:'release_changed'});
 });
 
-test('invalid names, manifest substitutions and oversize expanded files fail without a partially prepared directory', async t => {
-  for (const [name, extra, change] of [
-    ['parent', { '../escaped': 'x' }], ['alternate stream', { 'a:b': 'x' }],
-    ['windows device', { 'aux.md': 'x' }], ['case collision', { LICENSE: 'x', license: 'y' }],
-    ['wrong hash', {}, r => { r.files['scripts/install-doubao.mjs'] = '0'.repeat(64); }],
-    ['undeclared', { extra: 'x' }, r => { delete r.files.extra; }],
-    ['overflow', { large: Buffer.alloc(12 * 1024 * 1024 + 1, 65) }],
-  ]) await t.test(name, async t => {
-    const directory = await privateDirectory(t), zip = await packageBytes(extra, change);
-    const input = path.join(directory, 'selected');
-    mockFeed(t, zip);
-    await fs.writeFile(input, zip);
-    await assert.rejects(prepareLocalConnectorRelease(version, directory, input), /校验失败/);
-    assert.deepEqual(await fs.readdir(directory), ['selected']);
-  });
-});
-
-test('the fixed release URL can stream an anonymous GitHub asset and produce a verified installation', async t => {
-  const directory = await privateDirectory(t), zip = await packageBytes();
-  const requests = [];
-  mockFeed(t, zip, url => {
-    requests.push(url);
-    if (url === download) return Response.redirect(cdn, 302);
-    assert.equal(url, cdn);
-    return new Response(zip);
-  });
-  const staged = await prepareConnectorRelease(version, directory);
-  assert.deepEqual(requests, [download, cdn]);
-  assert.deepEqual(JSON.parse(await fs.readFile(staged + '.proof.json', 'utf8')), { version, commit, sha256: sha(zip) });
-  assert.equal(JSON.parse(await fs.readFile(path.join(staged, 'release.json'))).version, version);
-});
-
-test('failed downloads do not leave a partially staged installation', async t => {
-  const directory = await privateDirectory(t), zip = await packageBytes();
-  let response;
-  mockFeed(t, zip, url => {
-    assert.equal(url, download);
-    return response;
-  });
-  for (const [invalid, issue] of [
-    [Response.redirect('https://example.test/package.zip', 302), 'package_invalid'],
-    [Response.redirect('http://release-assets.githubusercontent.com/fixture', 302), 'package_invalid'],
-    [new Response(null, { status: 404 }), 'package_pending'],
-    [new Response(null, { status: 403 }), 'network'],
-    [new Response(zip.subarray(1)), 'package_invalid'],
-    [new Response(Buffer.alloc(zip.length + 1)), 'package_invalid'],
-    [new Response(Buffer.alloc(zip.length)), 'package_invalid'],
-  ]) {
-    response = invalid;
-    await assert.rejects(prepareConnectorRelease(version, directory), { issue });
-    assert.deepEqual(await fs.readdir(directory), []);
+test('withdrawals, unavailable or oversized manifests and a target below its required floor fail closed',async t=>{
+  const proof=catalogFor(version);
+  for(const replacement of [{version:'1.0.0'}, {url:'https://example.invalid'}, {minSupportedVersion:'1.2.4'},
+      {version:'0.0.beta'}, {commit:'abc'}, {scripts:{}},{platforms:{}}]) {
+    assert.throws(()=>validateCatalog({...proof,...replacement}),{issue:'package_invalid'});
   }
-});
-
-test('cutover rechecks the source and rejects a withdrawn or replaced release after waiting', async t => {
-  const zip = await packageBytes(), proof = {version, commit, sha256: sha(zip)};
-  const { manifest, responses } = mockFeed(t, zip);
-  await confirmConnectorRelease(version, proof);
-  manifest.commit = 'b'.repeat(40);
-  await assert.rejects(confirmConnectorRelease(version, proof), { updateError: 'release_changed' });
-  manifest.commit = commit;
-  manifest.sha256 = 'c'.repeat(64);
-  await assert.rejects(confirmConnectorRelease(version, proof), { updateError: 'release_changed' });
-  responses['GET ' + latestManifest] = () => new Response(null, {status:410});
-  await assert.rejects(confirmConnectorRelease(version, proof), { updateError: 'release_changed' });
-});
-
-test('release checks read the tagged manifest directly and verify its live ZIP', async t => {
-  const directory = await privateDirectory(t), zip = await packageBytes();
-  const {manifest, requests, responses} = mockFeed(t, zip);
-  const staged = await prepareConnectorRelease(version, directory);
-  assert.deepEqual(requests, [
-    'GET ' + latestManifest, 'GET ' + taggedManifest, 'GET ' + cdnManifest,
-    'HEAD ' + download, 'HEAD ' + cdn, 'GET ' + download, 'GET ' + cdn,
-  ]);
-  const proof = JSON.parse(await fs.readFile(staged + '.proof.json', 'utf8'));
-  assert.deepEqual(proof, {version,commit,sha256:manifest.sha256});
-  await confirmConnectorRelease(version, proof);
-  manifest.sha256 = 'b'.repeat(64);
-  await assert.rejects(confirmConnectorRelease(version, proof), {updateError:'release_changed'});
-  manifest.sha256 = proof.sha256;
-  responses['HEAD ' + cdn] = () => new Response(null,{status:404});
-  await assert.rejects(confirmConnectorRelease(version, proof), {updateError:'release_changed'});
-  responses['GET ' + latestManifest] = () => new Response(null,{status:404});
-  await assert.rejects(confirmConnectorRelease(version, proof), {updateError:'release_changed'});
-});
-
-test('an unavailable release never falls back to another source', async t => {
-  const {requests, responses} = mockFeed(t, await packageBytes());
-  responses['GET ' + releaseFeed] = () => new Response(null,{status:404});
-  assert.deepEqual(await fetchConnectorCatalog(), {});
-  assert.deepEqual(requests.splice(0), ['GET ' + releaseFeed]);
-  for (const status of [401,403,429,500]) {
-    responses['GET ' + releaseFeed] = () => new Response(null,{status});
-    await assert.rejects(fetchConnectorCatalog());
-    assert.deepEqual(requests.splice(0), ['GET ' + releaseFeed]);
+  for(const response of [new Response(null,{status:404}),Response.redirect(releasesPage),new Response(' '.repeat(8193))]){
+    const mock=t.mock.method(globalThis,'fetch',async()=>response);
+    await assert.rejects(confirmConnectorRelease(proof));
+    assert.equal(mock.mock.callCount(),1);
+    mock.mock.restore();
   }
+  await assert.rejects(confirmConnectorRelease(proof, async()=>catalogFor('1.2.2')),{issue:'release_changed'});
 });
 
-test('direct release lookup rejects invalid tags, redirects, manifests and ZIP sizes', async t => {
-  const zip = await packageBytes();
-  const {manifest, requests, responses} = mockFeed(t, zip);
-  for (const [request, response, unexpected] of [
-    ['GET ' + latestManifest, Response.redirect(taggedManifest.replace('/aj14n/', '/other/'),302), 'GET ' + taggedManifest],
-    ['GET ' + latestManifest, Response.redirect(taggedManifest.replace('1.2.3', '1.2.3-rc.1'),302), 'GET ' + taggedManifest],
-    ['GET ' + latestManifest, Response.redirect(taggedManifest + '?extra=true',302), 'GET ' + taggedManifest],
-    ['GET ' + taggedManifest, Response.redirect('https://example.test/file',302), 'GET https://example.test/file'],
-    ['GET ' + cdnManifest, Response.json({...manifest,version:'1.2.4'}), 'HEAD ' + download],
-    ['GET ' + cdnManifest, Response.json({...manifest,sha256:'bad'}), 'HEAD ' + download],
-    ['GET ' + cdnManifest, Response.json({...manifest,commit:'main'}), 'HEAD ' + download],
-    ['GET ' + cdnManifest, Response.json({...manifest,platforms:{}}), 'HEAD ' + download],
-    ['GET ' + cdnManifest, new Response('<html>'), 'HEAD ' + download],
-    ['GET ' + cdnManifest, Response.json({...manifest,url:download}), 'HEAD ' + download],
-    ['GET ' + cdnManifest, new Response('x'.repeat(8 * 1024 + 1)), 'HEAD ' + download],
-    ['HEAD ' + cdn, new Response(null,{headers:{'content-length':String(zip.length - 1)}}), 'GET ' + download],
-  ]) {
-    const original = responses[request];
-    responses[request] = () => response;
-    await assert.rejects(confirmConnectorRelease(version, manifest), {updateError:'release_unavailable'});
-    assert.ok(!requests.splice(0).includes(unexpected));
-    responses[request] = original;
+test('invalid ZIP paths, digests, links, expanded size and insufficient space never leave a partial candidate', async t=>{
+  const directory=await scratch(t);
+  const archive=path.join(await scratch(t),'connector.zip');
+  async function unpack(zip) {
+    await fs.writeFile(archive,zip);
+    return prepareConnectorRelease(catalogFor(version,zip),directory,archive);
   }
-});
-
-test('a verified package reports a measured disk shortfall before extracting files',async t=>{
-  const directory=await privateDirectory(t), zip=await packageBytes();
-  mockFeed(t, zip);
-  t.mock.method(fs,'statfs',async()=>({bsize:4096n,bavail:0n}));
-  const input=path.join(directory,'selected');
-  await fs.writeFile(input,zip);
-  const parsed=await JSZip.loadAsync(zip);
-  let size=0;for(const entry of Object.values(parsed.files))size+=(await entry.async('nodebuffer')).length;
-  await assert.rejects(prepareLocalConnectorRelease(version,directory,input),{issue:'disk_full',missingBytes:size});
-  assert.deepEqual(await fs.readdir(directory),['selected']);
+  for (const zip of [await packageBytes({'../other':'data'}),await packageBytes({'scripts/INSTALL-DOUBAO.MJS':'other'}),
+    await packageBytes({'CON.txt':'data'}),await packageBytes({},record=>{record.files['scripts/install-doubao.mjs']='0'.repeat(64);}),
+    await packageBytes({},record=>{record.version='2.0.0';})]){
+    await assert.rejects(unpack(zip),{issue:'package_invalid'});
+  }
+  const zip=await packageBytes();
+  const central=zip.readUInt32LE(zip.length-6);
+  const expanded=zip.readUInt32LE(central+24);
+  zip.writeUInt32LE(0xffffffff,central+24);
+  await assert.rejects(unpack(zip),{issue:'package_invalid'});
+  zip.writeUInt32LE(expanded,central+24);
+  t.mock.method(fs,'statfs',async()=>({bavail:0n,bsize:1024n}));
+  await assert.rejects(unpack(zip),error=>error.issue==='disk_full'&&error.missingBytes>0);
+  assert.deepEqual(await fs.readdir(directory),[]);
 });

@@ -1,27 +1,21 @@
-<script lang="ts">
-  import { SvelteSet } from 'svelte/reactivity';
-  import DoubaoNodeLink from './DoubaoNodeLink.svelte';
-  import { figmaNodeTarget, isFigmaNodeLink } from '../../bridge/doubao-reply.js';
+<script module lang="ts">
   import { doubaoGeneratedImageLinks } from '../doubao-generated-image.js';
+  import { replyLink } from '../../bridge/doubao-reply.js';
 
+  type Layer = { fileKey: string; nodeId: string; name?: string };
   type Part =
     | { type: 'text' | 'block' | 'code'; text: string }
     | { type: 'bold'; children: Part[] }
     | { type: 'images'; hrefs: string[] }
-    | { type: 'status'; warning: boolean; text: string }
-    | { type: 'link'; text: string; href: string; target: { fileKey: string; nodeId: string } | null };
+    | { type: 'file'; path: string; label: string; raw: string }
+    | { type: 'link'; text: string; href: string; target?: Layer };
 
-  let { text, openNode, previewGeneratedImages = false, rich = false }: {
-    text: string; openNode: (fileKey: string, nodeId: string) => void; previewGeneratedImages?: boolean; rich?: boolean;
-  } = $props();
-  const failedPreviews = new SvelteSet<string>();
-
-  function tokenize(value: string, imageLinks?: Set<number>): Part[] {
+  function tokenize(value: string, linked?: Set<string>, imageLinks?: Set<number>): Part[] {
     const parts: Part[] = [];
-    const expression = /\x60{3}[^\n]*\n[\s\S]*?\x60{3}|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|<(https?:\/\/[^\s>]+)>|\*\*([^*\n]+)\*\*|\x60([^\x60\n]+)\x60|(https?:\/\/(?:www\.)?figma\.com\/[A-Za-z0-9%_~.?&=+:/;,#@-]+)/gi;
+    const expression = /\x60{3}[^\n]*\n[\s\S]*?\x60{3}|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|<(https?:\/\/[^\s>]+)>|\*\*([^*\n]+)\*\*|\x60([^\x60\n]+)\x60|(https?:\/\/(?:www\.)?figma\.com\/[A-Za-z0-9%_~.?&=+:/;,#@-]+)|\[([^\]\n]+)\]\(((?:\/(?!\/)|[A-Za-z]:[\\/])[^)\r\n]+)\)/gi;
     let start = 0;
     for (const match of value.matchAll(expression)) {
-      const [token, label, markdownHref, autolink, bold, code, bareHref] = match;
+      const [token, label, markdownHref, autolink, bold, code, bareHref, fileLabel, path] = match;
       const gap = value.slice(start, match.index);
       start = match.index + token.length;
       // Only consecutive previews share a scroller. Keep captions and prose in reading order.
@@ -35,16 +29,20 @@
       if (token.startsWith('```')) {
         parts.push({ type: 'block', text: token.replace(/^\x60{3}[^\n]*\n/, '').slice(0, -3) });
       } else if (bold) {
-        parts.push({ type: 'bold', children: tokenize(bold) });
+        parts.push({ type: 'bold', children: tokenize(bold, linked) });
       } else if (code) {
         parts.push({ type: 'code', text: code });
+      } else if (path) {
+        linked?.add(path);
+        parts.push({ type: 'file', path, label: fileLabel, raw: token });
       } else if (image) {
         parts.push({ type: 'images', hrefs: [markdownHref] });
       } else {
         const href = markdownHref || autolink || bareHref.replace(/[.,;:]+$/, '');
-        const target = figmaNodeTarget(href);
-        if (target || !bareHref && !isFigmaNodeLink(href)) {
-          parts.push({ type: 'link', text: label || href, href, target });
+        const link = replyLink(href);
+        if (link && (!bareHref || link.target)) {
+          if (link.target) linked?.add(link.target.fileKey + '/' + link.target.nodeId);
+          parts.push({ type: 'link', text: label || href, ...link });
           if (bareHref && href.length < bareHref.length) parts.push({ type: 'text', text: bareHref.slice(href.length) });
         } else {
           parts.push({ type: 'text', text: label || token });
@@ -59,20 +57,16 @@
     | { type: 'table'; headers: Part[][]; rows: Part[][][] };
 
   // Preserve fenced content and signed image URLs. Parse only the structured text the panel renders.
-  const blocks = $derived.by(() => {
+  function parseBlocks(text: string, rich: boolean, previewGeneratedImages: boolean, linked?: Set<string>): Block[] {
     const value = (text || '').trim();
-    const images = previewGeneratedImages ? doubaoGeneratedImageLinks(value) : undefined;
+    const images = previewGeneratedImages && value.includes('[Image](') ? doubaoGeneratedImageLinks(value) : undefined;
     const result: Block[] = [];
     if (!rich || value.includes('```') || images?.size) {
-      return [{ type: 'paragraph' as const, parts: tokenize(value, images) }];
+      return [{ type: 'paragraph' as const, parts: tokenize(value, linked, images) }];
     }
     const lines = value.split(/\r?\n/);
     const bullet = /^\s*[-*+]\s+/;
-    const cells = (line: string) => line.trim().slice(1, -1).split('|').map((cell): Part[] => {
-      // Only explicit status markers get a colored dot. Never infer a result from the label.
-      const marker = cell.trim().match(/^(✅|⚠️?)\s+(.+)$/u);
-      return marker ? [{ type: 'status', warning: marker[1] !== '✅', text: marker[2] }] : tokenize(cell.trim());
-    });
+    const cells = (line: string) => line.trim().slice(1, -1).split('|').map(cell => tokenize(cell.trim(), linked));
     const row = (line: string) => /^\s*\|.+\|\s*$/.test(line);
     const table = (i: number) => row(lines[i]) && /^\s*\|(?:\s*:?-{3,}:?\s*\|)+\s*$/.test(lines[i + 1]);
     let i = 0;
@@ -80,7 +74,7 @@
       if (!lines[i].trim()) { i++; continue; }
       if (bullet.test(lines[i])) {
         const rows = [];
-        while (i < lines.length && bullet.test(lines[i])) rows.push(tokenize(lines[i++].replace(bullet, '')));
+        while (i < lines.length && bullet.test(lines[i])) rows.push(tokenize(lines[i++].replace(bullet, ''), linked));
         result.push({ type: 'list', rows });
       } else if (table(i)) {
         const headers = cells(lines[i]);
@@ -91,11 +85,34 @@
       } else {
         const start = i++;
         while (i < lines.length && lines[i].trim() && !bullet.test(lines[i]) && !table(i)) i++;
-        result.push({ type: 'paragraph', parts: tokenize(lines.slice(start, i).join('\n')) });
+        result.push({ type: 'paragraph', parts: tokenize(lines.slice(start, i).join('\n'), linked) });
       }
     }
     return result;
-  });
+  }
+
+  // Only parse messages early when their inline links can replace an output card.
+  // Reuse the same tokens for rendering, including links inside tables and bold text.
+  export function parseLinkedBody(body: { text: string }[], previewGeneratedImages: boolean) {
+    const linked = new Set<string>();
+    const blocks = body.map(({ text }) => /figma\.com\//i.test(text) || text.includes('](')
+      ? parseBlocks(text, true, previewGeneratedImages, linked) : undefined);
+    return { linked, blocks };
+  }
+</script>
+
+<script lang="ts">
+  import type { Snippet } from 'svelte';
+  import { SvelteSet } from 'svelte/reactivity';
+  import DoubaoNodeLink from './DoubaoNodeLink.svelte';
+
+  let { text, parsed, openNode, previewGeneratedImages = false, rich = false, currentFile, localFile }: {
+    localFile?: Snippet<[string, string, string]>;
+    text: string; parsed?: Block[]; openNode: (fileKey: string, nodeId: string) => void; previewGeneratedImages?: boolean; rich?: boolean; currentFile?: string;
+  } = $props();
+  const failedPreviews = new SvelteSet<string>();
+
+  const blocks = $derived(parsed ?? parseBlocks(text, rich, previewGeneratedImages));
 </script>
 
 {#snippet content(tokens: Part[])}
@@ -114,10 +131,10 @@
           </span>
         {/each}
       </span>
-    {:else if part.type === 'status'}
-      <span class="vd-tag" class:is-ok={!part.warning} class:is-warn={part.warning}>{part.text}</span>
+    {:else if part.type === 'file'}
+      {#if localFile}{@render localFile(part.path, part.label, part.raw)}{:else}{part.raw}{/if}
     {:else if part.type === 'link'}
-      {#if part.target}
+      {#if part.target && (!currentFile || part.target.fileKey === currentFile)}
         <DoubaoNodeLink name={part.text} fileKey={part.target.fileKey} nodeId={part.target.nodeId} {openNode} inline />
       {:else}
         <a href={part.href} target="_blank" rel="noreferrer">{part.text}</a>
@@ -158,7 +175,6 @@
 <style>
   .text { white-space:pre-wrap; overflow-wrap:anywhere; min-width: 0; }
   table { white-space: normal; }
-  .vd-tag { white-space: normal; }
   a { font:inherit; color:var(--vd-accent); text-decoration:underline; }
   .generated-images { display:grid; grid-template-columns:minmax(0,1fr); gap:10px; }
   .generated-image { display:grid; grid-template-columns:minmax(0,1fr); gap:5px; justify-items:start; }

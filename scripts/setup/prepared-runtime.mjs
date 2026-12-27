@@ -1,124 +1,151 @@
 import fs from 'node:fs/promises';
-import { createHash } from 'node:crypto';
-import { spawn } from 'node:child_process';
-import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import JSZip from 'jszip/dist/jszip.js';
+import { fetchReleaseAsset, verifyAsset } from '../../bridge/doubao-update-proof.js';
+import { updateFailure } from '../../bridge/doubao-update-issues.js';
+import { releaseManifest } from '../../bridge/doubao-release-download.js';
+import {
+  optional,
+  platform,
+  privateDirectory,
+  sha256,
+  tar,
+  writeFile,
+  writeRecord,
+} from '../doubao-files.mjs';
 
-const hex = /^[a-f0-9]{64}$/;
-const hash = bytes => createHash('sha256').update(bytes).digest('hex');
-const invalid = () => Error('首次安装准备包不完整或校验不符。请重新获取适用本机的正式安装包。');
-const isPath = name => typeof name === 'string' && name.length <= 240
-  && name.split('/').every(part => !!part && part !== '.' && part !== '..' && /^[\w.@+-]+$/.test(part));
+const exec = promisify(execFile);
+const invalid = () => updateFailure('package_invalid');
+const executable = process.platform === 'win32' ? 'node.exe' : 'node';
 
-export const nodePath = platform => platform === 'win32' ? 'node/node.exe' : 'node/bin/node';
-
-async function metadata(source, expected, platform) {
-  const directory = path.join(source, 'prepared');
-  const entries = await fs.readFile(path.join(directory, 'runtime.json'));
-  const digest = hash(entries);
-  if (expected && digest !== expected) throw invalid();
-  const record = JSON.parse(entries);
-  const files = record?.files;
-  if (record?.schema !== 1 || record.platform !== platform
-    || record.lockSha256 !== hash(await fs.readFile(path.join(source, 'package-lock.json')))
-    || record.requirementsSha256 !== hash(await fs.readFile(path.join(source, 'scripts', 'doubao-python-requirements.txt')))
-    || !files || Array.isArray(files) || Object.keys(files).length > 6000
-    || !files[nodePath(platform.split('-')[0])] || !files['production.zip']
-    || !files['python.tar.gz'] || !Array.isArray(record.wheels) || record.wheels.length !== 2
-    || record.wheels.some(name => !/^wheels\/[\w.+-]+\.whl$/.test(name) || !files[name])
-    || Object.entries(files).some(([name, digest]) => !isPath(name) || !hex.test(digest))) throw invalid();
-  return { directory, digest, files, wheels: record.wheels };
+export async function fileMatches(file, hash) {
+  const info = await optional(fs.lstat(file));
+  return info?.isFile() && sha256(await fs.readFile(file)) === hash;
 }
 
-async function verifiedFile(directory, relative, expected) {
-  const filename = path.join(directory, relative);
-  const stat = await fs.lstat(filename);
-  if (!stat.isFile() || await fs.realpath(filename) !== filename) throw invalid();
-  const bytes = await fs.readFile(filename);
-  if (hash(bytes) !== expected) throw invalid();
-  return bytes;
+// A silent upgrade can precede the next panel release. Keep its exact
+// platform script so that a later offline repair needs no download.
+export async function cacheSetupLauncher(base, catalog, download) {
+  const entry = catalog.scripts[platform];
+  if (!entry) throw invalid();
+  const folder = await privateDirectory(path.join(base, 'launchers'));
+  const file = path.join(folder, entry.sha256 + (process.platform === 'win32' ? '.ps1' : '.sh'));
+  if (await fileMatches(file, entry.sha256)) return;
+  const bytes = download
+    ? verifyAsset(entry, await download(catalog, entry))
+    : await fetchReleaseAsset(catalog, entry);
+  await writeFile(file, bytes);
 }
 
-export async function preparedDependencies(source, expected, platform = process.platform + '-' + process.arch) {
-  if (!expected) return null;
-  if (!hex.test(expected)) throw invalid();
-  const prepared = await metadata(await fs.realpath(source), expected, platform);
-  for (const relative of ['production.zip', 'python.tar.gz', ...prepared.wheels]) {
-    await verifiedFile(prepared.directory, relative, prepared.files[relative]);
+export function runtimeDirectory(base, runtime) {
+  return path.join(base, 'runtimes', platform + '-' + runtime.sha256);
+}
+
+// Reuse is keyed only by the authenticated Node archive on this platform.
+// Never replace a binary that a committed or in-flight combination might use.
+export async function stageNode(base, catalog, { source, download, development } = {}) {
+  if (development) {
+    const nodeSha256 = sha256(await fs.readFile(process.execPath));
+    const dir = await privateDirectory(path.join(base, 'runtimes', 'dev-' + nodeSha256));
+    const node = path.join(dir, path.basename(process.execPath));
+    await fs.copyFile(process.execPath, node, fs.constants.COPYFILE_EXCL).catch(error => {
+      if (error.code !== 'EEXIST') throw error;
+    });
+    return { node, nodeSha256 };
   }
-  return {
-    productionArchive: path.join(prepared.directory, 'production.zip'),
-    pythonArchive: path.join(prepared.directory, 'python.tar.gz'),
-    wheelhouse: path.join(prepared.directory, 'wheels'),
+  const runtime = catalog.platforms[platform];
+  if (!runtime) throw invalid();
+  const destination = runtimeDirectory(base, runtime);
+  const directory = await privateDirectory(path.dirname(destination));
+  const nodeSha256 = runtime.executableSha256;
+  const cached = async dir => {
+    const node = path.join(dir, executable);
+    if (await fileMatches(node, nodeSha256)) return { node, nodeSha256 };
   };
-}
-
-export async function stagePreparedNode(source, base, platform = process.platform + '-' + process.arch) {
-  const prepared = await metadata(await fs.realpath(source), undefined, platform);
-  const relativeNode = nodePath(platform.split('-')[0]);
-  const parent = path.join(base, 'prepared-runtimes');
-  await fs.mkdir(parent, { recursive: true, mode: 0o700 });
-  const target = path.join(await fs.realpath(parent), prepared.digest);
-  const nodeFiles = Object.entries(prepared.files).filter(([name]) => name.startsWith('node/'));
-
-  // npm contains thousands of small files. Bound open handles and wait for
-  // every in-flight write before cleaning up a failed staging directory.
-  async function processFiles(directory, staging = false) {
-    for (let i = 0; i < nodeFiles.length; i += 16) {
-      const batch = await Promise.allSettled(nodeFiles.slice(i, i + 16).map(async ([name, digest]) => {
-        const bytes = await verifiedFile(staging ? prepared.directory : directory, name, digest);
-        if (!staging) return;
-        const output = path.join(directory, name);
-        await fs.mkdir(path.dirname(output), { recursive: true, mode: 0o700 });
-        await fs.writeFile(output, bytes, { flag: 'wx', mode: name === relativeNode ? 0o700 : 0o600 });
-      }));
-      const failed = batch.find(result => result.status === 'rejected');
-      if (failed) throw failed.reason;
-    }
+  const existing = await optional(fs.lstat(destination));
+  const primary = existing?.isDirectory() && await cached(destination);
+  if (primary) return primary;
+  for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !entry.name.startsWith(path.basename(destination) + '-')) continue;
+    const repaired = await cached(path.join(directory, entry.name));
+    if (repaired) return repaired;
   }
-
-  const exists = await fs.lstat(target).then(stat => {
-    if (!stat.isDirectory()) throw invalid();
-    return true;
-  }).catch(error => { if (error.code === 'ENOENT') return false; throw error; });
-  if (exists) await processFiles(target);
-  else {
-    const staged = await fs.mkdtemp(path.join(path.dirname(target), '.staging-'));
-    try {
-      await processFiles(staged, true);
-      await fs.rename(staged, target).catch(async error => {
-        if (!['EEXIST', 'ENOTEMPTY', 'EPERM'].includes(error.code)) throw error;
-        await processFiles(target);
-      });
-    } finally {
-      await fs.rm(staged, { recursive: true, force: true });
+  const stage = await fs.mkdtemp(path.join(directory, '.node-'));
+  try {
+    const archive = source || download
+      ? verifyAsset(runtime, source ? await fs.readFile(source) : await download(catalog, runtime))
+      : await fetchReleaseAsset(catalog, runtime);
+    const zip = await JSZip.loadAsync(archive);
+    if (Object.keys(zip.files).length !== 2 || !zip.file('LICENSE') || !zip.file(executable))
+      throw invalid();
+    const staged = path.join(stage, executable);
+    if (source && (await fileMatches(process.execPath, nodeSha256))) {
+      await fs.copyFile(process.execPath, staged, fs.constants.COPYFILE_EXCL);
+      if (!(await fileMatches(staged, nodeSha256))) throw invalid();
+    } else {
+      const bytes = await zip.file(executable).async('nodebuffer');
+      if (sha256(bytes) !== nodeSha256) throw invalid();
+      await fs.writeFile(staged, bytes, { flag: 'wx', mode: 0o700 });
     }
+    const license = await zip.file('LICENSE').async('nodebuffer');
+    await fs.writeFile(path.join(stage, 'LICENSE'), license, {
+      flag: 'wx',
+      mode: 0o600,
+    });
+    // A damaged runtime may still be referenced by a previous combination.
+    // Repair into a distinct directory instead of mutating that combination.
+    const target = (await optional(fs.lstat(destination)))
+      ? destination + '-' + path.basename(stage).slice(-6)
+      : destination;
+    await fs.rename(stage, target);
+    return { node: path.join(target, executable), nodeSha256, nodeLicenseSha256: sha256(license) };
+  } finally {
+    await fs.rm(stage, { recursive: true, force: true });
   }
-  return { node: path.join(target, relativeNode), digest: prepared.digest };
 }
 
-async function main(args) {
-  const source = fileURLToPath(new URL('../../', import.meta.url));
-  const base = process.env.VIZZIE_INSTALL_ROOT || (process.platform === 'darwin'
-    ? path.join(os.homedir(), 'Library', 'Application Support', 'Vizzie Deskmate')
-    : path.join(process.env.LOCALAPPDATA || os.homedir(), 'Vizzie Deskmate'));
-  if (!path.isAbsolute(base)) throw invalid();
-  const { node, digest } = await stagePreparedNode(source, base);
-  const child = spawn(node, [path.join(source, 'scripts', 'setup', 'first-install.mjs'), ...args], {
-    cwd: source, stdio: 'inherit', windowsHide: true,
-    env: {
-      ...process.env,
-      PATH: [path.dirname(node), process.env.PATH].filter(Boolean).join(path.delimiter),
-      VIZZIE_PREPARED_RUNTIME: digest,
-    },
-  });
-  process.exitCode = await new Promise((resolve, reject) => {
-    child.once('error', reject);
-    child.once('exit', code => resolve(code ?? 1));
-  });
+export async function releaseInventory(directory) {
+  return releaseManifest(await fs.readFile(path.join(directory, 'release.json')));
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  main(process.argv.slice(2)).catch(error => { console.error(error.message); process.exitCode = 1; });
+export async function prepareDependencies(directory, version) {
+  // Only the production archive is consumed here. Check it before extraction.
+  // The complete on-disk inventory is checked by selfTest before any imports.
+  const { files, proof, version: packaged } = await releaseInventory(directory);
+  const archive = path.join(directory, 'production.zip');
+  if (packaged !== version || !(await fileMatches(archive, files['production.zip']))) throw invalid();
+  if (process.platform === 'linux')
+    await exec('unzip', ['-qq', archive, '-d', directory], { timeout: 60000 });
+  else await exec(tar, ['-xf', archive, '-C', directory], { timeout: 60000, windowsHide: true });
+  await writeRecord(path.join(directory, '.prepared'), proof);
+  return proof;
+}
+
+export async function selfTest(candidate) {
+  const { node, nodeSha256, release, version, manifestHash } = candidate;
+  if (!(await fileMatches(node, nodeSha256))) throw invalid();
+  const inventory = await releaseInventory(release);
+  if (inventory.version !== version || (manifestHash && inventory.proof.manifestHash !== manifestHash))
+    throw invalid();
+  for (const [file, digest] of Object.entries(inventory.files)) {
+    if (!(await fileMatches(path.join(release, file), digest))) throw invalid();
+  }
+  // Only import the service and its actual graph. No port, account or data access.
+  const { stdout } = await exec(
+    node,
+    [
+      '--input-type=module',
+      '-e',
+      "import './bridge/doubao-server.js';import {VERSION} from './bridge/doubao-version.js';process.stdout.write(VERSION)",
+    ],
+    {
+      cwd: release,
+      timeout: 15000,
+      windowsHide: true,
+      env: { ...process.env, NODE_OPTIONS: '', NODE_PATH: '' },
+    }
+  );
+  if (stdout !== version) throw invalid();
 }

@@ -1,12 +1,14 @@
 <script lang="ts">
-  import { CONNECTOR_PORT } from '../doubao-plugin-config.js';
+  import IconButton from './IconButton.svelte';
+  import { fetchReplyAsset, fileExtension } from './reply-assets.js';
   import { icon } from '../v7-icons.js';
 
-  let { file, chatId, requestId, token, exported = false }: {
-    file: { id: string; name: string }; chatId: string; requestId: string; token: string; exported?: boolean;
+  let { file, chatId, requestId, token, exported = false, label }: {
+    label?: string;
+    file: { id: string; name: string; fallback?: string }; chatId: string; requestId: string; token: string; exported?: boolean;
   } = $props();
 
-  const extension = $derived(file.name.includes('.') ? file.name.split('.').at(-1)?.toUpperCase().slice(0, 4) : 'FILE');
+  const extension = $derived(fileExtension(file.name));
   let saving = $state(false), error = $state('');
 
   async function save() {
@@ -15,9 +17,7 @@
     error = '';
     try {
       const route = exported ? `assets/${file.id}` : `files/${requestId}/${file.id}`;
-      const response = await fetch(`http://localhost:${CONNECTOR_PORT}/chats/${chatId}/${route}`, {
-        headers: { Authorization: 'Bearer ' + token },
-      });
+      const response = await fetchReplyAsset(chatId, token, route, file.fallback);
       if (response.status === 404) {
         error = '文件无法下载，可能已更改或被移除。';
         return;
@@ -39,14 +39,22 @@
   }
 </script>
 
-<div class="vd-msg-att-cell">
-  <span class="vd-msg-att-badge" data-kind={extension}>{extension}</span>
-  <span class="vd-msg-att-meta">
-    <span class="vd-msg-att-name" title={file.name}>{file.name}</span>
-  </span>
-  <button class="vd-icon-btn is-small" type="button" disabled={saving} onclick={save}
-    title={saving ? '正在下载…' : '下载文件'} aria-label={'下载 ' + file.name}>
-    {@html icon('download')}
+{#if label}
+  <button class="inline" type="button" disabled={saving} onclick={save} title={'下载 ' + file.name}>
+    {label}{@html icon('download', 12)}
   </button>
-</div>
-{#if error}<div class="vd-copy-error" role="alert">{error}</div>{/if}
+{:else}
+  <div class="vd-msg-att-cell">
+    <span class="vd-msg-att-badge" data-kind={extension}>{extension}</span>
+    <span class="vd-msg-att-meta">
+      <span class="vd-msg-att-name" title={file.name}>{file.name}</span>
+    </span>
+    <IconButton small icon="download" disabled={saving} onclick={save}
+      title={saving ? '正在下载…' : '下载文件'} label={'下载 ' + file.name} />
+  </div>
+{/if}
+{#if error}<span class="vd-copy-error" role="alert">{error}</span>{/if}
+
+<style>
+  .inline { color: var(--vd-accent); font: inherit; text-decoration: underline; overflow-wrap: anywhere; }
+</style>
