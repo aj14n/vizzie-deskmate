@@ -31,7 +31,7 @@
 
   type View = 'chat' | 'skills' | 'settings';
   type Popover = 'selection' | 'run' | 'skills';
-  type Session = { events: any[]; pending: Map<number, any>; state: string; cursor: number; before?: number; permissionMode?: string; restarting?: boolean; draft: Draft };
+  type Session = { scope?: string; events: any[]; pending: Map<number, any>; state: string; cursor: number; before?: number; permissionMode?: string; restarting?: boolean; draft: Draft };
   type Attachment = { id: string; name: string; mimeType: string; bytes: number; data: string };
   type Target = { fileKey: string; pageId: string };
   type Input = {
@@ -56,7 +56,7 @@
     cancelling: '正在停止', finishing: '处理中', failed: '处理失败', interrupted: '连接中断',
     cancelled: '已停止',
   };
-  const effortLabels: Record<string, string> = { minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高' };
+  const effortLabels: Record<string, string> = { none: '无', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高' };
   const layerLabels: Record<string, string> = {
     FRAME: '画框', COMPONENT: '组件', COMPONENT_SET: '组件集', INSTANCE: '实例', GROUP: '编组',
     TEXT: '文字', RECTANGLE: '矩形', ELLIPSE: '椭圆', VECTOR: '矢量', SECTION: '分区',
@@ -70,7 +70,13 @@
   let chatId = $state('');
   let setupCanvas = $state<HTMLCanvasElement>();
   let view = $state<View>('chat'), popover = $state<Popover | null>(null);
-  let capabilities = $state<any>(null);
+  let directory = $state<any>(null);
+  let agent = $state('doubao');
+  let preferred: { agent:string; model:string } | undefined, recent = '';
+  const doubao = $derived(directory?.agent === 'codex' ? undefined : directory);
+  const codex = $derived(directory?.agent === 'codex' ? directory : directory?.codex);
+  const capabilities = $derived(agent === 'codex' ? codex : doubao);
+  const models = $derived(chatId ? capabilities?.models || [] : [...(doubao?.models || []), ...(codex?.models || [])]);
   const history = new SvelteMap<string, any>();
   const chats = $derived(Array.from(history.values()));
   type ReplyFile = { id: string; name: string; bytes: number; reference: number };
@@ -127,7 +133,11 @@
   const pending = $derived(!connected || upgradeRequired);
   const gate = $derived(['setup', 'migrating', 'updating', 'changed', 'login'].includes(service.stage));
   const action = $derived(connectionAction(service));
-  const masked = $derived(service.stage === 'authorize' || service.hidden && !!accountScope);
+  // Losing one login hides its transcript and draft. Navigation still belongs
+  // to the paired panel, so the user can open another account's chats.
+  const accountsHidden = $derived(service.stage === 'authorize' || service.hidden && !!directory);
+  const unavailable = $derived(!!directory && (!accountScope || !!session?.scope && session.scope !== accountScope));
+  const masked = $derived(accountsHidden || unavailable);
   $effect(() => {
     if (!masked && !gate) return;
     drawer = false;
@@ -141,7 +151,7 @@
       sessions[''] = blankSession();
     }
   });
-  const brand = $derived(view !== 'chat' || gate || masked);
+  const brand = $derived(view !== 'chat' || gate || accountsHidden);
   const selectedModel = $derived(capabilities?.models?.find((m: any) => m.id === model));
   const skillCatalog = $derived(accountScope && capabilities?.accountSkillProtocol === 2 && Array.isArray(capabilities.skills)
     ? panelSkills(capabilities.skills) : []);
@@ -288,7 +298,10 @@
   }
 
   function validate(next: any) {
-    if (next.accountScope && accountScope && accountScope !== next.accountScope) {
+    const nextDoubao = next.agent === 'codex' ? undefined : next;
+    const nextCodex = next.agent === 'codex' ? next : next.codex;
+    if ((doubao && nextDoubao && nextDoubao.accountScope !== doubao.accountScope) ||
+        (codex && nextCodex && codex.accountScope !== nextCodex.accountScope)) {
       handleAccountIssue({ issue: 'account_changed' });
       return false;
     }
@@ -301,7 +314,10 @@
       service.stage = 'incompatible';
       return false;
     }
-    capabilities = next;
+    const changed = !directory || !!doubao !== !!nextDoubao || !!codex !== !!nextCodex;
+    directory = next;
+    if (changed && !chatId && (!session.scope || !hasInput(draft))) homeModel();
+    if (changed && socket) connectEvents();
     return true;
   }
 
@@ -354,8 +370,11 @@
   }
 
   function applyHistory(rows: any[]) {
-    const migrated = migrateSkillFavorites(favorites, skillCatalog, accountScope, capabilities?.previousAccountScope, rows);
-    if (migrated !== favorites) saveFavorites(migrated, true);
+    if (doubao?.accountSkillProtocol === 2 && Array.isArray(doubao.skills)) {
+      const migrated = migrateSkillFavorites(favorites, panelSkills(doubao.skills), doubao.accountScope,
+        doubao.previousAccountScope, rows.filter(row => row.agent !== 'codex'));
+      if (migrated !== favorites) saveFavorites(migrated, true);
+    }
     replaceHistory(history, rows, oldSummaries);
     oldSummaries.clear();
     const listed = history.get(chatId);
@@ -444,15 +463,11 @@
       chatId = id;
       releaseIdleSessions(sessions, id);
       lastScrollTop = 0;
+      agent = chat.agent || 'doubao';
+      opened.scope = accountScope;
       if (needsRecovery(opened, chat.seq, history.get(id)?.seq)) synchronizeEvents();
-      const availableModel = capabilities.models.find((item: any) => item.id === chat.model);
-      if (availableModel) {
-        changeModel(availableModel.id);
-        if (availableModel.efforts?.includes(chat.effort)) effort = chat.effort;
-      } else {
-        model = capabilities.preferred?.model || '';
-        effort = capabilities.preferred?.effort || '';
-      }
+      useModel(chat.model, chat.effort);
+      rememberChat(id);
     } catch (e) {
       if (openingChat === opening && !handleAccountIssue(e)) fail(e);
       return;
@@ -514,18 +529,22 @@
     }
     chatId = reserved;
     releaseIdleSessions(sessions, reserved);
-    model = capabilities?.preferred?.model || '';
-    effort = capabilities?.preferred?.effort || '';
+    homeModel();
+    rememberChat(reserved);
     if (reserved && connected) synchronizeEvents();
     await showView('chat', false);
     promptInput?.focus();
+  }
+
+  function hasAccount(scope?: string) {
+    return !!scope && (scope === doubao?.accountScope || scope === codex?.accountScope);
   }
 
   // A reservation is only provisional until there is any evidence of a turn.
   // Its original draft stays accessible even if the connector cannot answer.
   function pendingFirst(id: string) {
     const chat = sessions[id], attempt = unconfirmed(chat?.draft);
-    if (!id || !attempt?.firstScope || attempt.firstScope !== accountScope || chat.cursor || chat.pending.size ||
+    if (!id || !hasAccount(attempt?.firstScope) || chat.cursor || chat.pending.size ||
         history.get(id)?.seq) return;
     return attempt;
   }
@@ -555,7 +574,7 @@
   function synchronizeEvents() {
     stopSynchronization();
     const id = chatId;
-    if (!id) return;
+    if (!id || unavailable) return;
     // The run owns both the current read and any delayed retry. Navigation
     // and socket teardown cancel them together, including a late response.
     const run = syncRun = new AbortController();
@@ -598,7 +617,9 @@
     const isCurrent = connectionGuard();
     // A half-open socket may never receive either ready or a close event.
     const handshake = setTimeout(lost, 8000);
-    ws.onopen = () => { if (isCurrent()) ws.send(JSON.stringify({ type: 'hello', token: pairing, panelId: nativeInitId })); };
+    ws.onopen = () => { if (isCurrent()) ws.send(JSON.stringify({
+      type:'hello', token:pairing, panelId:nativeInitId, codexScope:codex?.accountScope,
+    })); };
     ws.onmessage = async ({ data }) => {
       try {
         if (!isCurrent()) return;
@@ -614,6 +635,11 @@
           socketReady = true;
           synchronizeEvents();
           if (Array.isArray(message.chats)) applyHistory(message.chats);
+          // Restore once, only after the current accounts have listed the ID.
+          if (recent && history.has(recent) && !chatId && !hasInput(draft)) {
+            void selectChat(recent);
+            recent = '';
+          }
         } else if (!connected) {
           return;
         } else if (message.type === 'event') {
@@ -621,6 +647,7 @@
           if (event.kind === 'finished') releasePage(id, event.requestId);
           const row = summary?.id === id && summary.seq === event.seq ? summary : undefined;
           if (row) setSummary(history, row, oldSummaries);
+          if (event.kind === 'user' && id === chatId) rememberChat(id);
           const entry = sessions[id];
           if (entry && (entry.restarting || event.seq > entry.cursor)) {
             rememberEvents(sessions, history, id, [event], row);
@@ -652,7 +679,7 @@
   // Protect every in-memory draft, without disclosing its contents or sending
   // a frame on every keystroke. The home editor has no connector ID.
   const activeViews = $derived(JSON.stringify({
-    type: 'chat_view', chatId, draftChatIds: Object.keys(sessions).filter(id =>
+    type: 'chat_view', chatId, ...(agent === 'codex' && { agent }), draftChatIds: Object.keys(sessions).filter(id =>
       !!id && id !== chatId && (hasInput(sessions[id].draft) || !!sessions[id].draft.delivery)),
   }));
   $effect(() => {
@@ -687,7 +714,8 @@
     // Existing chats use the connector's latest mode. A different panel may
     // have changed it just before this one receives the corresponding start.
     const permissionChoice = owner.permissionChoice;
-    const choice = { model, effort,
+    const native = agent === 'codex';
+    const choice = { model, effort, ...(native && { agent }),
       permissionMode: !targetId || permissionChoice ? permissionMode : undefined,
       expectedSkillAccount: selectedSkill ? accountScope : undefined,
       expectedSkillKey: selectedSkill ? selectedSkill.key : undefined };
@@ -711,7 +739,7 @@
       if (detached && !capabilities?.detachedSelection) throw Error('连接已变化，请重新选择本条消息的选区。');
       const sameAttempt = previous && matchesDraft(owner, previous);
       const requestId = sameAttempt ? previous.requestId : snapshotId;
-      const capture = snapshot(remainingInputBytes(input.attachments), snapshotId, capturing, detached);
+      const capture = snapshot(remainingInputBytes(input.attachments), snapshotId, capturing, detached, native);
       if (previous) {
         // Capture on click. Only a confirmed miss needs the preview or its error.
         void capture.catch(() => {});
@@ -722,7 +750,7 @@
           selectionFailed = true;
           throw e;
         }),
-        targetId ? undefined : api('/chats', {}),
+        targetId ? undefined : api('/chats', native ? { agent, accountScope } : {}),
       ]);
       if (owner.sending !== snapshotId) return;
       if (!readyToSend || !current() || !ownsDraft()) {
@@ -744,7 +772,7 @@
         sessions[''] = blankSession();
         chatId = targetId;
       }
-      if (!capturing) sendNative({type:'bind-page', chatId:targetId, requestId, snapshotId});
+      if (!native && !capturing) sendNative({type:'bind-page', chatId:targetId, requestId, snapshotId});
       capturing = undefined;
       beginDelivery(owner, { ...input, requestId, fileKey, detached, permissionChoice, firstScope });
       if (chatId === targetId) void scrollToLatest();
@@ -776,6 +804,7 @@
       // The connector broadcasts the user event with the chat summary before
       // acknowledging the POST. Only fetch a list if the stream fell behind.
       const active = unconfirmed(owner);
+      if (chatId === targetId && active?.firstScope) rememberChat(targetId);
       if (active?.requestId === requestId) delete active.firstScope;
       else if (history.has(targetId)) return;
       try { await refreshHistory(); }
@@ -852,17 +881,46 @@
     await api('/chats/' + chatId + '/answer', { id, action, content });
   }
 
-  function changeModel(value: string) {
-    const next = capabilities?.models?.find((m: any) => m.id === value) || capabilities?.models?.[0];
+  function rememberChat(id: string) {
+    recent = '';
+    sendNative({ type:'save-recent', chatId:id });
+  }
+
+  function useModel(value?: string, depth?: string) {
+    const list = capabilities?.models || [];
+    const next = list.find((m: any) => m.id === value) ||
+      list.find((m: any) => m.id === capabilities?.preferred?.model) || list[0];
     model = next?.id || '';
-    const efforts = next?.efforts || [];
-    if (!efforts.includes(effort)) effort = efforts.includes('medium') ? 'medium'
-      : efforts.includes(next?.default_effort) ? next.default_effort : efforts[0] || '';
+    const levels = next?.efforts || [];
+    const fallback = agent === 'doubao' && levels.includes('medium') ? 'medium' : next?.default_effort;
+    effort = levels.includes(depth) ? depth : levels.includes(fallback) ? fallback : levels[0] || '';
+  }
+
+  function homeModel() {
+    if (session.scope && (chatId || hasInput(draft))) {
+      agent = session.scope === codex?.accountScope ? 'codex' : 'doubao';
+    } else {
+      agent = !doubao || (preferred?.agent === 'codex' && codex) ? 'codex' : 'doubao';
+      session.scope = accountScope;
+    }
+    if (preferred?.agent === agent) useModel(preferred.model);
+    else useModel(undefined, capabilities?.preferred?.effort);
+  }
+
+  function changeModel(value: string, connection: string) {
+    if (sending || chatId && agent !== connection) return;
+    const previous = agent;
+    agent = connection;
+    session.scope = accountScope;
+    useModel(value, previous === agent ? effort : undefined);
+    recent = '';
+    preferred = { agent, model };
+    sendNative({ type:'save-model', ...preferred });
   }
 
   $effect(() => {
-    if (connected && capabilities && (!selectedModel || !(selectedModel.efforts || []).includes(effort))) {
-      changeModel(selectedModel?.id || capabilities.preferred?.model);
+    if (connected && capabilities && (!selectedModel || selectedModel.efforts?.length && !selectedModel.efforts.includes(effort))) {
+      useModel(model);
     }
   });
 
@@ -906,6 +964,8 @@
   function native(m: any) {
     if (m.type === 'init') {
       selection = m.selection;
+      preferred = m.model;
+      recent = m.recent || '';
       const names = Array.isArray(m.favorites) ? m.favorites : [];
       const pending = bindLegacyFavorites(names, m.config.token && m.config.chatId);
       if (pending !== names) saveFavorites(pending, true);
@@ -1048,7 +1108,7 @@
       local: item, reserved, title: item.draft.prompt.trim().slice(0, 36) || item.draft.skill ||
         item.draft.attachments[0]?.name || unconfirmed(item.draft)?.prompt?.slice(0, 36) || '新对话',
     });
-    const drafts = local.filter(item => hasInput(item.draft)).map(item => row(item));
+    const drafts = local.filter(item => hasInput(item.draft) && hasAccount(item.scope)).map(item => row(item));
     for (const id of Object.keys(sessions)) {
       if (id !== chatId && pendingFirst(id)) drafts.push(row(sessions[id], id));
     }
@@ -1292,7 +1352,7 @@
           <DoubaoSkillList bind:this={picker} {skills} selectedKey={draft?.skillKey || ''} {favoriteKeys} {favorite} {choose} {query} compact bind:otherExpanded />
         </div>
       {:else if popover === 'run'}
-        <DoubaoRun models={capabilities?.models || []} selected={selectedModel} {changeModel} bind:effort {effortLabels}
+        <DoubaoRun {models} selected={selectedModel} {changeModel} bind:effort {effortLabels}
           permissions={capabilities?.permissionOptions} {permissionModes} {permissionMode} {changePermissionMode} {refresh} close={() => { popover=null; promptInput?.focus(); }} />
       {:else if popover === 'selection'}
         <div id="selection-popover" class="vd-popover">
@@ -1363,7 +1423,7 @@
   {#key notice}
     <div id="vd-toast" class="vd-toast" class:vd-hidden={!notice} role="status" aria-atomic="true"><span>{notice?.text}</span></div>
   {/key}
-  {#if !masked && !gate}
+  {#if !accountsHidden && !gate}
   {#if drawer}<button type="button" id="history-scrim" class="vd-drawer-scrim" aria-label="收起历史对话" tabindex="-1" onclick={closeDrawer}></button>{/if}
   <aside id="history-drawer" class="vd-history-drawer" aria-label="历史对话" aria-hidden={!drawer} inert={!drawer}
     class:is-open={drawer} class:is-entering={drawer}>

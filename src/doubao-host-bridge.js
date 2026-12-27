@@ -49,8 +49,8 @@ export function createHostBridge(receive) {
     return request({ type: 'read-pairing', requestId: makeId() }, 'pairing', signal);
   }
 
-  async function snapshot(previewBudget = MAX_INPUT_BYTES, requestId = makeId(), chatId, detached = false) {
-    const result = await request({ type: 'snapshot', requestId, previewBudget, chatId, detached }, 'snapshot');
+  async function snapshot(previewBudget = MAX_INPUT_BYTES, requestId = makeId(), chatId, detached = false, linksOnly = false) {
+    const result = await request({ type: 'snapshot', requestId, previewBudget, chatId, detached, ...(linksOnly && { linksOnly }) }, 'snapshot');
     if (!result) throw Error('未能读取 Figma 选区，消息未发送。请回到画布后再发送。');
     return result.selection;
   }

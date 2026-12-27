@@ -7,6 +7,7 @@ import { randomBytes, timingSafeEqual, randomUUID, createHash } from 'node:crypt
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { localPairing } from './doubao-pairing.js';
+import { codexConnection } from './codex.js';
 import { panelLogin } from './doubao-login.js';
 import { DoubaoACP, discoverModels, defaultModel } from './doubao-acp.js';
 import { historyRecovery } from './doubao-history.js';
@@ -152,7 +153,7 @@ export async function createDoubaoBridge(options) {
   }
 }
 
-async function initializeBridge(server, { root, retryStartup = false, binary='doubao', port=4322, acpFactory=options=>new DoubaoACP(options), models, identity, discoverSkills=discoverAccountSkills, prewarm=true, prewarmTtlMs=60000, historyDelays,
+async function initializeBridge(server, { root, codexBinary, retryStartup = false, binary='doubao', port=4322, acpFactory=options=>new DoubaoACP(options), models, identity, discoverSkills=discoverAccountSkills, prewarm=true, prewarmTtlMs=60000, historyDelays,
   createUpdater = connectorUpdater, acpIdleMs = 60000, promptIdleTimeoutMs = 5 * 60_000, toolIdleTimeoutMs = 15 * 60_000, cancelGraceMs = 8_000, canvasReconnectMs = 8_000, heartbeatMs = 20_000 }={}) {
   for (const timeout of [acpIdleMs, promptIdleTimeoutMs, toolIdleTimeoutMs, cancelGraceMs, canvasReconnectMs, heartbeatMs]) {
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2 ** 31 - 1) throw Error('豆包任务的等待时间配置无效。');
@@ -164,6 +165,11 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
   // Restored chats are either idle or interrupted. Only this process can
   // own a running turn, from acceptance until all its resources have drained.
   const turns = new Map();
+  const peers = new Set();
+  const codex = codexBinary && codexConnection({
+    root, binary:codexBinary, turns, publish, ask, activity:taskActivity, promptIdleTimeoutMs, toolIdleTimeoutMs, cancelGraceMs,
+    disconnected:() => { for (const peer of peers) if (peer.codexScope) peer.close(); },
+  });
   const hasActiveChats = () => turns.size > 0;
   // Permission choices survive idle release. A new ACP connection is only
   // ready after it has supplied a native discovery session.
@@ -179,7 +185,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
     root,port,canAutoUpdate:()=>port !== 4332 && !closing,
     hasActiveChats,
     releaseIdle:()=>!starting && releaseIdle(),
-    cliRequired:()=>startupIssue === 'doubao_upgrade',
+    cliRequired:()=>startupIssue === 'doubao_upgrade' && !codex?.connected,
   });
   const maintaining = () => lease?.expiresAt > Date.now();
   const available = () => !closing && !maintaining();
@@ -216,7 +222,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
   // Login and the network may come up long after the OS starts the service.
   // Keep the authenticated status endpoint alive without serving account data.
   async function prepareCLI(run) {
-    for (let attempt = 0; ; attempt++) {
+    for (let attempt = 0; !closing; attempt++) {
       try {
         const ready = canDiscover() && await run(attempt);
         if (ready) return ready;
@@ -228,6 +234,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
         if (issue === 'doubao_upgrade' && startupIssue !== issue) void updater.check().catch(()=>{});
         startupIssue = issue;
       }
+      if (closing) return;
       await new Promise(resolve => {
         const timer = setTimeout(resolve, Math.min(2000 * 2 ** attempt, 30000));
         wakeStartup = () => { clearTimeout(timer); resolve(); };
@@ -235,16 +242,32 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
       wakeStartup = undefined;
     }
   }
-  const {userId, catalog, preferred} = await prepareCLI(async () => {
-    const userId = identity || await account(binary,true);
-    if (!canDiscover()) return;
-    const catalog = models || await discoverModels(binary);
-    return {userId, catalog, preferred: defaultModel(catalog)};
-  });
-  const store=new DoubaoStore(path.join(root,'chats'),userId);
-  discardPreparation(store);
+  let userId, catalog, preferred, store, cwd, mcpRoot, timingFile, canvas;
+  async function startDoubao() {
+    const ready = await prepareCLI(async () => {
+      const userId = identity || await account(binary,true);
+      if (!canDiscover()) return;
+      const catalog = models || await discoverModels(binary);
+      return {userId, catalog, preferred: defaultModel(catalog)};
+    });
+    if (!ready || closing) return;
+    ({userId, catalog, preferred} = ready);
+    store = new DoubaoStore(path.join(root,'chats'),userId);
+    discardPreparation(store);
+    timingFile=path.join(store.root,'canvas-timing.ndjson');
+    cwd=path.join(store.root,'workspace');fs.mkdirSync(cwd,{recursive:true,mode:0o700});
+    mcpRoot=path.resolve(store.root,'mcp');
+    canvas = createCanvasBroker({
+      store, userId, peers, turns, turnActive, publish, ask,
+      trace, alias, canvasReconnectMs, isClosing: () => closing,
+    });
+    await prepareCLI(refreshDiscovery);
+    starting = false;
+    scheduleIdle();
+    // A Codex-only panel can now discover the default Doubao connection.
+    for (const peer of peers) if (peer.authenticated) peer.close();
+  }
   // Timing records contain only local, session-scoped aliases and fixed labels.
-  const timingFile=path.join(store.root,'canvas-timing.ndjson');
   const salt=randomBytes(16);
   const alias=id=>id?createHash('sha256').update(salt).update(String(id)).digest('hex').slice(0,12):undefined;
   function trace(stage,requestId,details={}) {
@@ -253,23 +276,20 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
       fs.appendFileSync(timingFile,JSON.stringify({at:Date.now(),stage,turn:alias(requestId),...details})+'\n',{mode:0o600});
     } catch { /* Diagnostics must not prevent a canvas operation. */ }
   }
-  const cwd=path.join(store.root,'workspace');fs.mkdirSync(cwd,{recursive:true,mode:0o700});
-  const mcpRoot=path.resolve(store.root,'mcp');
-  const peers = new Set();
   let accountIssue, accountCheck, accountRevision=0;
+  const owner = chat => chat.agent === 'codex' ? codex : store;
   function broadcast(chat,event) {
-    if (!event || !peers.size || accountIssue) return event;
+    if (!event || !peers.size || (chat.agent !== 'codex' && accountIssue)) return event;
     // An open panel can see a background chat's terminal event without having its earlier events.
     const changesStatus = ['user','started','permission','question','permission_resolved','question_resolved','state','finished','native_history','history_checked'].includes(event.kind) || (event.kind === 'canvas_finished' && event.data.reconciled === true);
-    const packet = JSON.stringify({type:'event',chatId:chat.id,event,...(changesStatus ? {summary:store.summary(chat)} : {})});
-    for (const peer of peers) if (peer.authenticated && peer.readyState===1) peer.send(packet);
+    const packet = JSON.stringify({type:'event',chatId:chat.id,event,...(changesStatus ? {summary:owner(chat).summary(chat)} : {})});
+    for (const peer of peers) if (peer.authenticated && peer.readyState===1 &&
+      (chat.agent !== 'codex' || peer.codexScope && peer.codexScope === codex.scope)) peer.send(packet);
     return event;
   }
-  const publish = (chat, kind, data, requestId) => broadcast(chat, store.event(chat, kind, data, requestId));
-  const canvas = createCanvasBroker({
-    store, userId, peers, turns, turnActive, publish, ask,
-    trace, alias, canvasReconnectMs, isClosing: () => closing,
-  });
+  function publish(chat, kind, data, requestId) {
+    return broadcast(chat, owner(chat).event(chat, kind, data, requestId));
+  }
   const history = historyRecovery({
     delays: historyDelays,
     idle: chat => connected() && canDiscover() &&
@@ -284,7 +304,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
       : publish(chat, checked ? 'history_checked' : 'native_history', data || {}, requestId),
   });
   function releaseCached(current, keep) {
-    store.releaseCached(chat => chat === current || turns.has(chat.id) ||
+    store?.releaseCached(chat => chat === current || turns.has(chat.id) ||
       standby?.chat === chat || history.reading(chat), keep);
   }
   function ask(turn, kind, data, respond, write = false) {
@@ -322,6 +342,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
   // Pause the inactivity deadline during permission and question prompts.
   function refreshPromptTimeout(turn) {
     if (!turn) return;
+    if (turn.chat.agent === 'codex') return codex.watch(turn);
     clearTimeout(turn.idleTimer);
     if (!turn.prompted || turn.chat.state !== 'running') return;
     const toolRunning=turn.runningTools.size>0;
@@ -342,6 +363,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
     }, waiting ? Math.min(idle,8_000) : idle);
   }
   function stopTurn(turn) {
+    if (turn.chat.agent === 'codex') return codex.stop(turn);
     const { chat } = turn;
     if (chat.state === 'cancelling' || chat.state === 'finishing') return;
     chat.state = 'cancelling';
@@ -500,7 +522,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
   const openPanels = () => [...peers].filter(peer => peer.authenticated).length;
   function scheduleIdle() {
     clearTimeout(idleTimer);
-    if (closing || starting || openPanels() || hasActiveChats()) return;
+    if (closing || openPanels() || hasActiveChats()) return;
     idleTimer = setTimeout(() => {
       if (!openPanels()) void releaseIdle();
     },acpIdleMs);
@@ -517,6 +539,8 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
   async function releaseIdle() {
     if (hasActiveChats() || closing) return;
     clearTimeout(idleTimer);
+    codex?.close();
+    if (starting) return;
     await Promise.allSettled([history.close(), invalidatePrewarm(), closeDiscovery()]);
     if (!openPanels() && !hasActiveChats()) releaseCached(null, 0);
   }
@@ -581,8 +605,20 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
       if (discovery === next && !next.sessionId) await closeDiscovery();
     }
   }
-  await prepareCLI(refreshDiscovery);
   async function capabilities(refresh = false) {
+    const native = canDiscover() && codex ? codex.capabilities(refresh).catch(() => null) : null;
+    let doubao, error;
+    try {
+      if (!starting) doubao = await doubaoCapabilities(refresh);
+    } catch (e) { error = e; }
+    const other = await native;
+    if (doubao?.connected && other) return { ...doubao, codex:other };
+    if (other) return { ...other, version:VERSION, canvas:{ protocol:CANVAS_PROTOCOL } };
+    if (error) throw error;
+    if (starting) throw accountError(startupIssue || 'doubao_starting');
+    return doubao;
+  }
+  async function doubaoCapabilities(refresh) {
     if (!connected() || refresh) await recoverDiscovery(refresh);
     await checkAccount();
     const revision = accountRevision;
@@ -801,18 +837,33 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
       const notice = JSON.stringify({type:'account_issue',issue});
       for (const peer of peers) {
         if (!peer.authenticated || peer.readyState !== 1) continue;
-        peer.send(notice);
-        if (issue === 'account_changed') peer.close();
+        if (peer.codexScope) peer.close();
+        else {
+          peer.send(notice);
+          if (issue === 'account_changed') peer.close();
+        }
       }
       if (issue === 'account_changed') {
         clearAccountSkillCache();
-        for (const turn of turns.values()) stopTurn(turn);
+        for (const turn of turns.values()) if (turn.chat.agent !== 'codex') stopTurn(turn);
       }
     }
     throw accountError(issue);
   }
+  async function listChats(codexScope = codex?.scope) {
+    const includeCodex = codexScope && codexScope === codex.scope;
+    if (includeCodex) await codex.check();
+    if (!starting) {
+      try { await checkAccount(); }
+      catch (e) { if (!includeCodex) throw e; }
+    } else if (!includeCodex) throw accountError(startupIssue || 'doubao_starting');
+    const rows = !starting && !accountIssue ? store.list() : [];
+    if (includeCodex && codex.scope === codexScope) rows.push(...codex.list());
+    return rows;
+  }
   function accountError(issue) {
-    const message = issue === 'account_changed' ? '豆包账号已切换。请切回原账号。'
+    const message = issue === 'doubao_starting' ? '正在连接豆包工作。'
+      : issue === 'account_changed' ? '豆包账号已切换。请切回原账号。'
       : issue === 'login_required' ? '请登录豆包工作。' : '暂时无法确认豆包账号。';
     return Object.assign(Error(message),{accountIssue:issue});
   }
@@ -820,6 +871,9 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
   // the live turn. Losing the HTTP acknowledgement cannot cancel a durable send.
   function acceptTurn(chat, body, send) {
     if (!acceptingTurns()) return send(503, { error:'连接程序正在维护，请稍后重试。' });
+    const isCodex = chat.agent === 'codex';
+    if ((body.agent || 'doubao') !== (chat.agent || 'doubao'))
+      return send(409, { error:'当前模型不属于这段对话。' });
     const selection = validateTurn(body);
     const { requestId, prompt, retryOf, skill, skillOffset, expectedSkillAccount, expectedSkillKey } = body;
     // Keep field order stable for messages accepted before an upgrade.
@@ -845,7 +899,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
     if (turns.has(chat.id)) return send(409, { error:'上一条任务还在进行，结束后即可发送。' });
     if (turns.size >= 4) return send(429, { error:'已有 4 个任务在运行，等一个结束后再发送。' });
 
-    const files = prepareInputs(chat, body);
+    const files = prepareInputs(chat, isCodex ? { ...body, selection:{ nodes:[] } } : body);
     const { nodes, ...target } = selection;
     const attachments = files.filter(file => file.nodeId === undefined)
       .map(({ id, name, mimeType, bytes }) => ({ id, name, mimeType, bytes:bytes.length, unsaved:true }));
@@ -860,23 +914,25 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
     const title = prompt.trim() || (skill && '/' + skill) || short(body.attachments?.[0]?.name, 36).trim() || '附件';
     let accepted;
     try {
-      accepted = store.accept(chat, requestId, fingerprint, header, title.slice(0, 36));
+      accepted = owner(chat).accept(chat, requestId, fingerprint, header, title.slice(0, 36));
     } catch {
       return send(507, { error:'消息未发送，无法保存对话。请检查本机存储空间和权限。' });
     }
-    if (standby?.chat === chat && !chat.sessionId) discardPreparation(store, chat.id);
-    focusChat(chat.id);
+    if (!isCodex) {
+      if (standby?.chat === chat && !chat.sessionId) discardPreparation(store, chat.id);
+      focusChat(chat.id);
+    }
     const turn = {
       chat, requestId, prewarmEpoch, selection, prompt, panelId:panelId(body.panelId),
       pending:new Map(), runningTools:new Map(), received:new Set(),
     };
-    trace('turn', requestId, { page:alias(canvasTargetKey(selection)) });
+    if (!isCodex) trace('turn', requestId, { page:alias(canvasTargetKey(selection)) });
     turns.set(chat.id, turn);
     taskActivity();
     broadcast(chat, accepted);
     send(202, { chatId:chat.id, requestId, state:chat.state });
     const { attachments: rawAttachments, selection: snapshot, ...options } = body;
-    turn.done = run(turn, options, files);
+    turn.done = isCodex ? codex.run(turn, options, files) : run(turn, options, files);
   }
 
   async function run(turn, body, files) {
@@ -1026,8 +1082,8 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
     if(req.method==='OPTIONS'){res.setHeader('Access-Control-Allow-Headers',`Authorization, Content-Type`);res.setHeader('Access-Control-Allow-Methods','GET, POST, OPTIONS');res.setHeader('Access-Control-Allow-Private-Network','true');return send(200,{});}
     if (req.url === '/health' && req.method === 'GET') {
       return send(200,{product:'vizzie-deskmate',version:VERSION,instanceId,localReady:true,
-        connected:connected(),maintenance:maintaining(),starting,
-        acceptingTurns:!starting && connected() && acceptingTurns()});
+        connected:connected() || !!codex?.connected,maintenance:maintaining(),starting:starting && !codex?.connected,
+        acceptingTurns:(!starting && connected() || !!codex?.connected) && acceptingTurns()});
     }
     if (req.url === '/setup/claim' && req.method === 'POST') {
       const verifier = /^Setup ([0-9a-f]{64})$/.exec(req.headers.authorization || '')?.[1];
@@ -1131,14 +1187,23 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
         return login.handle(req,url,body,send);
       }
       // All previous routes operate without a session, model or verified CLI.
-      if (starting) return send(409,{issue:startupIssue || 'doubao_starting',error:'正在连接豆包工作。'});
       if(req.method==='GET'&&url.pathname==='/capabilities')return send(200,await capabilities());
       if(req.method==='POST'&&url.pathname==='/refresh')return send(200,await capabilities(true));
       const route = url.pathname.match(/^\/chats(?:\/([a-f0-9-]{36})(?:\/(.+))?)?$/i);
       if (!route) return send(404,{error:'入口不存在。'});
-      await checkAccount();
       const [, id, resource] = route;
-      if(req.method==='GET' && !id)return send(200,store.list());
+      if (req.method === 'GET' && !id) return send(200, await listChats());
+      const native = codex?.get(id);
+      if (native || !id && body.agent === 'codex') {
+        if (!codex) return send(409, { error:'Codex 暂不可用。' });
+        await codex.check();
+        if (native ? codex.get(id) !== native : body.accountScope !== codex.scope)
+          return send(409, { error:'无法确认当前 Codex 账号。' });
+        if (!id) return send(201, codex.create());
+      } else {
+        if (starting) throw accountError(startupIssue || 'doubao_starting');
+        await checkAccount();
+      }
       if(req.method==='POST' && !id){
         if (res.destroyed) return;
         const slot=standby;
@@ -1151,11 +1216,16 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
         return send(201,chat);
       }
       if (!id) return send(404,{error:'入口不存在。'});
-      if (req.method==='GET' && (!resource || resource==='events') && store.missing(id)) {
+      if (!native && req.method==='GET' && (!resource || resource==='events') && store.missing(id)) {
         return send(404,{issue:'chat_missing',error:'找不到这段对话。'});
       }
-      const chat = store.get(id);
-      releaseCached(chat);
+      const chat = native || store.get(id);
+      if (native && req.method === 'GET') {
+        if (!resource || resource === 'events') return send(200, await codex.snapshot(chat, url.searchParams.get('requestId')));
+        if (resource === 'files') return send(200, []);
+        return send(404,{error:'入口不存在。'});
+      }
+      if (!native) releaseCached(chat);
       if (req.method==='GET' && resource === 'files') return send(200,await listReplyFiles(store.root,chat));
       const file = resource?.match(/^(?:assets|files\/([a-f0-9-]{36}))\/([a-f0-9]{64})$/i);
       if (req.method==='GET' && file) {
@@ -1188,7 +1258,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
         if(!title||title.length>40||/[\x00-\x1f]/.test(title))return send(400,{error:'请输入 1 至 40 个字符的对话名称。'});
         const prior={title:chat.title,renamed:chat.renamed};
         Object.assign(chat,{title,renamed:true});
-        try { store.save(chat); }
+        try { owner(chat).save(chat); }
         catch(error) { Object.assign(chat,prior); throw error; }
         return send(200,{title});
       }
@@ -1241,9 +1311,9 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
       clearTimeout(timeout);
       peers.delete(peer);
       const dismissed = code === 1000 && reason?.toString() === 'panel-closed';
-      store.release(peer, !!peer.viewId && !closing && !dismissed);
+      store?.release(peer, !!peer.viewId && !closing && !dismissed);
       if(peer.authenticated)panelActivity();
-      canvas.disconnect(peer);
+      canvas?.disconnect(peer);
     });
     peer.on('message',async bytes=>{try{
       if (peer.readyState !== 1) return;
@@ -1253,21 +1323,24 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
         // Local pairing outlives the CLI login. Do not open the event stream
         // on that credential alone, even when there are no panels to poll.
         peer.checking = true;
-        try { await checkAccount(); }
+        let rows;
+        try { rows = await listChats(msg.codexScope || null); }
         catch (error) {
           if (peer.readyState === 1) peer.send(JSON.stringify({type:'account_issue',issue:error.accountIssue}));
           return peer.close();
         }
-        if (peer.readyState !== 1 || closing || accountIssue) return peer.close();
+        if (peer.readyState !== 1 || closing || (accountIssue && !msg.codexScope)) return peer.close();
+        if (msg.codexScope === codex?.scope) peer.codexScope = msg.codexScope;
         peer.viewId = panelId(msg.panelId);
         peer.authenticated = true;
         clearTimeout(timeout);
         panelActivity();
-        peer.send(JSON.stringify({type:'ready',chats:store.list()}));
+        peer.send(JSON.stringify({type:'ready',chats:rows}));
         return;
       }
       if(msg.type==='chat_view'){
         const drafts=Array.isArray(msg.draftChatIds)?msg.draftChatIds:[];
+        if (!store || accountIssue) return;
         store.protect(peer,[msg.chatId,...drafts]);
         if (store.has(msg.chatId) && peer.openChatId !== msg.chatId) {
           focusChat(msg.chatId);
@@ -1275,8 +1348,8 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
           releaseCached(chat);
           history.schedule(chat, { reopen: true });
         }
-        const enteredHome = msg.chatId === '' && peer.openChatId !== '';
-        peer.openChatId = msg.chatId;
+        const enteredHome = msg.agent !== 'codex' && msg.chatId === '' && peer.openChatId !== '';
+        peer.openChatId = msg.agent === 'codex' ? undefined : msg.chatId;
         if (enteredHome) {
           // Keep the one warm slot for a conversation still open in another panel.
           if (standby?.sessionId && ![...peers].some(p => p.openChatId===standby.chat.id)) {
@@ -1285,28 +1358,34 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
           if (peer.openChatId==='' && peers.has(peer)) primeConnection();
         }
       }
-      else await canvas.receive(peer,msg);
+      else await canvas?.receive(peer,msg);
     } catch { peer.close(); }});
   });
-  starting = false;
-  scheduleIdle();
+  // A missing Doubao login must not gate the paired Codex client.
+  if (codex && retryStartup) void startDoubao().catch(() => { startupIssue ||= 'account_unavailable'; });
+  else await startDoubao();
   // Native WebSocket control frames work with older panels and do not count
   // as agent progress. Allow a missed ping during system sleep.
   const heartbeat=setInterval(()=>{
-    if (!identity && openPanels() && !closing) void checkAccount().catch(()=>{});
+    if (openPanels() && !closing) {
+      if (!identity && !starting) void checkAccount().catch(()=>{});
+      if (codex?.connected) void codex.check().catch(()=>{});
+    }
     for(const peer of peers)if(peer.authenticated && peer.readyState===1) {
       if(peer.missedPongs>=2)peer.terminate();
       else { peer.missedPongs++; peer.ping(); }
     }
   },heartbeatMs);
   heartbeat.unref();
-  return {server,store,get client(){return discovery?.client;},capabilities,close:async()=>{
+  return {server,get store(){return store;},get client(){return discovery?.client;},capabilities,close:async()=>{
     clearInterval(heartbeat);
     closing=true;
     clearTimeout(idleTimer);
     login.cancel();
     updater.close();
-    store.close();
+    wakeStartup?.();
+    codex?.close();
+    store?.close();
     const historyClosed=history.close();
     const standbyClosed=invalidatePrewarm();
     const activeTurns=[...turns.values()];
@@ -1337,7 +1416,7 @@ async function initializeBridge(server, { root, retryStartup = false, binary='do
 // Node resolves the entry module through symlinks, including macOS /var.
 if(process.argv[1] && import.meta.url===pathToFileURL(await fs.promises.realpath(process.argv[1]).catch(()=>path.resolve(process.argv[1]))).href){
   const root=process.env.VIZZIE_DOUBAO_DATA||path.join(os.homedir(),'.vizzie-deskmate');
-  createDoubaoBridge({root,retryStartup:true,port:Number(process.env.VIZZIE_DOUBAO_PORT)||4322,binary:process.env.VIZZIE_DOUBAO_BIN||'doubao'})
+  createDoubaoBridge({root,retryStartup:true,codexBinary:process.env.VIZZIE_CODEX_BIN || 'codex',port:Number(process.env.VIZZIE_DOUBAO_PORT)||4322,binary:process.env.VIZZIE_DOUBAO_BIN||'doubao'})
     .then(bridge=>{console.log('Vizzie Deskmate 本地连接已启动（127.0.0.1）。');for(const signal of ['SIGTERM','SIGINT'])process.on(signal,()=>void bridge.close().then(()=>process.exit()));})
     .catch(error=>{console.error(error.message);process.exitCode=1;});
 }

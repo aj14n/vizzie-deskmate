@@ -11,6 +11,11 @@ export const toolUpdate = data => data.sessionUpdate === 'tool_call' || data.ses
 export function cacheEvent(events, event) {
   const { kind, data, requestId } = event;
   const last = events.at(-1);
+  if (kind === 'codex' && last?.kind === kind && last.requestId === requestId &&
+      data.id === last.data.id && typeof data.delta === 'string' && typeof last.data.delta === 'string') {
+    events[events.length - 1] = { ...event, data: { ...data, delta: last.data.delta + data.delta } };
+    return;
+  }
   if (nativeEvent(kind) && last?.kind === kind && last.requestId === requestId) {
     const prev = last.data;
     if (data.sessionUpdate === 'agent_message_chunk' && data.sessionUpdate === prev.sessionUpdate &&
@@ -269,29 +274,36 @@ function finishCanvasCall(turn, data, seq) {
   }
 }
 
+function updateAnswer(turn, id, seq, { text, delta, phase }) {
+  const answer = turn.answers.get(id) || { id: 'answer:' + seq, role: 'assistant', seq, text: '' };
+  // A completed Codex item carries the authoritative text, including corrections.
+  answer.text = text ?? answer.text + delta;
+  if (phase) answer.phase = phase;
+  answer.updated = seq;
+  turn.answers.set(id, answer);
+}
+
+function updateTool(turn, id, seq, status, label) {
+  let tool = turn.tools.get(id);
+  if (!tool) {
+    tool = { id: 'tool:' + seq, role: 'tool', seq, status: 'pending' };
+    turn.tools.set(id, tool);
+    turn.steps.push(tool);
+  }
+  if (label) {
+    tool.detail = label.detail ?? (label.text === tool.text ? tool.detail : undefined);
+    tool.text = label.text;
+  }
+  if (status) tool.status = status;
+  turn.lastWork = seq;
+}
+
 function updateNative(turn, data, seq) {
   if (data.sessionUpdate === 'agent_message_chunk' && data.content?.type === 'text' && typeof data.content.text === 'string') {
-    const id = data.messageId ?? 'unidentified:' + turn.lastWork;
-    const answer = turn.answers.get(id) || { id: 'answer:' + seq, role: 'assistant', seq, text: '' };
-    answer.text += data.content.text;
-    answer.updated = seq;
-    turn.answers.set(id, answer);
+    updateAnswer(turn, data.messageId ?? 'unidentified:' + turn.lastWork, seq, { delta: data.content.text });
   } else if (toolUpdate(data) && data.toolCallId) {
-    const previous = turn.tools.get(data.toolCallId);
-    const tool = previous || {
-      id: 'tool:' + seq, role: 'tool', seq, status: 'pending',
-    };
-    if (!previous) {
-      turn.steps.push(tool);
-    }
-    if (!previous || data.title) {
-      const { text, detail } = doubaoToolLabel(data);
-      tool.detail = detail ?? (text === tool.text ? tool.detail : undefined);
-      tool.text = text;
-    }
-    if (data.status) tool.status = data.status;
-    turn.tools.set(data.toolCallId, tool);
-    turn.lastWork = seq;
+    const label = data.title || !turn.tools.has(data.toolCallId) ? doubaoToolLabel(data) : undefined;
+    updateTool(turn, data.toolCallId, seq, data.status, label);
   } else if (data.sessionUpdate === 'plan' && !turn.lastWork && Array.isArray(data.entries)) {
     turn.planning = data.entries.some(inProgress);
   }
@@ -316,6 +328,10 @@ function collectTurns(history, currentState) {
       turn.started = data;
       const [user] = turn.users;
       if (user && data.attachments?.length) user.attachments = data.attachments;
+    } else if (kind === 'codex') {
+      turn.promptActivity = true;
+      if (data.type === 'agentMessage') updateAnswer(turn, data.id, seq, data);
+      else updateTool(turn, data.id, seq, data.status, data);
     } else if (kind === 'native') {
       turn.promptActivity = true;
       updateNative(turn, data, seq);
@@ -460,7 +476,11 @@ export const lastActivity = events => events.findLast(event => event.kind === 'u
 
 function presentTurn(turn, files) {
   const { requestId, done, users, notices, steps, calls, lastWork, published } = turn;
-  const answerRows = [...turn.answers.values()];
+  const answerRows = [];
+  for (const row of turn.answers.values()) {
+    if (row.phase !== 'commentary') answerRows.push(row);
+    else if (row.text.trim()) steps.push({ ...row, role: 'progress' });
+  }
   const status = replyStatus(turn, answerRows);
   const body = [], filesToCheck = [], layers = [], links = [], images = new Map(), deliverables = new Map();
   const placed = new Set(), pending = new Set();
@@ -536,7 +556,7 @@ function presentTurn(turn, files) {
   for (const row of answerRows) {
     // Tool ordering does not determine which native text the user may see.
     // A stopped turn remains copyable without granting new file references.
-    const final = done && turn.terminalState === 'done' || !workInProgress && row.updated > lastWork;
+    const final = row.phase === 'final_answer' || done && turn.terminalState === 'done' || !workInProgress && row.updated > lastWork;
     const text = replyText(row.text, final ? outputs : previews);
     if (!text) continue;
     if (final || status === 'cancelled') body.push({ ...row, text });

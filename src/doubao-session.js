@@ -147,7 +147,9 @@ function includesLastUser(session, events) {
 export function canRewind(session, snapshot) {
   if (!session.restarting || snapshot.reset !== true || !Array.isArray(snapshot.events) ||
       !Number.isSafeInteger(snapshot.seq) || snapshot.seq < 1 || snapshot.seq >= session.cursor) return false;
-  return includesLastUser(session, snapshot.events) &&
+  // A Codex snapshot is a full read of the authenticated native thread.
+  // Its item order is independent of the previous process's streaming deltas.
+  return (snapshot.agent === 'codex' || includesLastUser(session, snapshot.events)) &&
     snapshot.events.every(event => Number.isSafeInteger(event.seq) && event.seq > 0 && event.seq <= snapshot.seq);
 }
 
@@ -178,10 +180,14 @@ function replaceLatest(session, incoming, snapshot) {
   // Keep already-read earlier turns, including late events belonging to them.
   const refreshed = snapshot.refreshed ?? [];
   const visible = new Set(incoming.map(event => event.requestId));
-  const earlier = session.events.filter(event => !visible.has(event.requestId) && event.seq <= snapshot.seq);
+  const earlier = snapshot.agent === 'codex' ? [] : session.events.filter(event => !visible.has(event.requestId) && event.seq <= snapshot.seq);
   const replaced = new Set(refreshed.map(event => event.requestId));
   const retained = replaced.size ? earlier.filter(event => !replaced.has(event.requestId)) : earlier;
-  session.events = ordered([...retained, ...refreshed, ...incoming]);
+  // A lost native rollout can prove read-only status but cannot replace the
+  // same chat's visible history. Keep it only in the current panel.
+  if (snapshot.agent !== 'codex' || !snapshot.historyOnly || incoming.some(event => event.kind === 'user')) {
+    session.events = ordered([...retained, ...refreshed, ...incoming]);
+  }
   if (!earlier.some(event => event.kind === 'user') ||
       !incoming.some(event => event.kind === 'user' && event.seq <= session.cursor)) {
     session.before = snapshot.before;
