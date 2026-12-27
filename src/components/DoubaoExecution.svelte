@@ -3,8 +3,8 @@
   import DoubaoText from './DoubaoText.svelte';
   import { icon } from '../v7-icons.js';
 
-  let { steps, current, done, expanded, toggle, chatId, token, openNode }: {
-    steps: any[]; current: any; done: boolean; expanded: boolean;
+  let { steps, progress, done, expanded, toggle, chatId, token, openNode }: {
+    steps: any[]; progress?: string; done: boolean; expanded: boolean;
     toggle: () => void; chatId: string; token: string; openNode: (fileKey: string, nodeId: string) => void;
   } = $props();
 
@@ -12,30 +12,34 @@
     failed: '失败', in_progress: '处理中', pending: '待处理', completed: '完成', unknown: '结果未知',
   };
   let openImages = $state<Record<string, boolean>>({});
-  const currentText = $derived(current?.text?.replace(/\s+/g, ' ').trim());
-  const title = $derived(currentText || steps.at(-1)?.text || '处理过程');
-  const completed = $derived(steps.filter(step => step.status === 'completed' || step.role === 'progress').length);
+  const completed = $derived(done && steps.every(step => step.status === 'completed' || step.role === 'progress' || !!step.resolution));
+  const title = $derived(done ? '处理过程' : progress || '正在处理…');
 </script>
 
 <div class="vd-exec">
-  <button type="button" class="vd-exec-toggle" aria-expanded={expanded}
-    aria-label={'处理过程：' + title} onclick={toggle}>
-    <span class="vd-exec-badge">{@html icon(done && completed === steps.length ? 'tick' : 'layers')}</span>
+  <button type="button" class="vd-exec-toggle" aria-expanded={expanded} aria-label="处理过程" onclick={toggle}>
+    <span class="vd-exec-badge">{@html icon(completed ? 'tick' : 'layers', 11)}</span>
     <span class="vd-exec-label" title={title}>{title}</span>
-    <span class="vd-exec-count">{done && completed === steps.length ? '已完成 ' : ''}{steps.length} 步</span>
     {@html icon('chev-right')}
   </button>
   {#if expanded}
     <ol class="vd-exec-steps vd-scroll" aria-label="处理过程">
       {#each steps as step (step.id)}
         <li>
-          <div class="vd-exec-step-row">
-            <DoubaoText text={step.text} {openNode} />
-            {#if step.role === 'tool' && statusLabels[step.status] && (!done || !['pending', 'in_progress'].includes(step.status))}
-              <small class:failed={step.status === 'failed'} class:pending={step.status !== 'completed'}>{statusLabels[step.status]}</small>
-            {/if}
-          </div>
-          {#if step.detail}<pre class="vd-exec-code">{step.detail}</pre>{/if}
+          {#if step.role === 'permission'}
+            <details>
+              <summary>{@html icon('chev-right')}{step.resolution} · {step.text}</summary>
+              <pre class="vd-exec-code">{step.tool?.title}{step.tool?.rawInput != null ? '\n' + JSON.stringify(step.tool.rawInput, null, 2) : ''}</pre>
+            </details>
+          {:else}
+            <div class="vd-exec-step-row">
+              <DoubaoText text={step.text} {openNode} />
+              {#if step.role === 'tool' && statusLabels[step.status] && (!done || !['pending', 'in_progress'].includes(step.status))}
+                <small class:failed={step.status === 'failed'} class:pending={step.status !== 'completed'}>{statusLabels[step.status]}</small>
+              {/if}
+            </div>
+            {#if step.detail}<pre class="vd-exec-code">{step.detail}</pre>{/if}
+          {/if}
           {#if step.images?.length}
             {@const imageKey = step.id + (done ? '/done' : '/active')}
             <details open={!!openImages[imageKey]} ontoggle={(event) => openImages[imageKey] = event.currentTarget.open}>

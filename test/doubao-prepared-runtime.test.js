@@ -1,78 +1,86 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { nodePath, preparedDependencies, stagePreparedNode } from '../scripts/setup/prepared-runtime.mjs';
+import {
+  cacheSetupLauncher,
+  prepareDependencies,
+  stageNode,
+} from '../scripts/setup/prepared-runtime.mjs';
+import { platform } from '../scripts/doubao-files.mjs';
+import { scratch, catalogFor, writeTestRelease } from './doubao-release-fixture.js';
+import { sha256, zipFiles } from '../scripts/release-archive.mjs';
 
-const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
-
-async function fixture(t, platform) {
-  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'vd-prepared-fixture-')));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
-  const source = path.join(root, 'unpacked');
-  const base = path.join(root, 'application');
-  const relativeNode = nodePath(platform.split('-')[0]);
-  const wheels = ['wheels/first-cp313-cp313-fixture.whl', 'wheels/second-cp313-cp313-fixture.whl'];
-  const files = {
-    [relativeNode]: 'node binary fixture',
-    'node/LICENSE': 'license fixture',
-    'production.zip': 'production fixture',
-    'python.tar.gz': 'python fixture',
-    [wheels[0]]: 'first wheel fixture',
-    [wheels[1]]: 'second wheel fixture',
+test('Node reuse survives unrelated connector changes and never overwrites a corrupted in-use runtime', async (t) => {
+  const base = await scratch(t, 'vd-node-');
+  const archive = await zipFiles({
+    [process.platform === 'win32' ? 'node.exe' : 'node']: 'node',
+    LICENSE: 'node license',
+  });
+  const catalog = catalogFor('1.2.3');
+  catalog.platforms[platform] = {
+    sha256: sha256(archive),
+    size: archive.length,
+    executableSha256: sha256('node'),
   };
-  async function write(name, bytes) {
-    const target = path.join(source, name);
-    await fs.mkdir(path.dirname(target), { recursive: true });
-    await fs.writeFile(target, bytes);
-  }
-  await Promise.all(Object.entries(files).map(([name, bytes]) => write('prepared/' + name, bytes)));
-  const lock = 'lockfile fixture';
-  const requirements = 'requirements fixture';
-  await write('package-lock.json', lock);
-  await write('scripts/doubao-python-requirements.txt', requirements);
-  const metadata = JSON.stringify({
-    schema: 1, platform, lockSha256: sha256(lock), requirementsSha256: sha256(requirements), wheels,
-    files: Object.fromEntries(Object.entries(files).map(([name, bytes]) => [name, sha256(bytes)])),
+  const download = t.mock.fn(() => archive);
+  const fresh = await stageNode(base, catalog, { download });
+  assert.equal(download.mock.callCount(), 1);
+  assert.equal(await fs.readFile(fresh.node, 'utf8'), 'node');
+  assert.equal(
+    await fs.readFile(path.join(path.dirname(fresh.node), 'LICENSE'), 'utf8'),
+    'node license'
+  );
+  catalog.version = '1.2.4';
+  const reused = await stageNode(base, catalog, { download: assert.fail });
+  assert.equal(reused.node, fresh.node);
+  await fs.writeFile(fresh.node, 'changed');
+  await assert.rejects(stageNode(base, catalog, { download: () => Buffer.from('invalid') }), {
+    issue: 'package_invalid',
   });
-  await write('prepared/runtime.json', metadata);
-  return { base, source, write, digest: sha256(metadata) };
-}
-
-test('platform preparation stages Node in the install root and reuses byte-identical files', async t => {
-  for (const platform of ['darwin-arm64', 'win32-x64']) await t.test(platform, async t => {
-    const { source, base, digest } = await fixture(t, platform);
-    const first = await stagePreparedNode(source, base, platform);
-    assert.equal(first.digest, digest);
-    assert.ok(first.node.startsWith(base + path.sep));
-    assert.deepEqual(await stagePreparedNode(source, base, platform), first);
-    assert.equal(await fs.readFile(first.node, 'utf8'), 'node binary fixture');
-    const dependencies = await preparedDependencies(source, digest, platform);
-    assert.equal(await fs.readFile(dependencies.productionArchive, 'utf8'), 'production fixture');
-    assert.equal(await fs.readFile(dependencies.pythonArchive, 'utf8'), 'python fixture');
-  });
+  const repaired = await stageNode(base, catalog, { download: () => archive });
+  assert.notEqual(repaired.node, fresh.node);
+  assert.equal(await fs.readFile(fresh.node, 'utf8'), 'changed');
+  assert.equal(await fs.readFile(repaired.node, 'utf8'), 'node');
+  assert.equal((await stageNode(base, catalog, { download: assert.fail })).node, repaired.node);
 });
 
-test('prepared dependencies must match the platform, lockfiles and actual bytes', async t => {
-  const platform = 'darwin-arm64';
-  const { base, source, write, digest } = await fixture(t, platform);
-  assert.equal(await preparedDependencies(source), null);
-  await assert.rejects(preparedDependencies(source, digest, 'win32-x64'), /校验/);
-  await assert.rejects(preparedDependencies(source, '0'.repeat(64), platform), /校验/);
-  await write('prepared/production.zip', 'different dependencies');
-  await assert.rejects(preparedDependencies(source, digest, platform), /校验/);
+test('a candidate extracts dependencies only from its verified production archive', async (t) => {
+  const directory = await scratch(t);
+  const { version, proof } = await writeTestRelease(directory);
+  const archive = path.join(directory, 'production.zip');
+  const bytes = await fs.readFile(archive);
+  await fs.appendFile(archive, 'changed');
+  await assert.rejects(prepareDependencies(directory, version), { issue: 'package_invalid' });
+  await assert.rejects(fs.stat(path.join(directory, 'node_modules')), { code: 'ENOENT' });
 
-  await write('package-lock.json', 'different lockfile');
-  await assert.rejects(stagePreparedNode(source, base, platform), /校验/);
+  await fs.writeFile(archive, bytes);
+  assert.deepEqual(await prepareDependencies(directory, version), proof);
+  assert.equal(
+    await fs.readFile(path.join(directory, 'node_modules/example/lib/installed.js'), 'utf8'),
+    'installed'
+  );
+  assert.ok((await fs.readFile(archive)).equals(bytes));
 });
 
-test('an existing runtime with changed executable bytes is never executed or replaced silently', async t => {
-  const platform = 'darwin-arm64';
-  const { base, source } = await fixture(t, platform);
-  const { node } = await stagePreparedNode(source, base, platform);
-  await fs.writeFile(node, 'changed');
-  await assert.rejects(stagePreparedNode(source, base, platform), /校验/);
-  assert.equal(await fs.readFile(node, 'utf8'), 'changed');
+test('background setup keeps the approved platform launcher for offline recovery, never reuses altered bytes', async (t) => {
+  const base = await scratch(t, 'vd-launcher-');
+  const bytes = Buffer.from('launcher');
+  const entry = { size: bytes.length, sha256: sha256(bytes) };
+  const catalog = { scripts: { [platform]: entry } };
+  const file = path.join(
+    base,
+    'launchers',
+    entry.sha256 + (process.platform === 'win32' ? '.ps1' : '.sh')
+  );
+  await cacheSetupLauncher(base, catalog, () => bytes);
+  assert.deepEqual(await fs.readFile(file), bytes);
+  await cacheSetupLauncher(base, catalog, assert.fail);
+  await fs.writeFile(file, 'modified');
+  await assert.rejects(
+    cacheSetupLauncher(base, catalog, () => Buffer.from('untrusted')),
+    { issue: 'package_invalid' }
+  );
+  await cacheSetupLauncher(base, catalog, () => bytes);
+  assert.ok((await fs.readFile(file)).equals(bytes));
 });

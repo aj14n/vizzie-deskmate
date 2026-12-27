@@ -13,6 +13,7 @@
   "networkAccess": {
     "allowedDomains": [
       "http://localhost:4322",
+      "http://localhost:4323",
       "ws://localhost:4322",
       "https://p5-flow-imagex-sign.byteimg.com"
     ],

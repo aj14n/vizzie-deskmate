@@ -1,63 +1,177 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { createSetup, preparationInstruction } from '../src/doubao-onboarding.js';
-import { releasesPage, setupFeed } from '../src/doubao-updates.js';
-import { setupAssets } from '../scripts/prepare-release.mjs';
-import { zipFiles } from '../scripts/release-archive.mjs';
-import { VERSION } from '../bridge/doubao-version.js';
+import { bootstrapFiles } from '../src/doubao-bootstrap.js';
+import { releasesPage, stableFeed, VERSION } from '../bridge/doubao-version.js';
+import { sha256, zipFiles } from '../scripts/release-archive.mjs';
+import { catalogFor } from './doubao-release-fixture.js';
 
 const run = promisify(execFile);
 
-test('Mac runs the copied command once, rejecting a changed launcher, tag or package before install', {
-  skip: process.platform !== 'darwin' || process.arch !== 'arm64',
-}, async t => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vd quick setup '));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
-  const setup = createSetup();
-  const team = { skillPackage:'example', enterpriseOnly:true, configRevision:1,
-    native:{ name:'example', version:'1.0.0', skills:{ example:'a'.repeat(64) },
-      updates:{ anchor:'example', ids:{ example:'123456789' }, publicKey:'b'.repeat(64) } } };
-  const command = preparationInstruction({ setup, team, platform:'MacIntel' }).split('\n')[1];
-  const archive = await zipFiles({ 'Install.command':'echo "$@" >> "$FIXTURE/calls"\n' });
-  const assets = setupAssets(archive, Buffer.from('windows'));
-  const manifest = JSON.parse(assets['vizzie-setup.json']);
-  const entry = manifest.platforms['darwin-arm64'];
-  const url = releasesPage + '/download/v' + VERSION;
-  const write = (name, bytes) => fs.writeFile(path.join(dir, name), bytes, { mode:0o700 });
-  for (const [name, bytes] of Object.entries(assets)) await write(name, bytes);
-  await write('curl', `#!/bin/bash
+test(
+  'Mac pasted command uses no global Node and rejects altered launchers, archives and executable bytes before running',
+  {
+    skip: process.platform !== 'darwin' || process.arch !== 'arm64',
+  },
+  async (t) => {
+    const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'vd quick setup ')));
+    t.after(() => fs.rm(dir, { recursive: true, force: true }));
+    const home = path.join(dir, 'home');
+    await fs.mkdir(home);
+    const setup = createSetup();
+    const url = releasesPage + '/download/v' + VERSION;
+    const command = (mode) =>
+      preparationInstruction({ setup, mode, platform: 'MacIntel' })
+        .split('\n')
+        .find((line) => line.includes(url + '/vizzie-setup.sh'));
+    const script = 'printf "%s\\n" "$*" >> "$FIXTURE/calls"\n';
+    const node = '#!/bin/bash\nset -eu\nentry=$1; shift\n/bin/bash "$entry" "$@"\n';
+    const runtime = await zipFiles({ node, LICENSE: 'node fixture' });
+    const connector = await zipFiles({
+      'scripts/setup/first-install.mjs':
+        '[[ -f app/node_modules/jszip/dist/jszip.js && ! -e app/node_modules/fixture ]] || exit 1\n' + script,
+      'production.zip': await zipFiles({
+        'node_modules/jszip/dist/jszip.js': 'bootstrap',
+        'node_modules/fixture': 'dependency',
+      }),
+    });
+    const manifest = catalogFor(VERSION, connector);
+    const entry = manifest.platforms['darwin-arm64'];
+    Object.assign(entry, {
+      size: runtime.length,
+      sha256: sha256(runtime),
+      executableSha256: sha256(node),
+    });
+    const write = (name, bytes) => fs.writeFile(path.join(dir, name), bytes, { mode: 0o700 });
+    const publish = (record) => write('stable.json', JSON.stringify(record));
+    await write(
+      'curl',
+      `#!/bin/bash
 set -eu
 while [[ $# -gt 1 ]]; do
   if [[ $1 == -o ]]; then output=$2; fi
   shift
 done
 case "$1" in
-  '${url}/vizzie-setup.sh') cp "$FIXTURE/vizzie-setup.sh" "$output";;
-  '${setupFeed}') cp "$FIXTURE/vizzie-setup.json" "$output"; printf 'Location: %s/vizzie-setup.json\\r\\n' "$TAG" > headers;;
-  '${url}/${entry.name}') cp "$FIXTURE/${entry.name}" "$output";;
+  '${url}/vizzie-setup.sh') file=vizzie-setup.sh;;
+  '${stableFeed}?check='*) file=stable.json; printf 200;;
+  '${url}/${manifest.connector.name}') file=connector.zip;;
+  '${url}/${entry.name}') file=runtime.zip;;
   *) exit 42;;
 esac
-`);
-  const execute = (tag=url) => run('/bin/zsh', ['-fc',command], { cwd:dir, timeout:10000,
-    env:{ PATH:dir+':/usr/bin:/bin:/usr/sbin', FIXTURE:dir, TMPDIR:dir, TAG:tag } });
-  await write('vizzie-setup.sh', 'echo unsafe > "$FIXTURE/calls"');
-  await assert.rejects(execute());
-  await write('vizzie-setup.sh', assets['vizzie-setup.sh']);
-  await assert.rejects(execute(url + '0'));
-  for (const override of [{name:'other'}, {size:archive.length+1}, {sha256:'0'.repeat(64)}]) {
-    await write('vizzie-setup.json', JSON.stringify({ version:VERSION, platforms:{ 'darwin-arm64':{ ...entry,...override } } }));
+echo "$file" >> "$FIXTURE/fetched"
+cp "$FIXTURE/$file" "$output"
+`
+    );
+    const execute = (mode = 'setup') =>
+      run('/bin/zsh', ['-fc', command(mode)], {
+        cwd: dir,
+        timeout: 10000,
+        env: { PATH: dir + ':/usr/bin:/bin:/usr/sbin', HOME: home, FIXTURE: dir, TMPDIR: dir },
+      });
+    await publish(manifest);
+    await write('connector.zip', connector);
+    await write('runtime.zip', runtime);
+    await write('vizzie-setup.sh', 'echo unsafe > "$FIXTURE/calls"');
     await assert.rejects(execute());
+    await write('vizzie-setup.sh', bootstrapFiles['vizzie-setup.sh']);
+    for (const replacement of [
+      { name: 'other' },
+      { size: connector.length + 1 },
+      { sha256: '0'.repeat(64) },
+    ]) {
+      await publish({ ...manifest, connector: { ...manifest.connector, ...replacement } });
+      await assert.rejects(execute());
+    }
+    await publish({
+      ...manifest,
+      platforms: {
+        ...manifest.platforms,
+        'darwin-arm64': { ...entry, executableSha256: '0'.repeat(64) },
+      },
+    });
+    await assert.rejects(execute());
+    await publish(manifest);
+    await assert.rejects(fs.stat(path.join(dir, 'calls')), { code: 'ENOENT' });
+    await execute();
+    const challenge = sha256(setup.verifier);
+    const calls = () => fs.readFile(path.join(dir, 'calls'), 'utf8');
+    assert.ok(
+      (await calls()).includes(
+        '--agent --setup-challenge ' +
+          challenge +
+          ' --expires-at ' +
+          setup.expiresAt +
+          ' --mode setup --node-archive'
+      )
+    );
+    const base = path.join(home, 'Library', 'Application Support', 'Vizzie Deskmate');
+    const runtimeDir = path.join(base, 'runtimes', 'darwin-arm64-' + entry.sha256);
+    await fs.mkdir(runtimeDir, { recursive: true });
+    const binary = path.join(runtimeDir, 'node');
+    await fs.writeFile(binary, node, { mode: 0o700 });
+    await write('fetched', '');
+    await execute();
+    assert.deepEqual((await fs.readFile(path.join(dir, 'fetched'), 'utf8')).trim().split('\n'), [
+      'stable.json',
+      'connector.zip',
+    ]);
+
+    const release = path.join(base, 'versions', 'original');
+    await fs.mkdir(path.join(release, 'scripts', 'setup'), { recursive: true });
+    await fs.writeFile(path.join(release, 'scripts', 'setup', 'first-install.mjs'), script);
+    await fs.writeFile(
+      path.join(base, 'installation.json'),
+      JSON.stringify({
+        managed: true,
+        node: binary,
+        release,
+        nodeSha256: entry.executableSha256,
+        setupSha256: sha256(script),
+      })
+    );
+    await write('fetched', '');
+    await execute('authorize');
+    await execute('repair');
+    assert.equal(await fs.readFile(path.join(dir, 'fetched'), 'utf8'), '');
+    assert.ok((await calls()).includes('--mode authorize --local'));
+    assert.ok((await calls()).includes('--mode repair --local'));
+    assert.deepEqual(
+      (await fs.readdir(dir)).filter((name) => /^(tmp|vd-setup)\./.test(name)),
+      []
+    );
   }
-  await write('vizzie-setup.json', assets['vizzie-setup.json']);
-  await assert.rejects(fs.stat(path.join(dir,'calls')), {code:'ENOENT'});
-  await execute();
-  const challenge = createHash('sha256').update(setup.verifier).digest('hex');
-  assert.equal(await fs.readFile(path.join(dir,'calls'),'utf8'), '--agent --setup-challenge '+challenge+' --panel-config\n');
-  assert.deepEqual((await fs.readdir(dir)).filter(name => name.startsWith('tmp.')), []);
+);
+
+test('missing local modules request a clean repair while authorization stays local and reports no private path', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-damaged-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const entry = path.join(root, 'scripts', 'setup', 'first-install.mjs');
+  await fs.mkdir(path.dirname(entry), { recursive: true });
+  await fs.copyFile(new URL('../scripts/setup/first-install.mjs', import.meta.url), entry);
+  const failure = (mode) =>
+    run(process.execPath, [
+      entry,
+      '--local',
+      '--agent',
+      '--mode',
+      mode,
+      '--setup-challenge',
+      'b'.repeat(64),
+      '--expires-at',
+      String(Date.now() + 60000),
+    ]).then(assert.fail, (error) => error);
+  const repair = await failure('repair');
+  assert.equal(repair.code, 42);
+  assert.equal(repair.stderr, '');
+  const authorize = await failure('authorize');
+  assert.equal(authorize.code, 1);
+  assert.equal(authorize.stderr, '');
+  assert.equal(JSON.parse(authorize.stdout).issue, 'package_invalid');
+  assert.ok(!authorize.stdout.includes(root));
 });

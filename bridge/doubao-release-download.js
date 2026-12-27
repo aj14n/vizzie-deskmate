@@ -1,53 +1,33 @@
-import { createHash } from 'node:crypto';
+import { sha256 } from '../scripts/doubao-files.mjs';
+import { isVersion } from './doubao-version.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import JSZip from 'jszip';
+import JSZip from 'jszip/dist/jszip.js';
 import { checkUpdateSpace, isUpdateIssue, publicUpdateFailure, updateFailure } from './doubao-update-issues.js';
-import { currentConnectorRelease, fetchConnectorAsset } from './doubao-update-proof.js';
+import { fetchReleaseAsset, verifyAsset } from './doubao-update-proof.js';
 
 const maxFiles = 256;
-const maxFile = 12 * 1024 * 1024;
-const maxUnpacked = 40 * 1024 * 1024;
-const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+const maxFile = 32 * 1024 * 1024;
+const maxUnpacked = 64 * 1024 * 1024;
 const corrupt = () => updateFailure('package_invalid');
-
-async function downloadArchive(release) {
-  try {
-    const response = await fetchConnectorAsset(release.version, AbortSignal.timeout(90000));
-    if (response.status !== 200 || !response.body) {
-      await response.body?.cancel().catch(() => {});
-      throw updateFailure(response.status === 404 || response.status === 410 ? 'package_pending' : 'network');
-    }
-    return await readArchive(response, release.size);
-  } catch (error) {
-    throw isUpdateIssue(error?.issue) ? error : updateFailure('network');
-  }
-}
-
-async function readArchive(response, expectedBytes) {
-  const reader = response.body.getReader();
-  const chunks = [];
-  let size = 0;
-  try {
-    if (Number(response.headers.get('content-length')) > expectedBytes) throw corrupt();
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > expectedBytes) throw corrupt();
-      chunks.push(value);
-    }
-    if (size !== expectedBytes) throw corrupt();
-    return Buffer.concat(chunks, size);
-  } finally {
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
-  }
-}
 
 function safeFile(name) {
   return name.length <= 200 && name.split('/').every(part => /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(part) &&
     !part.endsWith('.') && !/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(part));
+}
+
+// Extraction, preflight and retirement use the same file inventory.
+export function releaseManifest(contents) {
+  const { product, version, files } = JSON.parse(contents);
+  if (product !== 'vizzie-deskmate-doubao' || !isVersion(version) ||
+      !files || typeof files !== 'object' || Array.isArray(files)) throw corrupt();
+  for (const [name, digest] of Object.entries(files)) {
+    if (!safeFile(name) || typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest)) throw corrupt();
+  }
+  const setupSha256 = files['scripts/setup/first-install.mjs'];
+  if (!setupSha256 || !files['scripts/install-doubao.mjs'] || !files['production.zip'] ||
+      !files['bridge/doubao-server.js']) throw corrupt();
+  return { version, files, proof: { manifestHash: sha256(contents), setupSha256 } };
 }
 
 async function inflate(entry, limit) {
@@ -71,8 +51,10 @@ async function inflate(entry, limit) {
   });
 }
 
-async function unpack(release, zip, destination) {
-  if (zip.length !== release.size || hash(zip) !== release.sha256) throw corrupt();
+export async function prepareConnectorRelease(catalog, destination, source) {
+  const zip = source
+    ? verifyAsset(catalog.connector, await fs.readFile(source))
+    : await fetchReleaseAsset(catalog, catalog.connector);
   if (!path.isAbsolute(destination)) throw Error('更新暂存目录必须是绝对路径。');
   const dir = await fs.mkdtemp(path.join(destination, 'verified-'));
   try {
@@ -109,52 +91,24 @@ async function unpack(release, zip, destination) {
     const manifest = archive.file('release.json');
     if (!manifest) throw corrupt();
     const manifestBytes = await inflate(manifest, 128 * 1024);
-    const record = JSON.parse(manifestBytes);
-    if (record.product !== 'vizzie-deskmate-doubao' || record.version !== release.version ||
-      !record.files || Array.isArray(record.files) ||
-      typeof record.files !== 'object' || Object.keys(record.files).length !== entries.length - 1 ||
-      !Object.hasOwn(record.files, 'scripts/install-doubao.mjs')) throw corrupt();
+    const record = releaseManifest(manifestBytes);
+    if (record.version !== catalog.version || Object.keys(record.files).length !== entries.length - 1) throw corrupt();
     let total = manifestBytes.length;
     for (const file of entries) {
       if (file.name === 'release.json') continue;
-      if (!Object.hasOwn(record.files, file.name) || !/^[a-f0-9]{64}$/.test(record.files[file.name])) throw corrupt();
+      if (!Object.hasOwn(record.files, file.name)) throw corrupt();
       const contents = await inflate(file, Math.min(maxFile, maxUnpacked - total));
       total += contents.length;
-      if (hash(contents) !== record.files[file.name]) throw corrupt();
+      if (sha256(contents) !== record.files[file.name]) throw corrupt();
       const output = path.join(dir, file.name);
       await fs.mkdir(path.dirname(output), { recursive: true, mode: 0o700 });
       await fs.writeFile(output, contents, { flag: 'wx', mode: 0o600 });
     }
     await fs.writeFile(path.join(dir, 'release.json'), manifestBytes, { flag: 'wx', mode: 0o600 });
-    const { version, commit, sha256 } = release;
-    await fs.writeFile(dir + '.proof.json', JSON.stringify({version,commit,sha256}), { flag:'wx', mode:0o600 });
     return dir;
   } catch (error) {
     await fs.rm(dir, { recursive: true, force: true });
     if ((error.code && /^E[A-Z]+$/.test(error.code)) || isUpdateIssue(error.issue)) throw publicUpdateFailure(error);
     throw corrupt();
   }
-}
-
-export async function prepareConnectorRelease(version, destination) {
-  const release = await currentConnectorRelease(version);
-  const archive = await downloadArchive(release);
-  return unpack(release, archive, destination);
-}
-
-export async function prepareLocalConnectorRelease(version, destination, archiveFile) {
-  const release = await currentConnectorRelease(version);
-  const file = await fs.open(archiveFile, 'r');
-  try {
-    const stat = await file.stat();
-    if (!stat.isFile() || stat.size !== release.size) throw corrupt();
-    const bytes = Buffer.alloc(stat.size);
-    let offset = 0;
-    while (offset < bytes.length) {
-      const result = await file.read(bytes, offset, bytes.length - offset, offset);
-      if (!result.bytesRead) throw corrupt();
-      offset += result.bytesRead;
-    }
-    return await unpack(release, bytes, destination);
-  } finally { await file.close(); }
 }

@@ -4,13 +4,18 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing release tag (for example, v0.2.16)
+        description: Existing connector tag
         required: true
         type: string
+      kind:
+        description: Forced releases raise the minimum connector version
+        type: choice
+        options: [ordinary, forced]
+        default: ordinary
       publish:
-        description: Publish the verified draft as the latest release
-        default: false
+        description: Publish without changing Latest, verify anonymous downloads and propose the stable manifest
         type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -25,8 +30,12 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       commit: ${{ steps.source.outputs.commit }}
+      stable: ${{ steps.source.outputs.stable }}
+      legacy: ${{ steps.source.outputs.legacy }}
+      checksums: ${{ steps.prepare.outputs.checksums }}
     env:
       RELEASE_TAG: ${{ inputs.tag }}
+      RELEASE_KIND: ${{ inputs.kind }}
       TZ: UTC
     steps:
       - name: Validate tag input
@@ -34,137 +43,210 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: refs/tags/${{ inputs.tag }}
+          fetch-depth: 0
           persist-credentials: false
-      - name: Record tagged commit
-        id: source
-        run: |
-          commit=$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")
-          [[ "$commit" =~ ^[0-9a-f]{40}$ && "$commit" == "$(git rev-parse HEAD)" ]] || exit 1
-          printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.14.0
+      - name: Check tagged commit, stable base and frozen Latest
+        id: source
+        run: |
+          commit=$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")
+          [[ "$commit" == "$(git rev-parse HEAD)" ]]
+          stable=$(git rev-parse --verify refs/remotes/origin/connector-stable)
+          if git cat-file -e "$stable:vizzie-stable.json"; then
+            git show "$stable:vizzie-stable.json" > "$RUNNER_TEMP/prior.json"
+          else
+            [[ "$RELEASE_TAG" == 'v0.2.27' ]]
+          fi
+          legacy=$(node scripts/verify-release.mjs)
+          printf 'commit=%s\nstable=%s\nlegacy=%s\n' "$commit" "$stable" "$legacy" >> "$GITHUB_OUTPUT"
       - name: Install locked dependencies
         run: npm ci --registry=https://registry.npmjs.org/ --no-audit --no-fund
-      - name: Build and test tagged source
-        run: npm run release:prepare -- "$RELEASE_TAG"
+      - name: Check and package tagged source
+        id: prepare
+        run: |
+          args=("$RELEASE_TAG" "$RELEASE_KIND")
+          if [[ -f "$RUNNER_TEMP/prior.json" ]]; then args+=("$RUNNER_TEMP/prior.json"); fi
+          npm run release:prepare -- "${args[@]}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-files
           path: dist-doubao/${{ inputs.tag }}/
           if-no-files-found: error
 
-  stage:
+  platform-signatures:
     needs: build
+    strategy:
+      matrix:
+        os: [macos-15, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-files
+      - name: Verify Apple signature and Bash syntax
+        if: runner.os == 'macOS'
+        run: |
+          name=$(plutil -extract platforms.darwin-arm64.name raw -o - vizzie-stable.json)
+          [[ "$name" =~ ^vizzie-node-[0-9.]+-darwin-arm64\.zip$ ]]
+          unzip -p "$name" node > node
+          [[ "$(shasum -a 256 node | cut -d ' ' -f 1)" == "$(plutil -extract platforms.darwin-arm64.executableSha256 raw -o - vizzie-stable.json)" ]]
+          codesign --verify --strict -R '=anchor apple generic and certificate leaf[subject.OU] = "HX7739G8FX"' node
+          bash -n vizzie-setup.sh
+      - name: Verify Authenticode and PowerShell syntax
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $runtime = (Get-Content -LiteralPath vizzie-stable.json -Raw | ConvertFrom-Json).platforms.'win32-x64'
+          if ($runtime.name -cnotmatch '^vizzie-node-[0-9.]+-win32-x64\.zip\z') { throw 'Unexpected runtime' }
+          tar.exe -xf $runtime.name node.exe
+          if ($LASTEXITCODE -or (Get-FileHash -LiteralPath node.exe).Hash -ne $runtime.executableSha256) { throw 'Wrong executable' }
+          if ((Get-AuthenticodeSignature -FilePath .\node.exe).Status -ne 'Valid') { throw 'Invalid signature' }
+          $errors = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path .\vizzie-setup.ps1), [ref]$null, [ref]$errors)
+          if ($errors.Count) { throw 'Invalid PowerShell bootstrap' }
+
+  stage:
+    needs: [build, platform-signatures]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
-    env:
-      GH_REPO: ${{ github.repository }}
-      RELEASE_TAG: ${{ inputs.tag }}
-      RELEASE_COMMIT: ${{ needs.build.outputs.commit }}
-      PUBLISH: ${{ inputs.publish }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: release-files
           path: release-files
-      - name: Verify files and prepare draft
+      - name: Audit the manifest and immutable draft assets
         working-directory: release-files
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_COMMIT: ${{ needs.build.outputs.commit }}
+          CHECKSUMS: ${{ needs.build.outputs.checksums }}
+          PUBLISH: ${{ inputs.publish }}
         run: |
           version=${RELEASE_TAG#v}
-          connector="vizzie-deskmate-doubao-$version.zip"
-          assets=(
-            "$connector"
-            vizzie-release.json
-            vizzie-setup.json
-            vizzie-setup.sh
-            vizzie-setup.ps1
-            "vizzie-deskmate-first-use-$version-darwin-arm64.zip"
-            "vizzie-deskmate-first-use-$version-win32-x64.zip"
-            "vizzie-deskmate-figma-$version.zip"
-            "vizzie-deskmate-migration-mac-$version.zip"
-            "vizzie-deskmate-migration-windows-$version.zip"
-          )
+          jq -e --arg version "$version" --arg commit "$RELEASE_COMMIT" '
+            .schema == 1 and .version == $version and .commit == $commit and
+            (.connector.name == ("vizzie-deskmate-doubao-" + $version + ".zip")) and
+            ([.connector, .platforms[], .scripts[]] | all(.name | test("^vizzie-[a-z0-9.-]+[.](zip|sh|ps1)$")))
+          ' vizzie-stable.json >/dev/null
+          mapfile -t assets < <(jq -r '[.connector.name,.platforms[].name,.scripts[].name,"vizzie-stable.json"] | sort[]' vizzie-stable.json)
           shopt -s nullglob dotglob
           files=(*)
-          [[ ${#files[@]} -eq ${#assets[@]} ]] || exit 1
-          for file in "${assets[@]}"; do
-            [[ -f "$file" && ! -L "$file" && -s "$file" ]] || exit 1
-          done
+          [[ ${#assets[@]} == ${#files[@]} && ${#assets[@]} == "$(jq 'length' <<< "$CHECKSUMS")" ]]
           hash() { sha256sum "$1" | cut -d ' ' -f 1; }
-          size() { stat -c %s "$1"; }
-          jq -e --arg version "$version" --arg commit "$RELEASE_COMMIT" \
-            --arg sha256 "$(hash "$connector")" --argjson size "$(size "$connector")" '
-              . == {version: $version, commit: $commit, sha256: $sha256, size: $size}
-              and ($size > 0 and $size <= 16777216)
-            ' vizzie-release.json >/dev/null
-
-          mac="vizzie-deskmate-first-use-$version-darwin-arm64.zip"
-          windows="vizzie-deskmate-first-use-$version-win32-x64.zip"
-          jq -e --arg version "$version" \
-            --arg mac "$mac" --argjson macSize "$(size "$mac")" --arg macHash "$(hash "$mac")" \
-            --arg win "$windows" --argjson winSize "$(size "$windows")" --arg winHash "$(hash "$windows")" '
-              . == {version: $version, platforms: {
-                "darwin-arm64": {name: $mac, size: $macSize, sha256: $macHash},
-                "win32-x64": {name: $win, size: $winSize, sha256: $winHash}
-              }}
-            ' vizzie-setup.json >/dev/null
-
+          for file in "${assets[@]}"; do
+            [[ -f "$file" && ! -L "$file" && -s "$file" ]]
+            digest=$(hash "$file")
+            [[ "$digest" == "$(jq -er --arg file "$file" '.[$file]' <<< "$CHECKSUMS")" ]]
+            if [[ "$file" != vizzie-stable.json ]]; then
+              jq -e --arg file "$file" --arg sha "$digest" --argjson size "$(stat -c %s "$file")" '
+                [.connector,.platforms[],.scripts[]] | map(select(.name == $file and .sha256 == $sha and .size == $size)) | length == 1
+              ' vizzie-stable.json >/dev/null
+            fi
+          done
           verify_tag() {
             local object kind oid
-            object=$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq '.object | [.type, .sha] | @tsv') || return 1
-            read -r kind oid <<< "$object" || return 1
+            object=$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq '.object | [.type,.sha] | @tsv') || return 1
+            read -r kind oid <<< "$object"
             for i in {1..5}; do
               [[ "$kind" == tag ]] || break
-              object=$(gh api "repos/$GH_REPO/git/tags/$oid" --jq '.object | [.type, .sha] | @tsv') || return 1
-              read -r kind oid <<< "$object" || return 1
+              object=$(gh api "repos/$GH_REPO/git/tags/$oid" --jq '.object | [.type,.sha] | @tsv') || return 1
+              read -r kind oid <<< "$object"
             done
             [[ "$kind" == commit && "$oid" == "$RELEASE_COMMIT" ]]
           }
-          verify_tag || exit 1
-          release() {
-            gh release view "$RELEASE_TAG" --json databaseId,isDraft,isPrerelease,tagName,targetCommitish
-          }
+          verify_tag
+          release() { gh release view "$RELEASE_TAG" --json databaseId,isDraft,isPrerelease,tagName,targetCommitish; }
           if ! metadata=$(release); then
             gh release create "$RELEASE_TAG" --draft --verify-tag --target "$RELEASE_COMMIT" \
-              --title "Vizzie Deskmate $version" \
-              --notes '下载连接器 ZIP，解压后按 docs/guide.md 安装。更新助手供已有安装使用。'
+              --title "Vizzie Deskmate $version" --notes '请从 Figma 设计同桌复制本机准备指令。'
             metadata=$(release)
           fi
           jq -e --arg tag "$RELEASE_TAG" --arg commit "$RELEASE_COMMIT" '
             .tagName == $tag and .targetCommitish == $commit and .isPrerelease == false
           ' <<< "$metadata" >/dev/null
-
           release_id=$(jq -er '.databaseId' <<< "$metadata")
-          list_assets() {
-            gh api --paginate --slurp "repos/$GH_REPO/releases/$release_id/assets?per_page=100" | jq 'add'
-          }
+          list_assets() { gh api --paginate --slurp "repos/$GH_REPO/releases/$release_id/assets?per_page=100" | jq 'add'; }
           exact_asset() {
-            jq -e --arg asset "$1" --arg digest "sha256:$(hash "$1")" --argjson size "$(size "$1")" '
-              map(select(.name == $asset)) | length == 1 and
+            jq -e --arg name "$1" --arg digest "sha256:$(hash "$1")" --argjson size "$(stat -c %s "$1")" '
+              map(select(.name == $name)) | length == 1 and
               .[0].state == "uploaded" and .[0].digest == $digest and .[0].size == $size
             ' <<< "$2" >/dev/null
           }
           remote=$(list_assets)
+          jq -e --argjson checksums "$CHECKSUMS" 'all(.[]; .name as $name | $checksums | has($name))' <<< "$remote" >/dev/null
           draft=$(jq -r '.isDraft' <<< "$metadata")
           for asset in "${assets[@]}"; do
             if exact_asset "$asset" "$remote"; then continue; fi
-            [[ "$draft" == true ]] || exit 1
-            # A failed or mismatched upload stays in the draft for review.
+            [[ "$draft" == true ]]
             jq -e --arg name "$asset" 'all(.[]; .name != $name)' <<< "$remote" >/dev/null
             gh release upload "$RELEASE_TAG" "$asset"
           done
           remote=$(list_assets)
           jq -e --argjson count "${#assets[@]}" 'length == $count' <<< "$remote" >/dev/null
-          for asset in "${assets[@]}"; do
-            exact_asset "$asset" "$remote"
-          done
+          for asset in "${assets[@]}"; do exact_asset "$asset" "$remote"; done
           if [[ "$PUBLISH" == true && "$draft" == true ]]; then
-            verify_tag || exit 1
-            gh release edit "$RELEASE_TAG" --draft=false --latest --verify-tag
+            verify_tag
+            gh api --method PATCH "repos/$GH_REPO/releases/$release_id" -F draft=false -f make_latest=false --silent
           fi
           gh release view "$RELEASE_TAG" --json url,isDraft
+
+  anonymous-audit:
+    needs: [build, stage]
+    if: inputs.publish
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.build.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.14.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-files
+          path: release-files
+      - name: Verify both frozen redirects, manifest bytes and all public downloads
+        env:
+          LEGACY: ${{ needs.build.outputs.legacy }}
+        run: node scripts/verify-release.mjs release-files/vizzie-stable.json "$LEGACY"
+
+  propose-stable:
+    needs: [build, anonymous-audit]
+    if: inputs.publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: connector-stable
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-files
+          path: release-files
+      - name: Propose a single manifest on the unchanged protected branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          EXPECTED: ${{ needs.build.outputs.stable }}
+          CHECKSUMS: ${{ needs.build.outputs.checksums }}
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$EXPECTED" ]]
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/branches/connector-stable" --jq '.protected')" == true ]]
+          [[ "$(sha256sum release-files/vizzie-stable.json | cut -d ' ' -f 1)" == "$(jq -er '.["vizzie-stable.json"]' <<< "$CHECKSUMS")" ]]
+          branch="chore/stable-$RELEASE_TAG"
+          git switch -c "$branch"
+          cp release-files/vizzie-stable.json vizzie-stable.json
+          git add -- vizzie-stable.json
+          git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -m "chore: recommend connector $RELEASE_TAG"
+          git push origin "$branch"
+          gh pr create --base connector-stable --head "$branch" --title "chore: recommend connector $RELEASE_TAG" \
+            --body 'The tagged assets passed anonymous verification. Review the minimum version and approved commit before merging.'

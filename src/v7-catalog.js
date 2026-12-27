@@ -1,46 +1,44 @@
-import { skillSeed } from './v7-motion.js';
-
 const textField = value => typeof value === 'string' ? value.trim() : '';
+const sourceLabels = { system: '系统', store: '商店', enterprise: '企业', personal: '个人' };
+const rank = { curated: 0, community: 1, other: 2 };
 
-function packagedImage(assets, path, artwork = false) {
-  if (typeof path !== 'string' || !/^[\w.-]+(?:\/[\w.-]+)*$/.test(path)
-      || path.split('/').some(part => part === '.' || part === '..')) return '';
+function packagedImage(assets, path) {
   const url = assets?.[path];
-  if (typeof url !== 'string') return '';
-  if (url.startsWith('data:image/png;base64,')) return url;
-  return !artwork && url.startsWith('data:image/svg+xml;base64,') ? url : '';
+  const mime = path.endsWith('.svg') ? 'svg+xml' : 'png';
+  return typeof url === 'string' && url.startsWith(`data:image/${mime};base64,`) ? url : '';
 }
 
-export function featuredSkills(skills) {
-  return skills.filter(s => s.ready && s.scope === 'plugin' && s.visibility !== 'hidden')
-    .sort((a, b) => Number(b.visibility === 'featured') - Number(a.visibility === 'featured') || a.order - b.order)
-    .slice(0, 4);
+export function featuredSkills(skills, favoriteKeys) {
+  // The catalog already puts curated skills first.
+  return skills.filter(s => !s.isSupport && (s.tier === 'curated' || favoriteKeys.has(s.key))).slice(0, 4);
 }
 
 export function panelSkills(records = []) {
-  const result = new Map();
+  const result = [], names = new Map();
   for (const row of records) {
-    const name = textField(row?.name);
-    if (!name || result.has(name)) continue;
+    const name = textField(row?.name), key = textField(row?.key);
+    const sourceType = row?.sourceType;
+    if (!name || !key || !Object.hasOwn(sourceLabels, sourceType)) continue;
     const meta = row.metadata || {};
-    const tier = meta.vd_tier || row.tier;
-    const team = (meta.vd_scope || row.scope) === 'plugin' || ['curated', 'community'].includes(tier);
-    const order = meta.vd_order ?? row.order;
-    const visibility = meta.vd_visibility || row.visibility;
-    result.set(name, {
-      name, seed: skillSeed(name),
-      icon: packagedImage(row.assets, meta.vd_icon),
-      artwork: packagedImage(row.assets, meta.vd_artwork, true),
+    const tier = ['curated', 'community'].includes(meta.vd_tier) ? meta.vd_tier : 'other';
+    const item = {
+      name, key, sourceType, sourceLabel: sourceLabels[sourceType],
+      isSupport: row.isSupport === true,
+      ambiguousName: row.ambiguousName === true,
+      icon: packagedImage(row.assets, 'vd/icon.svg') || packagedImage(row.assets, 'vd/icon.png'),
+      artwork: packagedImage(row.assets, 'vd/artwork.png'),
       displayName: textField(meta.display_name) || textField(row.displayName) || name,
       description: textField(meta.display_description) || textField(row.description),
-      scope: team ? 'plugin' : 'other',
-      tier: team && tier === 'curated' ? 'curated' : 'community',
-      visibility: ['featured', 'hidden'].includes(visibility) ? visibility : 'normal',
-      author: textField(meta.vd_author || row.author),
-      order: /^\d{1,6}$/.test(order) ? Number(order) : 9999,
-      available: row.available === true, verified: row.verified === true,
-      packageHash: row.packageHash, reason: row.reason,
-    });
+      tier, author: textField(meta.vd_author),
+      order: /^\d{1,6}$/.test(meta.vd_order) ? Number(meta.vd_order) : 1_000_000,
+      nativeOrder: /^\d+$/.test(row.order) ? Number(row.order) : Infinity,
+    };
+    const previous = names.get(name);
+    if (previous) previous.ambiguousName = item.ambiguousName = true;
+    names.set(name, item);
+    // Keep same-name evidence even when only one entry is selectable.
+    if (row.available === true && row.verified === true) result.push(item);
   }
-  return [...result.values()];
+  return result.sort((a, b) => rank[a.tier] - rank[b.tier] || a.order - b.order ||
+    a.nativeOrder - b.nativeOrder || a.displayName.localeCompare(b.displayName) || a.key.localeCompare(b.key));
 }

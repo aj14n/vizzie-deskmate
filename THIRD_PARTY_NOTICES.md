@@ -1,10 +1,10 @@
 # Third-party notices
 
-Vizzie Deskmate includes the following third-party software in its Figma panel, connector or update helper. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md) for FigCC and FigClaw.
+Vizzie Deskmate includes the following third-party software in its Figma panel, connector or setup scripts. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md) for FigCC and FigClaw.
 
-## First-use archives
+## Connector and Node.js archives
 
-The platform-specific first-use ZIP also distributes Node.js with npm, CPython from python-build-standalone, Pillow, NumPy and the production dependency tree. See `prepared/node/LICENSE` and the bundled npm directory, the license files in `prepared/python.tar.gz`, the respective wheel license directories in `prepared/wheels/` and the individual packages in `prepared/production.zip`. These components retain their respective licenses.
+Each platform-specific Node.js archive contains the Node.js executable and its upstream `LICENSE`. The connector archive contains the production dependencies in `production.zip`. See the license and notice files in each package under `node_modules/`. The Doubao CLI is obtained separately from its official distribution.
 
 ## Figma panel runtime
 
@@ -98,7 +98,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-## JSZip browser bundle
+## JSZip and its dependencies
 
 The panel and the standalone update helper both include the browser build of [JSZip 3.10.1](https://github.com/Stuk/jszip/tree/v3.10.1). Vizzie Deskmate uses JSZip under the MIT option. The bundle includes the following additional components.
 

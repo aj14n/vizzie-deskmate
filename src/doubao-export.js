@@ -1,4 +1,4 @@
-import { EXPORT_FORMATS, MAX_EXPORT_BYTES } from '../bridge/doubao-operation-contract.js';
+import { EXPORT_FORMATS } from '../bridge/doubao-operation-contract.js';
 
 export function exportSettings(node, op) {
   const format = op.format ?? 'PNG';
@@ -10,7 +10,7 @@ export function exportSettings(node, op) {
   if (raster) {
     const constraint = op.constraint ?? { type: 'SCALE', value: op.scale ?? 1 };
     if (!constraint || !['SCALE', 'WIDTH', 'HEIGHT'].includes(constraint.type) ||
-      typeof constraint.value !== 'number' || !Number.isFinite(constraint.value) || constraint.value <= 0 ||
+      !Number.isFinite(constraint.value) || constraint.value <= 0 ||
       Object.keys(constraint).some(key => !['type', 'value'].includes(key))) throw Error('导出尺寸参数无效。');
     const bounds = node.absoluteRenderBounds;
     const width = Math.max(node.width, bounds?.width ?? 0), height = Math.max(node.height, bounds?.height ?? 0);
@@ -31,11 +31,4 @@ export function exportSettings(node, op) {
     settings.colorProfile = op.colorProfile;
   }
   return settings;
-}
-
-export function exportFile(node, settings, bytes) {
-  if (!bytes.length || bytes.length > MAX_EXPORT_BYTES) throw Error('单个导出文件需要在 64 MB 以内。');
-  const [mimeType, extension] = EXPORT_FORMATS[settings.format];
-  // Stable, portable filenames; the harness can rename or organize delivered files.
-  return { nodeId: node.id, format: settings.format, name: 'Figma-' + node.id.replace(/[^\w-]/g, '-') + extension, mimeType, bytes };
 }

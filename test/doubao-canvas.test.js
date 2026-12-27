@@ -1,64 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import vm from 'node:vm';
-import fs from 'node:fs';
-import ts from 'typescript';
+import {runtime, binding} from './doubao-canvas-fixture.js';
 import {randomUUID} from 'node:crypto';
 import {executeOperations} from '../src/doubao-operations.ts';
+import {checkOriginals, protectOriginals, rememberCanvasProofs} from '../bridge/doubao-canvas-guard.js';
 import {validateTurn} from '../bridge/doubao-server.js';
-import {canvasTools,figmaContext} from '../bridge/doubao-mcp.js';
+import {figmaContext} from '../bridge/doubao-mcp.js';
 import * as contract from '../bridge/doubao-operation-contract.js';
 
-function runtime(limits){
-  const sent=[],storage=new Map();let page={id:'4:2',type:'PAGE',name:'test',children:[],selection:[],appendChild(n){if(n.parent?.children)n.parent.children=n.parent.children.filter(c=>c!==n);n.parent=this;this.children.push(n);}};
-  const other={id:'9:0',type:'PAGE',children:[]};const foreign={id:'9:1',type:'RECTANGLE',name:'untouched',parent:other};
-  const nodes = new Map();
-  let creations=0,fontWait=async()=>{},storageRead=async key=>storage.get(key);
-  function create(type){
-    if(limits?.readOnly)throw Error('Document is read-only');
-    const n={
-      id:'4:'+(20 + ++creations),type,name:type,x:0,y:0,width:100,height:100,children:[],fills:[],
-      fontName:{family:'Inter',style:'Regular'},fontSize:12,characters:'',resize(w,h){this.width=w;this.height=h;},
-      appendChild:page.appendChild,
-      clone(){return copy(this);},
-      createInstance(){
-        const instance=copy(this,'INSTANCE');
-        instance.getMainComponentAsync=async()=>this;
-        return instance;
-      },
-      remove(){this.parent.children=this.parent.children.filter(child=>child!==this);this.parent=null;this.removed=true;},
-    };
-    nodes.set(n.id,n);
-    page.appendChild(n);
-    return n;
-  }
-  function copy(source,type=source.type){
-    const n=create(type);
-    for(const key of ['name','x','y','width','height','characters','fontName','fontSize'])n[key]=source[key];
-    for(const child of source.children)n.appendChild(copy(child));
-    return n;
-  }
-  const viewport = { center: { x: -100, y: 350 }, bounds: { x: -500, y: 50, width: 800, height: 600 }, zoom: 2 };
-  const host={viewport,fileKey:'file-a',root:{id:'0:0',children:[page,other]},get currentPage(){return page;},mixed:Symbol('mixed'),showUI(){},on(){},ui:{postMessage:m=>{
-    sent.push(m);
-    if(m.type==='canvas_export_chunk'&&limits?.ackExports!==false)queueMicrotask(()=>host.ui.onmessage({type:'canvas_export_ack',key:m.key,digest:m.digest,
-      ...(m.offset+Buffer.from(m.data,'base64').length===m.total?{asset:{id:'a'.repeat(64),path:'/fixture/export.png',bytes:m.total,mimeType:contract.EXPORT_FORMATS[m.format][0]}}:{})}));
-  }},
-    base64Encode:bytes=>Buffer.from(bytes).toString('base64'),
-    base64Decode:text=>Buffer.from(text,'base64'),
-    clientStorage:{getAsync:async k=>storageRead(k),setAsync:async(k,v)=>storage.set(k,v),deleteAsync:async k=>storage.delete(k)},getNodeById:()=>foreign,getNodeByIdAsync:async id=>id==='other'?foreign:nodes.get(id),
-    createFrame:()=>create('FRAME'),createRectangle:()=>create('RECTANGLE'),createText:()=>create('TEXT'),
-    createImage:bytes=>({hash:Buffer.from(bytes).toString('hex'),getSizeAsync:async()=>({width:100,height:100})}),
-    getImageByHash:hash=>({getBytesAsync:async()=>Buffer.from(hash)}),
-    createComponentFromNode(source){const component=copy(source,'COMPONENT');source.remove();return component;},
-    loadFontAsync:f=>fontWait(f),listAvailableFontsAsync:async()=>[{fontName:{family:'Inter',style:'Regular'}}]};
-  Object.freeze(host);
-  const code=ts.transpileModule(fs.readFileSync(new URL('../src/doubao-code.ts',import.meta.url),'utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
-  vm.runInNewContext(code,{figma:host,__html__:'',exports:{},require:name=>{if(name==='../bridge/doubao-operation-contract.js')return contract;assert.equal(name,'./doubao-operations');return{executeOperations:(host,binding,ops,revoked,deadline,save)=>executeOperations(host,binding,ops,revoked,{...limits,...deadline},save)};},setTimeout,clearTimeout});
-  const message=operations=>{const callId=randomUUID();return{type:'canvas_call',callId,expiresAt:Date.now()+45000,operationKey:'user/chat/request/'+callId,digest:callId,binding:{requestId:'request',chatId:'chat',fileKey:'file-a',pageId:'4:2',nodes:[]},operations};};
-  return{host,sent,message,foreign,create,storage,setStorageRead:f=>storageRead=f,setPage:p=>page=p,setFontWait:f=>fontWait=f,creations:()=>creations};
-}
-const binding={chatId:'chat',requestId:'request',fileKey:'file-a',pageId:'4:2',nodes:[]};
 const regular = {
   fontName:{family:'Fixture Local CJK',style:'Book'},
   fontWeight:380, fontSize:18, hyperlink:null,
@@ -113,28 +62,8 @@ function styledText(r,runs,type='TEXT'){
   return addNativeRanges(r.create(type),r.host.mixed,runs);
 }
 
-test('structured operations return plain data and deduplicate one acknowledged batch',async()=>{
-  const r=runtime();const m=r.message([{op:'create',type:'FRAME',as:'card',width:320,height:180,props:{name:'Test card'}},{op:'inspect',nodeId:'@card'}]);
-  await r.host.ui.onmessage(m);assert.equal(r.sent.at(-1).error,undefined);assert.equal(r.sent.at(-1).result.results[1].name,'Test card');assert.equal(r.sent.at(-1).result.results[1].width,320);await r.host.ui.onmessage(m);assert.equal(r.creations(),1);
-});
-
-test('executor streams a high-resolution export in bounded acknowledged chunks and returns only the saved artifact',async()=>{
-  const r=runtime(),frame=r.create('FRAME');frame.width=3000;frame.height=2000;
-  const bytes=Buffer.alloc(7*1024*1024+1,65);
-  let settings;
-  frame.exportAsync=async value=>{settings=value;return bytes;};
-  await r.host.ui.onmessage(r.message([{op:'export',nodeId:frame.id,format:'JPG',constraint:{type:'WIDTH',value:6000},colorProfile:'SRGB'}]));
-  const chunks=r.sent.filter(m=>m.type==='canvas_export_chunk'),result=r.sent.at(-1);
-  assert.deepEqual(settings,{format:'JPG',constraint:{type:'WIDTH',value:6000},colorProfile:'SRGB'});
-  assert.ok(chunks.length>1);
-  assert.ok(chunks.every(m=>Buffer.from(m.data,'base64').length<=contract.EXPORT_CHUNK_BYTES));
-  assert.deepEqual(Buffer.concat(chunks.map(m=>Buffer.from(m.data,'base64'))),bytes);
-  assert.equal(result.error,undefined);assert.equal(result.result.results[0].asset.bytes,bytes.length);
-  assert.ok(JSON.stringify(result).length<1500);
-});
-
 test('revocation unblocks a waiting export and prevents remaining chunks and mutations',async()=>{
-  const r=runtime({ackExports:false}),frame=r.create('FRAME');
+  const r=runtime(),frame=r.create('FRAME');
   frame.exportAsync=async()=>Buffer.alloc(contract.EXPORT_CHUNK_BYTES+1,65);
   const call=r.message([{op:'export',nodeId:frame.id},{op:'set',nodeId:frame.id,props:{name:'must not run'}}]);
   const pending=r.host.ui.onmessage(call);
@@ -158,7 +87,7 @@ function receiptMessages(r,operations){
 }
 
 test('exact receipt lookup is read-only even after revocation and does not relay mixed-batch image or inspection data',async()=>{
-  const r=runtime();
+  const r=runtime({receive:async () => ({asset:{path:'/fixture/export.png'}})});
   const source=r.create('RECTANGLE');
   source.exportAsync=async()=>Uint8Array.of(1,2,3,4);
   const {call,query,key}=receiptMessages(r,[
@@ -166,10 +95,8 @@ test('exact receipt lookup is read-only even after revocation and does not relay
     {op:'export',nodeId:source.id},
     {op:'inspect',nodeId:source.id},
   ]);
-  await r.host.ui.onmessage({type:'init',requestId:randomUUID()});
-  assert.equal(r.sent.at(-1).receiptLookup,1);
-  await r.host.ui.onmessage(call);
-  const result=r.sent.at(-1).result;
+  assert.equal((await r.send({type:'init',requestId:randomUUID()})).receiptLookup,1);
+  const {result}=await r.send(call);
   assert.equal(result.results[1].asset.path,'/fixture/export.png');
   assert.equal(r.sent.find(m=>m.type==='canvas_export_chunk').data,'AQIDBA==');
   assert.equal(r.storage.get(key).state,'done');
@@ -179,11 +106,12 @@ test('exact receipt lookup is read-only even after revocation and does not relay
   const stored=JSON.stringify([...r.storage]);
   const creations=r.creations();
   // Extra fields must never execute operations, even if included in a lookup.
-  await r.host.ui.onmessage({...query,expiresAt:1,operations:[{op:'create',type:'FRAME'}]});
-  assert.deepEqual(JSON.parse(JSON.stringify(r.sent.at(-1))),{
+  const reply=await r.send({...query,expiresAt:1,operations:[{op:'create',type:'FRAME'}]});
+  assert.deepEqual(reply,{
     ...query,type:'canvas_receipt_result',state:'done',result:{
       fileKey:query.fileKey,pageId:query.pageId,completedOperations:3,
       deliverables:[{fileKey:query.fileKey,nodeId:result.results[0].id,name:'Saved card'}],
+      proofs:[{id:result.results[0].id,signature:result.proofs[0].signature}],
     },
   });
   assert.equal(r.creations(),creations);
@@ -191,27 +119,102 @@ test('exact receipt lookup is read-only even after revocation and does not relay
   assert.deepEqual(reads,[key]);
 });
 
+test('stopping after the canvas changed cannot erase a completed receipt',async()=>{
+  const r=runtime();
+  const {call,query,key}=receiptMessages(r,[{op:'create',type:'FRAME',props:{name:'Poster'},deliverable:true}]);
+  const gate=Promise.withResolvers(),writing=Promise.withResolvers(),save=r.host.clientStorage.setAsync;
+  r.host.clientStorage.setAsync=async(k,v)=>{
+    if(k===key && v.state==='done'){writing.resolve();await gate.promise;}
+    return save(k,v);
+  };
+  const pending=r.host.ui.onmessage(call);
+  await writing.promise;
+  assert.equal(r.creations(),1);
+  await r.host.ui.onmessage({type:'revoke_request',chatId:query.chatId,requestId:query.requestId,revokeId:'cancel'});
+  gate.resolve();
+  await pending;
+  assert.equal(r.storage.get(key).state,'done');
+  assert.equal(r.sent.at(-1).result.deliverables[0].name,'Poster');
+  const receipt=await r.send(query);
+  assert.equal(receipt.state,'done');
+  assert.equal(receipt.result.deliverables[0].nodeId,'4:21');
+  assert.equal(r.creations(),1);
+});
+
+test('a completed partial delivery protects a manual rename on live and recovered receipts',async()=>{
+  const r=runtime(), chat={};
+  const {call,query,key}=receiptMessages(r,[
+    {op:'create',type:'FRAME',as:'card',name:'Card',deliverable:true},
+    {op:'set',nodeId:'@card',name:'Ready'},
+    {op:'inspect',nodeId:'4:999'},
+  ]);
+  const {partial}=await r.send(call);
+  const [card]=r.host.currentPage.children;
+  const read=r.run;
+  const edit=[{op:'set',nodeId:card.id,props:{name:'Revised'},deliverable:true}];
+  const check=()=>checkOriginals(chat,binding,edit,{read,active() {}});
+  const {results:[{signature}]}=await read([{op:'check_delivery',nodeId:card.id,version:3}]);
+  assert.equal(partial.completedOperations,2);
+  assert.deepEqual(partial.proofs,[{id:card.id,signature}]);
+  rememberCanvasProofs(chat,binding,partial.proofs);
+  assert.deepEqual((await check()).changes,[]);
+  for (const current of [{id:card.id,type:'FRAME',signature},{id:card.id,type:'FRAME',name:'Card'}]) {
+    await assert.rejects(checkOriginals(chat,binding,edit,{
+      read:async()=>({...binding,results:[current]}),active() {},
+    }),/图层核验/);
+  }
+  card.name='User label';
+  const stored=r.storage.get(key).result;
+  stored.proofs=[{id:card.id,signature,characters:'private'}, {id:'4:999',signature}];
+  const recovered=await r.send(query);
+  assert.equal(recovered.state,'partial');
+  assert.deepEqual(recovered.result.proofs,[{id:card.id,signature}]);
+  assert.doesNotMatch(JSON.stringify(recovered),/private|User label|4:999/);
+  const {changes}=await check();
+  assert.equal(changes.length,1);
+  const [copy]=protectOriginals(changes,[{op:'set',nodeId:card.id,props:{opacity:0.7}}]).operations;
+  assert.equal(copy.op,'clone');
+  assert.equal(copy.props.name,'User label 副本');
+  assert.equal(card.name,'User label');
+});
+
+test('a newer partial write advances a full proof but a late receipt cannot roll it back',async()=>{
+  const {card,save,chat,run,check}=artwork();
+  await save();
+  const old=Object.values(chat.canvasProofs)[0].signature;
+  const ops=[{op:'set',nodeId:card.id,name:'Revised',deliverable:true},{op:'inspect',nodeId:'4:999'}];
+  await assert.rejects(run(ops,{originals:(await check(ops)).originals}),({partial})=>{
+    rememberCanvasProofs(chat,binding,partial.proofs,partial.deliverables);
+    return partial.completedOperations===1;
+  });
+  rememberCanvasProofs(chat,binding,[{id:card.id,signature:old}]);
+  const [proof]=Object.values(chat.canvasProofs);
+  assert.equal(proof.type,'FRAME');
+  assert.equal(proof.name,'Revised');
+  assert.deepEqual((await check(ops)).changes,[]);
+});
+
 test('missing, started, partial, evicted and mismatched receipts never produce completion',async()=>{
   const r=runtime();
   const {call,query,key}=receiptMessages(r,[{op:'create',type:'FRAME'},{op:'inspect',nodeId:'missing'}]);
   const unavailable=async(value=query)=>{
-    await r.host.ui.onmessage(value);
-    assert.equal(r.sent.at(-1).type,'canvas_receipt_result');
-    assert.equal(r.sent.at(-1).state,'unavailable');
-    assert.equal(r.sent.at(-1).result,undefined);
+    assert.deepEqual(await r.send(value),{...value,type:'canvas_receipt_result',state:'unavailable'});
   };
   await unavailable();
-  await r.host.ui.onmessage(call);
-  assert.match(r.sent.at(-1).error,/已完成 1 项/);
-  assert.equal(r.storage.get(key).state,'started');
-  await unavailable();
+  const failure=await r.send(call);
+  assert.match(failure.error,/已完成 1 项/);
+  assert.equal(r.storage.get(key).state,'partial');
+  assert.deepEqual(failure.partial.created,['4:21']);
+  assert.deepEqual(await r.send(query),{
+    ...query,type:'canvas_receipt_result',state:'partial',
+    result:{fileKey:query.fileKey,pageId:query.pageId,completedOperations:1,created:['4:21'],deliverables:[]},
+  });
   const completed={fileKey:query.fileKey,pageId:query.pageId,results:[{}],deliverables:[]};
-  r.storage.set(key,{state:'partial',digest:query.digest,result:completed});
-  await unavailable();
-  r.storage.set(key,{state:'done',digest:'b'.repeat(64),result:completed});
-  await unavailable();
-  r.storage.set(key,{state:'done',digest:query.digest,result:{...completed,pageId:'9:0'}});
-  await unavailable();
+  for(const prior of [{state:'started'},{state:'partial',result:completed},
+    {state:'done',digest:'b'.repeat(64),result:completed},{state:'done',result:{...completed,pageId:'9:0'}}]) {
+    r.storage.set(key,{digest:query.digest,...prior});
+    await unavailable();
+  }
   r.storage.set(key,{state:'done',digest:query.digest,result:completed});
   await unavailable({...query,tenantId:'4321',operationKey:query.operationKey.replace('1234/','4321/')});
   const count=r.sent.length;
@@ -237,6 +240,53 @@ test('missing, started, partial, evicted and mismatched receipts never produce c
   assert.equal(r.creations(),1);
 });
 
+test('only a fresh pre-mutation refusal is journaled and can be read from the exact target',async()=>{
+  const r=runtime();
+  const {call,query,key}=receiptMessages(r,[{op:'set',nodeId:'4:999',props:{x:8}}]);
+  const proof={fileKey:query.fileKey,pageId:query.pageId};
+  assert.deepEqual((await r.send(call)).notApplied,proof);
+  assert.equal(r.storage.get(key).state,'rejected');
+  assert.deepEqual(await r.send(query),{...query,type:'canvas_receipt_result',state:'rejected',notApplied:proof});
+  for(const invalid of [{...query,digest:'b'.repeat(64)},{...query,pageId:'9:0'}]){
+    assert.deepEqual(await r.send(invalid),{...invalid,type:'canvas_receipt_result',state:'unavailable'});
+  }
+  for(const digest of [call.digest,'b'.repeat(64)]){
+    const prior={state:'started',digest};
+    r.storage.set(key,prior);
+    const retry=await r.send(call);
+    assert.ok(retry.error);
+    assert.equal(retry.notApplied,undefined);
+    assert.equal(r.storage.get(key),prior);
+  }
+});
+
+test('the first setter can throw after changing a node even when no operation returned',async()=>{
+  const r=runtime(),n=r.create('FRAME');
+  const {call,query,key}=receiptMessages(r,[{op:'set',nodeId:n.id,props:{x:8}}]);
+  let writes=0,x=0;
+  Object.defineProperty(n,'x',{get:()=>x,set:value=>{x=value;writes++;throw Error('Setter failed');}});
+  const failed=await r.send(call);
+  assert.equal(x,8);
+  assert.ok(failed.error);
+  assert.equal(failed.notApplied,undefined);
+  assert.equal(r.storage.get(key).state,'started');
+  assert.equal((await r.send(query)).state,'unavailable');
+  await r.host.ui.onmessage(call);
+  assert.equal(writes,1);
+
+  // A later failed setter must not replace an earlier committed output.
+  const baseline=[{op:'set',nodeId:n.id,name:'Committed',deliverable:true}];
+  const {proofs:[{signature}]}=await r.run(baseline);
+  await assert.rejects(r.run([...baseline,{op:'set',nodeId:n.id,props:{name:'Unconfirmed',x:9},deliverable:true}]),
+    ({partial})=>{
+      assert.equal(n.name,'Unconfirmed');
+      assert.equal(partial.completedOperations,1);
+      assert.equal(partial.deliverables[0].name,'Committed');
+      assert.deepEqual(partial.proofs,[{id:n.id,signature}]);
+      return true;
+    });
+});
+
 test('existing mixed native text keeps fonts, weight, hyperlink and fills through local range edits',async()=>{
   const r=runtime();
   const prefix='周四 👍 报名。\n';
@@ -251,7 +301,7 @@ test('existing mixed native text keeps fonts, weight, hyperlink and fills throug
     {op:'text_edit',nodeId:n.id,text:'周五开始报名。'},
     {op:'text_ranges',nodeId:n.id},
   ];
-  const result=await executeOperations(r.host,binding,ops,()=>false);
+  const result=await r.run(ops);
   const body='通知：本周四 👍 报名。\nAp下ply 余量公开。周五开始报名。';
   assert.equal(n.characters,body);
   assert.deepEqual(loaded,[regular.fontName,boldLink.fontName]);
@@ -272,81 +322,299 @@ test('exact local font failures preserve original native text and create no fall
   const n=styledText(r,[['原字牌',regular]],'TEXT_PATH');
   const missing={family:regular.fontName.family,style:'Unavailable weight'};
   r.setFontWait(async font=>{if(font.style===missing.style)throw Error('native font error');});
-  await assert.rejects(executeOperations(r.host,binding,[
+  await assert.rejects(r.run([
     {op:'text_edit',nodeId:n.id,start:0,end:3,text:'新字牌',fontName:missing,deliverable:true},
-  ],()=>false),/字体不可用（Fixture Local CJK \/ Unavailable weight）/);
+  ]),/字体不可用（Fixture Local CJK \/ Unavailable weight）/);
   assert.equal(n.characters,'原字牌');
   const before=r.creations();
-  await assert.rejects(executeOperations(r.host,binding,[
+  await assert.rejects(r.run([
     {op:'create',type:'TEXT',props:{fontName:missing,characters:'新建文字'}},
-  ],()=>false),/Unavailable weight/);
+  ]),/Unavailable weight/);
   assert.equal(r.creations(),before);
-  const created=await executeOperations(r.host,binding,[
+  const created=await r.run([
     {op:'create',type:'TEXT',as:'local',props:{fontName:regular.fontName,characters:'新建文字'}},
     {op:'inspect',nodeId:'@local',fields:['fontName','characters']},
-  ],()=>false);
+  ]);
   assert.deepEqual(created.results[1].fontName,regular.fontName);
   assert.equal(created.results[1].characters,'新建文字');
-  const edited=await executeOperations(r.host,binding,[
+  const edited=await r.run([
     {op:'text_edit',nodeId:n.id,start:0,end:3,text:'星光主播',fontName:boldLink.fontName},
     {op:'text_ranges',nodeId:n.id},
-  ],()=>false);
+  ]);
   assert.equal(edited.results[1].characters,'星光主播');
   assert.deepEqual(edited.results[1].segments[0].fontName,boldLink.fontName);
   r.setFontWait(async font=>{throw Error(font.family);});
-  await assert.rejects(executeOperations(r.host,binding,[
+  await assert.rejects(r.run([
     {op:'text_edit',nodeId:n.id,text:'。'},
-  ],()=>false),/Fixture Local CJK \/ Heavy/);
+  ]),/Fixture Local CJK \/ Heavy/);
   assert.equal(n.characters,'星光主播');
 });
 
 test('replacements inherit the replaced style and a native font failure rolls back the insertion',async()=>{
   const r=runtime();
   const n=styledText(r,[['甲 ',regular],['报名',boldLink],[' 乙',regular]]);
-  const result=await executeOperations(r.host,binding,[
+  const result=await r.run([
     {op:'text_edit',nodeId:n.id,start:2,end:4,text:'开放报名'},
     {op:'text_ranges',nodeId:n.id,start:2,end:6},
-  ],()=>false);
+  ]);
   assert.equal(n.characters,'甲 开放报名 乙');
   assert.equal(result.results[1].segments[0].fontWeight,850);
   assert.deepEqual(result.results[1].segments[0].hyperlink,boldLink.hyperlink);
   n.setRangeFontName=()=>{throw Error('Native style assignment failed');};
-  await assert.rejects(executeOperations(r.host,binding,[
+  await assert.rejects(r.run([
     {op:'text_edit',nodeId:n.id,start:2,end:6,text:'预约',fontName:regular.fontName},
-  ],()=>false),/Native style assignment failed/);
+  ]),/Native style assignment failed/);
   assert.equal(n.characters,'甲 开放报名 乙');
   assert.deepEqual(n.getStyledTextSegments(['hyperlink'],2,6)[0].hyperlink,boldLink.hyperlink);
-});
-
-test('a same-node user edit during font loading prevents a stale range write',async()=>{
-  const r=runtime();
-  const n=styledText(r,[['旧值',regular]]);
-  const fontStarted=Promise.withResolvers();
-  const release=Promise.withResolvers();
-  r.setFontWait(()=>{fontStarted.resolve();return release.promise;});
-  const pending=executeOperations(r.host,binding,[
-    {op:'text_edit',nodeId:n.id,start:0,end:2,text:'助手修改'},
-  ],()=>false);
-  await fontStarted.promise;
-  n.characters='用户修改';
-  release.resolve();
-  await assert.rejects(pending,/目标文字已改变/);
-  assert.equal(n.characters,'用户修改');
 });
 
 test('text ranges use safe UTF-16 boundaries and paginate long content',async()=>{
   const r=runtime();
   const text='字'.repeat(11999)+'👍全文';
   const n=styledText(r,[[text,regular]]);
-  const first=(await executeOperations(r.host,binding,[{op:'text_ranges',nodeId:n.id}],()=>false)).results[0];
+  const first=(await r.run([{op:'text_ranges',nodeId:n.id}])).results[0];
   assert.equal(first.end,11999);
   assert.equal(first.length,text.length);
-  const second=(await executeOperations(r.host,binding,[{op:'text_ranges',nodeId:n.id,start:first.end}],()=>false)).results[0];
+  const second=(await r.run([{op:'text_ranges',nodeId:n.id,start:first.end}])).results[0];
   assert.equal(second.characters,'👍全文');
-  await assert.rejects(executeOperations(r.host,binding,[
+  await assert.rejects(r.run([
     {op:'text_edit',nodeId:n.id,start:12000,text:'字'},
-  ],()=>false),/UTF-16/);
+  ]),/UTF-16/);
   assert.equal(n.characters,text);
+});
+
+function artwork() {
+  const r = runtime(), card = r.host.createFrame();
+  Object.assign(card, {name:'Card', x:24, y:12, itemSpacing:4, visible:true});
+  const chat = {};
+  const run = (ops, guard) => r.run(ops,{guard});
+  const save = async () => {
+    const result = await run([{op:'set',nodeId:card.id,name:card.name,deliverable:true}]);
+    rememberCanvasProofs(chat, binding, result.proofs);
+  };
+  const check = (ops, options) => checkOriginals(chat, binding, ops, {read:run,active() {},...options});
+  return {r, card, chat, run, save, check};
+}
+
+for (const [type, field, original, manual] of [
+  ['RECTANGLE','strokeWeight',1,4],
+  ['FRAME','itemSpacing',8,24],
+  ['FRAME','primaryAxisAlignItems','MIN','CENTER'],
+  ['TEXT','textAlignHorizontal','LEFT','RIGHT'],
+]) test(`a manual ${field} change survives a stale write to the original`, async () => {
+  const {r, card, run, save, check} = artwork();
+  const child = r.create(type);
+  card.appendChild(child);
+  child[field] = original;
+  await save();
+  const edit = [{op:'set',nodeId:child.id,props:{[field]:original}}];
+  const {originals} = await check(edit);
+  child[field] = manual;
+  await assert.rejects(run(edit, {originals}), /现稿再次变化/);
+  assert.equal(child[field], manual);
+  const {changes} = await check(edit);
+  assert.equal(changes.length, 1);
+  assert.equal(protectOriginals(changes,edit).pending, true);
+  assert.equal(r.creations(), 2, 'checking a change must not create a copy');
+});
+
+for (const action of ['move outside selection', 'move outside delivery', 'edit another artwork', 'edit the same artwork', 'edit a new delivery', 'no change']) {
+  test('a batch rechecks its targets after export: ' + action, async () => {
+    const {host, create} = runtime(), card = create('FRAME'), other = create('FRAME'), title = create('TEXT');
+    const outside = action.startsWith('move');
+    const root = action === 'edit another artwork' ? other : card;
+    root.appendChild(title);
+    title.characters = 'Original';
+    const nodes = (action === 'move outside delivery' ? [] : root === other ? [card, other] : [card]).map(({id}) => ({id}));
+    const originals = outside || action === 'edit a new delivery' ? [] : (await executeOperations(host, binding,
+      nodes.map(({id}) => ({op:'check_delivery',nodeId:id,version:3})), () => false)).results;
+    card.exportAsync = async () => {
+      if (outside) other.appendChild(title);
+      else if (action !== 'no change') title.characters = 'Manual';
+      return Uint8Array.of(1);
+    };
+    const result = executeOperations(host, {...binding,nodes}, [
+      {op:'set',nodeId:card.id,name:'Renamed',deliverable:action !== 'move outside selection'},
+      {op:'export',nodeId:card.id,format:'PNG'},
+      {op:'set',nodeId:title.id,props:{characters:'Revised'}},
+    ], () => false, {guard:{originals}}, async () => ({}));
+    if (action === 'no change') {
+      assert.equal((await result).results.length, 3);
+      assert.equal(title.characters, 'Revised');
+    } else {
+      await assert.rejects(result, error => {
+        assert.match(error.message, outside ? /超出发送时的选区/ : /现稿再次变化/);
+        assert.equal(error.partial.completedOperations, 2);
+        if (action !== 'move outside selection') assert.equal(error.partial.deliverables[0].nodeId, card.id);
+        return true;
+      });
+      assert.equal(title.characters, outside ? 'Original' : 'Manual');
+    }
+    assert.equal(card.name, 'Renamed');
+  });
+}
+
+test('a deliberate reparent advances both artwork guards and permits later edits', async () => {
+  const {host, create} = runtime(), card = create('FRAME'), other = create('FRAME'), title = create('TEXT');
+  card.appendChild(title);
+  const nodes = [card,other].map(({id}) => ({id}));
+  const read = async () => (await executeOperations(host, binding,
+    nodes.map(({id}) => ({op:'check_delivery',nodeId:id,version:3})), () => false)).results;
+  const {proofs} = await executeOperations(host, {...binding,nodes}, [
+    {op:'set',nodeId:title.id,name:'Heading',width:120,deliverable:true},
+    {op:'reparent',nodeId:title.id,parentId:other.id},
+    {op:'set',nodeId:title.id,props:{characters:'Moved'}},
+  ], () => false, {guard:{originals:await read()}});
+  assert.equal(title.parent,other);
+  assert.equal(title.characters,'Moved');
+  assert.deepEqual(proofs.map(item=>item.signature), (await read()).map(item=>item.signature));
+});
+
+test('a trailing export cannot sign a user edit as the delivered state', async () => {
+  const {card, r, save, check} = artwork();
+  await save();
+  const ops = [{op:'set',nodeId:card.id,name:'Sent',deliverable:true},{op:'export',nodeId:card.id,format:'PNG'}];
+  const {originals} = await check(ops);
+  card.exportAsync = async () => { card.itemSpacing = 30; card.name = 'Manual'; return Uint8Array.of(1); };
+  const {proofs} = await executeOperations(r.host, binding, ops, () => false, {guard:{originals}}, async () => ({}));
+  assert.notEqual(proofs[0].signature, (await check(ops)).originals[0].signature);
+  assert.equal(proofs[0].name, 'Sent');
+  assert.equal(card.itemSpacing, 30);
+  card.name = 'Sent';
+  const latest = (await check(ops)).originals;
+  card.exportAsync = async () => { card.name = 'Private'; throw Error('export failed'); };
+  await assert.rejects(executeOperations(r.host, binding, ops, () => false, {guard:{originals:latest}}, async () => ({})),
+    ({partial}) => {
+      assert.equal(partial.completedOperations, 1);
+      assert.deepEqual(partial.proofs, latest);
+      assert.equal(partial.deliverables[0].name, 'Sent');
+      return !JSON.stringify(partial).includes('Private');
+    });
+});
+
+test('a style change redirects edits to a safe copy even after the artwork moved', async () => {
+  const {r, card, run, save, check} = artwork();
+  // An unavailable getter must not hide other changes.
+  Object.defineProperty(card, 'description', {get() { throw Error('Unavailable'); }});
+  await save();
+  const rename = [{op:'set',nodeId:card.id,name:'Updated'}];
+  Object.assign(card, {x:0,y:0});
+  assert.deepEqual((await check(rename)).changes, []);
+  card.itemSpacing = 16;
+  const {changes, originals} = await check(rename);
+  const {operations, targets} = protectOriginals(changes,rename);
+  const edit = () => run(operations, {originals,copyTargets:targets});
+  Object.assign(r.host.createFrame(), {x:600});
+  Object.assign(r.host.createFrame(), {x:250,y:160});
+  // A rotated neighbor extends into the first slot despite its local y.
+  Object.assign(r.host.createFrame(), {x:260,y:110,absoluteBoundingBox:{x:150,y:20,width:110,height:120}});
+  card.locked = true;
+  await assert.rejects(edit(),/无法安全复制/);
+  assert.equal(r.creations(),4);
+  delete card.locked;
+  const result = await edit();
+  assert.deepEqual([card.name,card.itemSpacing], ['Card',16]);
+  const copy = r.host.currentPage.children.at(-1);
+  assert.deepEqual([copy.name,copy.x], ['Updated',300]);
+  assert.deepEqual(result.proofs.map(p => p.id), [copy.id]);
+  assert.equal((await edit()).results[0].x,440);
+  const explicit = await run([{op:'clone',nodeId:card.id,props:{x:-20}}]);
+  assert.equal(explicit.results[0].x,-20);
+});
+
+test('mixed stroke and font values protect the actual side and styled range', async () => {
+  const {r, card, save, check} = artwork();
+  const text = styledText(r, [['Title',regular],['!',boldLink]]);
+  card.appendChild(text);
+  Object.assign(card, {strokeWeight:r.host.mixed, strokeTopWeight:2});
+  const rename = [{op:'set',nodeId:card.id,name:'New'}];
+  await save();
+  card.strokeTopWeight++;
+  assert.equal((await check(rename)).changes.length, 1);
+  card.strokeTopWeight--;
+  assert.equal((await check(rename)).changes.length, 0);
+  text.setRangeFontName(0,1,boldLink.fontName);
+  assert.equal(text.fontName, r.host.mixed);
+  assert.equal((await check(rename)).changes.length, 1);
+});
+
+test('legacy artwork proofs compare in their original format and protect newly observed properties', async () => {
+  // Captured from the two previous host algorithms for this exact frame.
+  for (const signature of ['3b71b94a','v2:8c3783c9']) {
+    const {card, chat, run, check} = artwork();
+    rememberCanvasProofs(chat, binding, [{id:card.id,name:card.name,type:card.type,signature}]);
+    const edit = [{op:'set',nodeId:card.id,props:{itemSpacing:8}}];
+    card.name = 'Hand edit';
+    const first = await check(edit);
+    card.itemSpacing++;
+    const retry = await check(edit);
+    assert.notEqual(first.changes[0].current.signature, retry.changes[0].current.signature,
+      'an earlier approval must not authorize another manual change');
+    Object.assign(card,{name:'Card',itemSpacing:4});
+    const {changes, originals} = await check(edit);
+    assert.deepEqual(changes, []);
+    card.itemSpacing = 12;
+    await assert.rejects(run(edit,{originals}), /现稿再次变化/);
+    assert.equal(Object.values(chat.canvasProofs)[0].signature, signature);
+    card.itemSpacing = 4;
+    const result = await run(edit,{originals});
+    assert.match(result.proofs[0].signature, /^v3:/);
+    rememberCanvasProofs(chat, binding, result.proofs);
+    assert.deepEqual((await check(edit)).changes, []);
+  }
+});
+
+test('an earlier host cannot confirm a newer artwork proof by dropping its version', async () => {
+  const {card, check, save} = artwork();
+  await save();
+  const rename = [{op:'set',nodeId:card.id,name:'Updated'}];
+  const {changes, originals} = await check(rename, {
+    async read([op]) {
+      assert.equal(op.version, 3);
+      // The old executor understood v2 and otherwise returned unversioned proofs.
+      return {...binding,results:[{id:card.id,name:card.name,type:card.type,signature:'3b71b94a',canCopy:false}]};
+    },
+  });
+  assert.deepEqual(originals, [{id:card.id,signature:'3b71b94a'}]);
+  assert.equal(protectOriginals(changes,rename).ask.length, 1);
+});
+
+test('a partial write with no saved artwork is rechecked and locked without inventing an edit', async () => {
+  const {card, chat, run, check} = artwork();
+  const edit = [{op:'set',nodeId:card.id,name:'Next'}];
+  const recheck = new Set([card.id]);
+  const verify = read => check(edit,{read,recheck});
+  const {changes, originals} = await verify(run);
+  assert.deepEqual(changes, []);
+  assert.equal(originals.length, 1);
+  assert.equal(chat.canvasProofs, undefined);
+  card.itemSpacing++;
+  await assert.rejects(run(edit,{originals}), /现稿再次变化/);
+  assert.equal(card.name, 'Card');
+  const item = {id:card.id,signature:'previous-host'};
+  const report = {...binding,results:[item]};
+  for (const bad of [{pageId:'9:0'}, {fileKey:'other'}, {results:[]},
+    ...[{id:'4:9'},{missing:true},{signature:''},{signature:1},{guardSignature:''}]
+      .map(change => ({results:[{...item,...change}]}))]) {
+    await assert.rejects(verify(async () => ({...report,...bad})), /核对|回读|找不到|核验/);
+  }
+});
+
+test('partial targets share bounded proof reads with saved artwork and never bypass its protection', async () => {
+  const {card, check, save} = artwork();
+  await save();
+  const recheck = new Set([card.id,...Array.from({length:50},(_,i) => '5:'+i)]);
+  const batches = [];
+  const result = await check([{op:'set',nodeId:card.id,name:'New'}],{
+    recheck,
+    async read(ops) {
+      batches.push(ops.length);
+      return {...binding,results:ops.map(({nodeId:id}) => ({id,signature:'previous-host'}))};
+    },
+  });
+  assert.deepEqual(batches,[50,1]);
+  assert.deepEqual(result.changes.map(item => item.nodeId),[card.id]);
+  assert.deepEqual(result.originals.map(item => item.id),[...recheck]);
 });
 
 test('a native linked instance is the only declared output after cloning its source',async()=>{
@@ -355,13 +623,13 @@ test('a native linked instance is the only declared output after cloning its sou
   source.name='原稿';
   const originalLabel=styledText(r,[['原字牌',regular]]);
   source.appendChild(originalLabel);
-  const first=await executeOperations(r.host,binding,[
+  const first=await r.run([
     {op:'clone',nodeId:source.id,as:'copy'},
     {op:'component_from_node',nodeId:'@copy',as:'master'},
     {op:'instance',nodeId:'@master',as:'output',props:{name:'简化一阶'},deliverable:true},
     {op:'set',nodeId:'@output',props:{name:'成品一阶'},deliverable:true},
     {op:'main_component',nodeId:'@output'},
-  ],()=>false);
+  ]);
   const instanceId=first.results[2].id;
   assert.deepEqual(first.deliverables,[{fileKey:'file-a',nodeId:instanceId,name:'成品一阶'}]);
   assert.deepEqual(first.results.at(-1),{nodeId:instanceId,mainComponentId:first.results[1].id});
@@ -370,27 +638,27 @@ test('a native linked instance is the only declared output after cloning its sou
   const output=await r.host.getNodeByIdAsync(instanceId);
   const master=await r.host.getNodeByIdAsync(first.results[1].id);
   const override=addNativeRanges(output.children[0],r.host.mixed,[['原字牌',regular]]);
-  await assert.rejects(executeOperations(r.host,binding,[
+  await assert.rejects(r.run([
     {op:'text_edit',nodeId:override.id,start:0,end:3,text:'星光主播',deliverable:source.id},
-  ],()=>false),/祖先图层/);
+  ]),/祖先图层/);
   assert.equal(override.characters,'原字牌');
-  const followup=await executeOperations(r.host,binding,[
+  const followup=await r.run([
     {op:'text_edit',nodeId:override.id,start:0,end:3,text:'星光主播',deliverable:instanceId},
     {op:'main_component',nodeId:instanceId},
-  ],()=>false);
+  ]);
   assert.equal(override.characters,'星光主播');
   assert.equal(originalLabel.characters,'原字牌');
   assert.equal(master.children[0].characters,'原字牌');
   assert.deepEqual(followup.deliverables,first.deliverables);
   assert.deepEqual(followup.results.at(-1),first.results.at(-1));
-  const removed=await executeOperations(r.host,binding,[
+  const removed=await r.run([
     {op:'set',nodeId:instanceId,props:{name:'临时件'},deliverable:true},
     {op:'remove',nodeId:instanceId},
-  ],()=>false);
+  ]);
   assert.deepEqual(removed.deliverables,[]);
-  await assert.rejects(executeOperations(r.host,binding,[
+  await assert.rejects(r.run([
     {op:'inspect',nodeId:source.id,deliverable:true},
-  ],()=>false),/成功写入/);
+  ]),/成功写入/);
 });
 
 test('a width-only set retains HEIGHT mode and the host can read the resulting height',async()=>{
@@ -411,12 +679,12 @@ test('a width-only set retains HEIGHT mode and the host can read the resulting h
     n.height=height;
     n.textAutoResize='NONE';
   };
-  const result=await executeOperations(r.host,binding,[
+  const result=await r.run([
     {op:'set',nodeId:n.id,width:220},
     {op:'inspect',nodeId:n.id,fields:['width','height','textAutoResize']},
     {op:'set',nodeId:n.id,width:320},
     {op:'inspect',nodeId:n.id,fields:['width','height','textAutoResize']},
-  ],()=>false);
+  ]);
   assert.deepEqual(result.results.slice(1).filter(result=>result.textAutoResize).map(result=>[
     result.width,result.height,result.textAutoResize,
   ]),[[220,72,'HEIGHT'],[320,48,'HEIGHT']]);
@@ -436,19 +704,19 @@ test('replacing an image fill keeps the editable design and its original fill tr
   title.characters='原生正文';
   const { fills:originalFills, ...originalLayer }=bitmap;
   const read={op:'export_image_fill',nodeId:bitmap.id,fillIndex:1};
-  const source=await executeOperations(r.host,binding,[read],()=>false);
+  const source=await r.run([read]);
   assert.deepEqual(source.results,[{nodeId:bitmap.id,fillIndex:1,image:{base64:Buffer.from('original').toString('base64')}}]);
   assert.deepEqual(source.deliverables,[]);
   assert.strictEqual(bitmap.fills,originalFills);
   const edit={op:'replace_image_fill',nodeId:bitmap.id,assetId:'registered',_imageBase64:'AQI=',deliverable:design.id};
   for (const [fillIndex,error] of [[undefined,/多个图片填充/],[0,/没有图片填充/],[-1,/没有图片填充/],[1.5,/没有图片填充/]]) {
-    await assert.rejects(executeOperations(r.host,binding,[{...edit,fillIndex}],()=>false),error);
+    await assert.rejects(r.run([{...edit,fillIndex}]),error);
     assert.strictEqual(bitmap.fills,originalFills);
   }
-  await assert.rejects(executeOperations(r.host,binding,[{...edit,fillIndex:1,deliverable:title.id}],()=>false),/祖先图层/);
+  await assert.rejects(r.run([{...edit,fillIndex:1,deliverable:title.id}]),/祖先图层/);
   assert.strictEqual(bitmap.fills,originalFills);
 
-  const { deliverables, results:[updated] }=await executeOperations(r.host,binding,[{...edit,fillIndex:1}],()=>false);
+  const { deliverables, results:[updated] }=await r.run([{...edit,fillIndex:1}]);
   const { fills, ...layer }=bitmap;
   assert.deepEqual(layer,originalLayer);
   assert.deepEqual(design.children.map(node=>node.id),[bitmap.id,title.id]);
@@ -460,101 +728,97 @@ test('replacing an image fill keeps the editable design and its original fill tr
   assert.deepEqual(deliverables,[{fileKey:binding.fileKey,nodeId:design.id,name:design.name}]);
 
   bitmap.fills=[solid,crop];
-  await executeOperations(r.host,binding,[edit],()=>false);
+  await r.run([edit]);
   assert.deepEqual(bitmap.fills,[solid,{...crop,imageHash:'0102'}]);
 });
 
-test('canvas MCP advertises native operations without a caller-supplied receipt ID',()=>{
-  const tool=canvasTools.find(tool=>tool.name==='figma_operations');
-  assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(),['description','operations']);
-  assert.deepEqual(tool.inputSchema.required,['operations','description']);
-  assert.equal(tool.annotations.idempotentHint,false);
-  const props=tool.inputSchema.properties.operations.items.properties;
-  for(const op of ['component_from_node','text_edit','text_ranges','export_image_fill','replace_image_fill'])assert.ok(props.op.enum.includes(op));
-  assert.equal(props.as.type,'string');
-  assert.equal(props.as.pattern,'^[A-Za-z0-9_-]{1,80}$');
-  assert.match(props.as.description,/unique within this batch/);
-  assert.match(props.as.description,/"@alias"/);
-  assert.deepEqual(props.fillIndex,{type:'integer',minimum:0});
-  assert.equal(props.start.type,'integer');
-  assert.deepEqual(props.fontName.required,['family','style']);
-  assert.deepEqual(props.deliverable.anyOf.map(option=>option.type),['boolean','string']);
-});
-test('foreign pages, native-object access and script input cannot cross structured boundary',async()=>{
-  const r=runtime();await assert.rejects(executeOperations(r.host,binding,[{op:'set',nodeId:'other',props:{name:'changed'}}],()=>false),/不属于/);
-  await assert.rejects(executeOperations(r.host,binding,[{op:'inspect',nodeId:'page',fields:['parent']}],()=>false),/允许范围/);
-  await assert.rejects(executeOperations(r.host,binding,[{op:'run_figma_code',code:"globalThis.figma.getNodeById('other').name='changed'"}],()=>false),/不支持/);
-  assert.equal(r.foreign.name,'untouched');
-  r.setPage({id:'9:0',type:'PAGE'});await r.host.ui.onmessage(r.message([{op:'create',type:'FRAME'}]));assert.match(r.sent.at(-1).error,/页面已改变/);assert.equal(r.creations(),0);
-});
 test('a read-only canvas explains how to recover and requires a new write after access changes',async()=>{
   const limits={readOnly:true},r=runtime(limits);
   const write=r.message([{op:'create',type:'FRAME'}]);
-  await r.host.ui.onmessage(write);
-  assert.match(r.sent.at(-1).error,/编辑权限.*已完成 0 项/);
+  assert.match((await r.send(write)).error,/编辑权限.*已完成 0 项/);
   limits.readOnly=false;
   await r.host.ui.onmessage(write);
   assert.equal(r.creations(),0);
   await r.host.ui.onmessage(r.message(write.operations));
   assert.equal(r.creations(),1);
 });
-test('revocation stops queued operations and mutations after awaited font loading',async()=>{
-  const r=runtime();let release; r.setFontWait(()=>new Promise(resolve=>release=resolve));
-  const first=r.host.ui.onmessage(r.message([{op:'create',type:'TEXT',props:{fontName:{family:'Inter',style:'Regular'},characters:'must not be set'}}]));
-  for(let i=0;i<20&&!release;i++)await new Promise(res=>setTimeout(res,1));assert.ok(release);
-  const queued=r.host.ui.onmessage(r.message([{op:'create',type:'FRAME'}]));
-  await r.host.ui.onmessage({type:'revoke_request',chatId:'chat',requestId:'request',revokeId:'revocation'});
-  const countAtAcknowledgement=r.creations();assert.equal(r.sent.at(-1).type,'request_revoked');release();await Promise.all([first,queued]);
-  assert.equal(r.creations(),countAtAcknowledgement);assert.equal(r.host.currentPage.children.length,0);assert.equal(r.sent.filter(m=>m.type==='canvas_result'&&m.error).length,2);
-});
-
-
-test('a hung font releases the canvas queue and a late load cannot mutate the partial result',async()=>{
-  const r=runtime({waitMs:15,totalMs:100});let release;r.setFontWait(()=>new Promise(resolve=>release=resolve));
-  const first=r.host.ui.onmessage(r.message([{op:'create',type:'FRAME'},{op:'create',type:'TEXT',props:{fontName:{family:'Inter',style:'Regular'},characters:'late write forbidden'}}]));
-  const read=r.host.ui.onmessage(r.message([{op:'inspect',nodeId:'page',children:true}]));await Promise.all([first,read]);
-  const receipts=r.sent.filter(m=>m.type==='canvas_result');assert.match(receipts[0].error,/字体加载.*超时/);assert.equal(receipts[1].result.results[0].children.length,1);assert.equal(r.creations(),1);
-  release();await new Promise(resolve=>setTimeout(resolve,0));assert.equal(r.creations(),1);assert.equal(r.host.currentPage.children[0].type,'FRAME');
-});
-
-
-test('a call that expires in the queue never starts a later canvas mutation',async()=>{
-  const r=runtime({waitMs:25,totalMs:100});r.setFontWait(()=>new Promise(()=>{}));
-  const first=r.host.ui.onmessage(r.message([{op:'create',type:'TEXT',props:{fontName:{family:'Inter',style:'Regular'},characters:'blocked'}}]));
-  const queued=r.message([{op:'create',type:'FRAME'}]);queued.expiresAt=Date.now()+10;
-  await Promise.all([first,r.host.ui.onmessage(queued)]);
-  assert.equal(r.creations(),0);assert.match(r.sent.at(-1).error,/已过期/);
-});
-
-
-test('snapshot refuses a selection larger than its supported context instead of truncating it',async()=>{
-  const r=runtime();r.host.currentPage.selection=Array.from({length:13},(_,i)=>({id:'n'+i}));
-  await r.host.ui.onmessage({type:'snapshot',requestId:'capture'});
-  const {type,requestId,error}=r.sent.at(-1);
-  assert.equal(type,'error');
-  assert.equal(requestId,'capture');
-  assert.match(error,/消息未发送：最多可附带 12 个图层/);
-});
-
-test('a preview export failure reports that the message was not sent', async () => {
-  const {host,sent,create}=runtime();
-  const selected=create('FRAME');
-  selected.exportAsync=async()=>{throw Error('Native export failure');};
-  host.currentPage.selection=[selected];
-  await host.ui.onmessage({type:'snapshot',requestId:'capture'});
-  const {type,requestId,error}=sent.at(-1);
-  assert.equal(type,'error');
-  assert.equal(requestId,'capture');
-  assert.equal(error,'无法预览所选图层，消息未发送。请调整选区后重试。');
-});
-
-test('send-time viewport reaches MCP with or without selected layers and rejects malformed bounds', async () => {
+test('revocation stops queued operations and a pending font load before any mutation', async () => {
   const r = runtime();
-  const viewport = r.host.viewport;
-  await r.host.ui.onmessage({ type: 'snapshot', requestId: 'capture' });
-  const body = { requestId: randomUUID(), prompt: 'design', selection: r.sent.at(-1).selection };
-  const selection = validateTurn(body);
-  assert.deepEqual(figmaContext(selection).viewport, viewport);
+  const loading = Promise.withResolvers(), font = Promise.withResolvers();
+  r.setFontWait(() => { loading.resolve(); return font.promise; });
+  const first = r.host.ui.onmessage(r.message([{op:'create',type:'TEXT',props:{characters:'Blocked'}}]));
+  await loading.promise;
+  const queued = r.host.ui.onmessage(r.message([{op:'create',type:'FRAME'}]));
+  const revoked=await r.send({type:'revoke_request',chatId:'chat',requestId:'request',revokeId:'revocation'});
+  assert.equal(revoked.type,'request_revoked');
+  font.resolve();
+  await Promise.all([first,queued]);
+  assert.equal(r.creations(),0);
+  assert.equal(r.host.currentPage.children.length,0);
+  assert.equal(r.sent.filter(m=>m.type==='canvas_result'&&m.error).length,2);
+});
+
+test('a stalled font times out before writing, skips expired work and releases queued reads', async () => {
+  const r = runtime({waitMs:25,totalMs:100});
+  const font = Promise.withResolvers();
+  r.setFontWait(() => font.promise);
+  const first = r.message([{op:'create',type:'FRAME'},{op:'create',type:'TEXT',props:{characters:'Blocked'}}]);
+  const queued = r.message([{op:'create',type:'FRAME'}]);
+  const read = r.message([{op:'inspect',nodeId:'page',children:true}]);
+  queued.expiresAt = Date.now()+10;
+  await Promise.all([first,queued,read].map(message => r.host.ui.onmessage(message)));
+  const [timeout,expired,inspected] = r.sent.filter(m => m.type==='canvas_result');
+  assert.match(timeout.error,/字体加载.*超时/);
+  assert.match(expired.error,/已过期/);
+  assert.deepEqual({...expired.notApplied},{fileKey:binding.fileKey,pageId:binding.pageId});
+  assert.equal(inspected.result.results[0].children.length,0);
+  font.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(r.creations(),0);
+});
+
+test('send snapshots retain all IDs, bound previews and stop before truncating an oversized selection', async () => {
+  const { host, send, create } = runtime();
+  let exports = 0;
+  const nodes = Array.from({ length: contract.MAX_SELECTION + 1 }, () => {
+    const node = create('TEXT');
+    node.characters = 'x'.repeat(12000);
+    node.exportAsync = async () => { exports++; return Uint8Array.of(1); };
+    return node;
+  });
+  for (const count of [13, 24, contract.MAX_SELECTION]) {
+    exports = 0;
+    host.currentPage.selection = nodes.slice(0, count);
+    const {selection}=await send({type:'snapshot',requestId:'capture'});
+    const captured = validateTurn({ requestId: randomUUID(), prompt: 'Update the dates', selection });
+    assert.deepEqual(Array.from(captured.nodes, n => n.id), nodes.slice(0,count).map(n => n.id));
+    assert.ok(captured.nodes.every(n => n.textTruncated));
+    assert.ok(captured.nodes.reduce((sum,n) => sum + n.text.length,0) <= 48000);
+    assert.equal(exports, 3);
+  }
+  host.currentPage.selection = nodes;
+  assert.match((await send({type:'snapshot',requestId:'overflow'})).error, /消息未发送：最多可附带 100 个图层/);
+  const {selection}=await send({type:'snapshot',requestId:'only',detached:true});
+  assert.equal(selection.detached, true);
+  assert.equal(selection.nodes.length, 0);
+  assert.equal(exports, 3);
+  assert.equal(host.currentPage.selection.length, nodes.length);
+});
+
+test('a page link sends an empty selection with its viewport and rejects invalid bounds', async () => {
+  const {host,send} = runtime();
+  const {currentPage:page,viewport} = host;
+  page.selection = [page];
+  let exports = 0;
+  page.exportAsync = async () => { exports++; };
+  const {type,selection} = await send({type:'snapshot',requestId:'capture'});
+  assert.equal(type,'snapshot');
+  assert.equal(exports,0);
+  assert.deepEqual([selection.fileKey,selection.pageId,selection.pageName],['file-a',page.id,page.name]);
+  assert.equal(selection.total,0);
+  assert.equal(selection.nodes.length,0);
+  const body = {requestId:randomUUID(),prompt:'design',selection};
+  assert.deepEqual(figmaContext(validateTurn(body)).viewport, viewport);
   body.selection.nodes = [{ id: '1:2', type: 'TEXT', name: 'Button' }];
   body.selection.total = 1;
   assert.deepEqual(figmaContext(validateTurn(body), [], '1:2').viewport, viewport);
@@ -567,52 +831,33 @@ test('send-time viewport reaches MCP with or without selected layers and rejects
   assert.ok(!('viewport' in figmaContext(validateTurn(body))));
 });
 
-test('a selected page deep link produces an empty layer snapshot bound to that page', async () => {
-  const r = runtime();
-  const page = r.host.currentPage;
-  page.selection = [page];
-  let exports = 0;
-  page.exportAsync = async () => { exports++; throw Error('Page preview needs scene node bounds'); };
-  await r.host.ui.onmessage({ type: 'snapshot', requestId: 'capture' });
-  const snapshot = r.sent.at(-1);
-  assert.equal(snapshot.type, 'snapshot');
-  assert.equal(snapshot.selection.fileKey, 'file-a');
-  assert.equal(snapshot.selection.pageId, page.id);
-  assert.equal(snapshot.selection.pageName, page.name);
-  assert.equal(snapshot.selection.total, 0);
-  assert.equal(snapshot.selection.nodes.length, 0);
-  assert.equal(exports, 0);
-});
-
 test('snapshot keeps selected scene node metadata when bounds cannot produce a finite preview', async () => {
   const r = runtime();
-  const unbounded = r.create('FRAME'), finite = r.create('TEXT');
-  Object.assign(unbounded, { width: NaN, height: Infinity, x: NaN, y: 10 });
+  const unbounded = Object.assign(r.create('FRAME'), { width:NaN, height:Infinity, x:NaN, y:10 });
   let invalidExports = 0;
   unbounded.exportAsync = async () => { invalidExports++; throw Error('Invalid preview size'); };
-  Object.assign(finite, { width: 1536, height: 512, characters: 'selected text' });
+  const finite = Object.assign(r.create('TEXT'), { width:1536, height:512, characters:'selected text' });
   let scale;
   finite.exportAsync = async options => { scale = options.constraint.value; return Uint8Array.of(1, 2); };
   r.host.currentPage.selection = [unbounded, finite];
-  await r.host.ui.onmessage({ type: 'snapshot', requestId: 'capture' });
-  const { type, selection } = r.sent.at(-1);
-  const [first, second] = selection.nodes;
+  const {type,selection} = await r.send({type:'snapshot',requestId:'capture'});
   assert.equal(type, 'snapshot');
   assert.equal(selection.total, 2);
-  assert.equal(first.id, unbounded.id);
-  assert.equal(first.width, undefined);
-  assert.equal(first.height, undefined);
-  assert.equal(first.x, undefined);
-  assert.equal(first.y, 10);
-  assert.equal(first.previewDataUrl, undefined);
   assert.equal(invalidExports, 0);
-  assert.equal(second.text, 'selected text');
-  assert.equal(second.previewDataUrl, 'data:image/png;base64,AQI=');
+  assert.deepEqual(selection.nodes,[
+    {id:unbounded.id,type:'FRAME',name:'FRAME',width:undefined,height:undefined,x:undefined,y:10},
+    {id:finite.id,type:'TEXT',name:'TEXT',width:1536,height:512,x:0,y:0,text:'selected text',textTruncated:false,
+      previewDataUrl:'data:image/png;base64,AQI='},
+  ]);
   assert.equal(scale, 0.5);
+  finite.exportAsync = async () => { throw Error('Native export failure'); };
+  assert.deepEqual(await r.send({type:'snapshot',requestId:'retry'}), {
+    type:'snapshot',requestId:'retry',error:'无法预览所选图层，消息未发送。请调整选区后重试。',
+  });
 });
 
 test('snapshot skips exports at zero budget and allocates remaining bytes in selection order', async () => {
-  const { host, sent, create } = runtime();
+  const { host, send, create } = runtime();
   let exports = 0;
   const nodes = [3, 2, 1, 1].map(size => {
     const node = create('TEXT');
@@ -625,16 +870,14 @@ test('snapshot skips exports at zero budget and allocates remaining bytes in sel
     return node;
   });
   host.currentPage.selection = nodes;
-  await host.ui.onmessage({ type: 'snapshot', requestId: 'full', previewBudget: 0 });
+  const {selection:full} = await send({type:'snapshot',requestId:'full',previewBudget:0});
   assert.equal(exports, 0);
-  const full = sent.at(-1).selection;
   assert.equal(full.total, 4);
   assert.equal(full.nodes[0].text, '标题');
-  assert.deepEqual(structuredClone(full.viewport), host.viewport);
+  assert.deepEqual(full.viewport, host.viewport);
   assert.ok(full.nodes.every(node => !node.previewDataUrl));
-  await host.ui.onmessage({ type: 'snapshot', requestId: 'partial', previewBudget: 4 });
+  const {selection:partial} = await send({type:'snapshot',requestId:'partial',previewBudget:4});
   assert.equal(exports, 3);
-  const partial = sent.at(-1).selection;
   assert.deepEqual(Array.from(partial.nodes, node => !!node.previewDataUrl), [true, false, true, false]);
 });
 
@@ -643,8 +886,8 @@ test('send snapshots pin parallel turns to their own pages without changing focu
   let loads=0;
   home.loadAsync=async()=>{loads++;};
   const visible={...home,id:'9:0',children:[],selection:[]};
-  const snapshot=async()=>{
-    const chatId=randomUUID(),requestId=randomUUID();
+  const snapshot=async(chatId=randomUUID())=>{
+    const requestId=randomUUID();
     await r.host.ui.onmessage({type:'snapshot',chatId,requestId});
     return {chatId,requestId,pageId:r.host.currentPage.id};
   };
@@ -657,9 +900,24 @@ test('send snapshots pin parallel turns to their own pages without changing focu
     return r.sent.find(result=>result.callId===msg.callId);
   };
   const component=r.create('COMPONENT');
-  const first=await snapshot();
+  const first=await snapshot('');
+  first.chatId=randomUUID();
+  const slow=Promise.withResolvers();
+  component.exportAsync=()=>slow.promise;
+  home.selection=[component];
+  const stale={chatId:randomUUID(),requestId:randomUUID(),pageId:home.id,nodes:[{id:component.id}]};
+  const released={...stale,chatId:randomUUID(),requestId:randomUUID()};
+  const pending=[stale,released].map(turn=>r.host.ui.onmessage({type:'snapshot',...turn}));
+  await r.host.ui.onmessage({type:'release-page',...released});
   r.setPage(visible);
-  const second=await snapshot();
+  const second=await snapshot('');
+  second.chatId=stale.chatId;
+  const bind = async turn => r.host.ui.onmessage({type:'bind-page',...turn,snapshotId:turn.requestId});
+  await bind(second);
+  await bind({...first,requestId:randomUUID()});
+  await bind(first);
+  slow.resolve(Uint8Array.of(0));
+  await Promise.all(pending);
   const [a,b]=await Promise.all([
     run(first,[{op:'instance',nodeId:component.id,props:{name:'A'}},{op:'inspect',nodeId:'page',children:true}]),
     run(second,[{op:'create',type:'FRAME',props:{name:'B'}}]),
@@ -673,6 +931,8 @@ test('send snapshots pin parallel turns to their own pages without changing focu
   assert.deepEqual(home.children.map(n=>n.name),['COMPONENT','A']);
   const create=[{op:'create',type:'FRAME'}];
   const count=r.creations();
+  assert.match((await run(stale,create)).error,/绑定已失效/);
+  assert.match((await run(released,create)).error,/绑定已失效/);
   assert.match((await run(first,[{...create[0],parentId:visible.children[0].id}])).error,/不属于/);
   assert.match((await run(first,create,false)).error,/页面已改变/);
   assert.match((await run({...first,pageId:visible.id},create)).error,/绑定已失效/);
@@ -687,125 +947,13 @@ test('a removed original page and failed insertion never leave new nodes on the 
   original.loadAsync=async()=>{};
   const visible={...original,id:'9:0',children:[]};
   r.setPage(visible);
-  const create=()=>executeOperations(r.host,binding,[{op:'create',type:'FRAME'}],()=>false,{boundPage:original});
+  const create=()=>r.run([{op:'create',type:'FRAME'}],{target:{page:original,nodes:new Map()}});
   original.appendChild=()=>{throw Error('read-only');};
   await assert.rejects(create(),/只读/);
   assert.equal(visible.children.length,0);
   original.removed=true;
   await assert.rejects(create(),/页面已改变/);
   assert.equal(r.creations(),1);
-});
-
-test('parallel production verifies three editable posters and 174 keyed instances across a checkpoint',async()=>{
-  const {trackDelivery,invalidateDelivery}=await import('../bridge/doubao-delivery.js');
-  const r=runtime(),frames=r.host.currentPage;
-  frames.loadAsync=async()=>{};
-  const posters={...frames,id:'9:0',children:[]};
-  const visible={...frames,id:'9:9',children:[]};
-  const masters=['light','full'].map(name=>{
-    const master=r.create('COMPONENT');
-    master.name=name;
-    master.appendChild(Object.assign(r.create('TEXT'),{characters:'sample'}));
-    return master;
-  });
-  r.setPage(visible);
-  const task=page=>{
-    let chat={events:[]};
-    const scope={...binding,pageId:page.id,chatId:randomUUID(),requestId:randomUUID()};
-    const execute=ops=>executeOperations(r.host,scope,ops,()=>false,{boundPage:page});
-    const delivery=args=>trackDelivery(chat,scope,args,{read:execute,active(){},save:plan=>chat.delivery=plan});
-    const write=async ops=>{
-      const callId=randomUUID(),requestId=scope.requestId;
-      if(chat.delivery)invalidateDelivery(chat.delivery,ops);
-      chat.events.push({kind:'canvas_started',requestId,data:{binding:{...scope},callId,writes:true}});
-      const result=await execute(ops);
-      chat.events.push({kind:'canvas_finished',requestId,data:{callId,state:'done',result}});
-      return result;
-    };
-    return {delivery,write,restart:()=>{chat=JSON.parse(JSON.stringify(chat));scope.requestId=randomUUID();}};
-  };
-  const daily=task(posters),variants=task(frames);
-  async function makePosters(){
-    const items=['day1','day2','day3'].map(key=>({key,name:key,type:'FRAME',text:key}));
-    await daily.delivery({action:'plan',items});
-    const links=[];
-    for(const item of items){
-      const result=await daily.write([
-        {op:'create',type:'FRAME',as:'poster',props:{name:item.key},deliverable:true},
-        {op:'create',type:'TEXT',parentId:'@poster',props:{characters:item.key}},
-      ]);
-      links.push({key:item.key,nodeId:result.deliverables[0].nodeId});
-    }
-    assert.equal((await daily.delivery({action:'verify',links})).summary.verified,3);
-    await daily.write([{op:'set',nodeId:posters.children[0].children[0].id,props:{characters:'user edit'}}]);
-    assert.equal((await daily.delivery({action:'status'})).summary.review,3);
-    posters.children[1].children[0].visible=false;
-    posters.children[2].remove();
-    const changed=await daily.delivery({action:'verify'});
-    assert.deepEqual(changed.items.map(i=>i.state),['changed','changed','missing']);
-  }
-  async function makeVariants(){
-    const items=Array.from({length:87},(_,i)=>masters.map(m=>({key:i+'-'+m.name,name:String(i),type:'INSTANCE'}))).flat();
-    await variants.delivery({action:'plan',items});
-    let count=0;
-    while(count<items.length){
-      const batch=items.slice(count,count+(count===0?4:34));
-      const result=await variants.write(batch.map((item,i)=>({op:'instance',nodeId:masters[i%2].id,
-        props:{name:item.name},deliverable:true})));
-      const links=batch.map((item,i)=>({key:item.key,nodeId:result.deliverables[i].nodeId,mainComponentId:masters[i%2].id}));
-      count+=batch.length;
-      const check=await variants.delivery({action:'verify',links});
-      assert.equal(check.summary.verified,count);
-      if(count===4){
-        variants.restart();
-        const resumed=await variants.delivery({action:'verify'});
-        assert.equal(resumed.summary.remaining,170);
-        await assert.rejects(variants.delivery({action:'verify',links:[{...links[0],key:items[4].key}]}),/重复计入/);
-        await assert.rejects(variants.delivery({action:'verify',links:[{...links[0],mainComponentId:masters[1].id}]}),/关联/);
-      }
-    }
-    const final=await variants.delivery({action:'verify'});
-    assert.deepEqual(final.summary,{total:174,verified:174,remaining:0,review:0});
-    assert.equal(new Set(final.items.map(i=>i.nodeId)).size,174);
-    assert.equal(frames.children.filter(n=>n.type==='INSTANCE').length,174);
-  }
-  await Promise.all([makePosters(),makeVariants()]);
-  assert.equal(r.host.currentPage,visible);
-  assert.equal(visible.children.length,0);
-});
-
-test('bitmap wrappers, hidden text, incorrect masters and incorrect layer names cannot verify',async()=>{
-  const {trackDelivery}=await import('../bridge/doubao-delivery.js');
-  const r=runtime(),chat={events:[]},frame=r.create('FRAME');
-  frame.appendChild(Object.assign(r.create('RECTANGLE'),{fills:[{type:'IMAGE'}]}));
-  const master=r.create('COMPONENT');
-  master.appendChild(Object.assign(r.create('TEXT'),{characters:'real'}));
-  const instance=master.createInstance();
-  const call=args=>trackDelivery(chat,binding,args,{
-    read:ops=>executeOperations(r.host,binding,ops,()=>false),active(){},save:plan=>chat.delivery=plan,
-  });
-  const items=[{key:'poster',name:frame.name,type:'FRAME'},{key:'sample',name:instance.name,type:'INSTANCE'}];
-  await call({action:'plan',items});
-  const links=[{key:'poster',nodeId:frame.id,existing:true},{key:'sample',nodeId:instance.id,existing:true,mainComponentId:master.id}];
-  instance.getMainComponentAsync=async()=>null;
-  assert.equal((await call({action:'verify',links})).summary.verified,0);
-  instance.getMainComponentAsync=async()=>master;
-  instance.name='different';
-  assert.equal((await call({action:'verify'})).summary.verified,0);
-  instance.name=items[1].name;
-  assert.equal((await call({action:'verify'})).summary.verified,1);
-});
-
-test('invalid structured properties and queries are checked before any new node exists', async () => {
-  for (const [bad, reason] of [
-    [{op:'create', type:'TEXT', props:{character:'wrong key'}}, /characters/],
-    [{op:'inspect', fields:['unsupported']}, /读取字段/],
-    [{op:'inspect', children:true, offset:-1}, /offset/],
-  ]) {
-    const r=runtime();
-    await assert.rejects(executeOperations(r.host,binding,[{op:'create',type:'FRAME'},bad],()=>false),reason);
-    assert.equal(r.creations(),0);
-  }
 });
 
 test('paged reads keep the original page and include matching results beyond the first 200',async()=>{
@@ -821,7 +969,7 @@ test('paged reads keep the original page and include matching results beyond the
   page.loadAsync=async()=>{};
   const visible={...page,id:'9:0',children:[]};
   r.setPage(visible);
-  const run=operations=>executeOperations(r.host,binding,operations,()=>false,{boundPage:page});
+  const run=operations=>r.run(operations,{target:{page,nodes:new Map()}});
   const query={op:'inspect',nodeId:list.id,children:true,fields:['primaryAxisSizingMode','counterAxisSizingMode']};
   const match={op:'find',nodeId:list.id,name:'Row'};
   const {results:[first,last,all,rest,empty,filtered]}=await run([
@@ -843,4 +991,119 @@ test('paged reads keep the original page and include matching results beyond the
   for(const offset of [-1,1.5,'10',null])await assert.rejects(run([{...match,offset}]),/offset/);
   assert.equal(r.host.currentPage,visible);
   assert.equal(visible.children.length,0);
+});
+
+test('internal ownership checks and writes cannot cross the bound page',async()=>{
+  const r=runtime();
+  const design=r.create('FRAME'),group=r.create('FRAME'),title=r.create('TEXT');
+  design.appendChild(group);
+  group.appendChild(title);
+  const result=await r.run([
+    {op:'inspect',nodeId:title.id,fields:['id'],ancestors:true},
+    {op:'inspect',nodeId:title.id,fields:['id']},
+  ]);
+  assert.deepEqual(result.results[0].ancestorIds,[group.id,design.id]);
+  assert.equal(result.results[1].ancestorIds,undefined);
+  assert.equal(result.results[0].characters,undefined);
+  await assert.rejects(r.run([
+    {op:'inspect',nodeId:'other',fields:['id'],ancestors:true},
+  ]),/不属于/);
+  await assert.rejects(r.run([
+    {op:'set',nodeId:'other',name:'changed'},
+  ]),/不属于/);
+  assert.equal(r.foreign.name,'untouched');
+  r.setPage({id:'9:0',type:'PAGE'});
+  assert.match((await r.send(r.message([{op:'create',type:'FRAME'}]))).error,/页面已改变/);
+  assert.equal(r.creations(),3);
+});
+
+test('native undo groups mutations but never a read, a replay or a rejected operation', async () => {
+  const r = runtime();
+  const {send} = r;
+  const create = r.message([
+    {op:'create',type:'FRAME',as:'card',width:320,height:180,props:{name:'Test card'}},
+    {op:'create',type:'TEXT',parentId:'@card'},
+    {op:'inspect',nodeId:'@card'},
+  ]);
+  const card = (await send(create)).result.results[2];
+  assert.deepEqual([card.name,card.width],['Test card',320]);
+  await send(create);
+  assert.equal(r.creations(),2);
+  const journal = JSON.stringify([...r.storage]);
+  await send(r.message([{ op:'inspect', nodeId:'page' }]));
+  assert.equal(JSON.stringify([...r.storage]), journal, 'inspection must not displace mutation receipts');
+  await send(r.message([{ op:'set', nodeId:'4:999', props:{ name:'missing' } }]));
+  const unsupported=await send(r.message([{op:'set',nodeId:card.id,props:{itemSpacing:1}}]));
+  assert.match(unsupported.error,/不支持修改属性/);
+  assert.equal(r.undoSteps(),1);
+  const {partial}=await send(r.message([{op:'set',nodeId:card.id,name:'Edited'},{op:'inspect',nodeId:'4:999'}]));
+  assert.equal(partial.completedOperations,1);
+  assert.equal(r.undoSteps(),2);
+});
+
+test('short forms share a write boundary with native properties and preflight invalid suffixes', async () => {
+  const r = runtime();
+  const create = {op:'create',type:'RECTANGLE',name:'Banner',props:{width:320,height:180},fill:'#00FF00'};
+  const missing = {family:'Unavailable',style:'Book'};
+  r.setFontWait(async font => {if (font.family === missing.family) throw Error('Missing');});
+  const stop = {position:0,color:{r:1,g:1,b:1,a:1}};
+  const gradient = {type:'GRADIENT_LINEAR',gradientStops:[stop,{...stop,position:1}]};
+  for (const [invalid, reason] of [
+    [{...create,width:120}, /尺寸冲突/],
+    [{...create,props:{height:0}}, /宽高/],
+    [{...create,props:{name:'Other'}}, /名称冲突/],
+    [{...create,props:{fills:[]}}, /纯色/],
+    [{...create,fill:'green'}, /纯色/],
+    [{op:'create',type:'RECTANGLE',props:{fills:[{...gradient,gradientHandlePositions:[]}]}}, /渐变/],
+    [{op:'create',type:'TEXT',props:{characters:'Must not appear',fontName:missing}}, /字体不可用/],
+    [{op:'create',type:'TEXT',props:{character:'wrong key'}}, /characters/],
+    [{op:'inspect',fields:['parent']}, /读取字段/],
+    [{op:'inspect',children:true,offset:-1}, /offset/],
+    [{op:'run_figma_code',code:"globalThis.figma.getNodeById('other').name='changed'"}, /不支持/],
+  ]) {
+    const failure=await r.send(r.message([create,invalid]));
+    assert.match(failure.error, reason);
+    assert.ok(failure.notApplied);
+    assert.equal(r.creations(),0);
+    assert.equal(r.undoSteps(),0);
+  }
+  assert.equal(r.foreign.name,'untouched');
+  const rename = {op:'set',nodeId:'4:21',name:'Banner 2'};
+  const paint = {op:'set',nodeId:'4:21',fill:'#0000FF'};
+  for (const mutation of [rename,paint]) assert.equal(contract.modifiesCanvas(mutation),true);
+  assert.equal(contract.modifiesCanvas({op:'find',name:'Banner'}),false);
+  const valid = { ...gradient,gradientTransform:[[1,0,0],[0,1,0]] };
+  const reply=await r.send(r.message([create,rename,paint,{op:'create',type:'RECTANGLE',props:{fills:[valid]}}]));
+  assert.equal(reply.error,undefined);
+  const [banner,second] = r.host.currentPage.children;
+  assert.deepEqual([banner.width,banner.height,banner.name],[320,180,'Banner 2']);
+  assert.deepEqual(banner.fills,[{type:'SOLID',color:{r:0,g:0,b:1}}]);
+  assert.deepEqual(second.fills,[valid]);
+  assert.equal(create.props.width,320);
+});
+
+test('automatic readback preserves actual values and reports mismatches, limits and truncation', async () => {
+  const {appendReadback,acceptReadback} = await import('../bridge/doubao-canvas-tools.js');
+  const ops = [{op:'create',type:'TEXT',props:{characters:'s'.repeat(200),fontSize:32},deliverable:true}];
+  const plan = appendReadback(ops);
+  const result = {results:[{id:'1:1'},{id:'1:1',x:0,y:0,name:'Headline',width:50,height:20,fontSize:28,characters:'s'.repeat(200)}]};
+  acceptReadback(result,plan);
+  assert.equal(result.requiresReadback,true);
+  assert.equal(result.verified[0].fontSize,28);
+  assert.equal(result.verified[0].textTruncated,true);
+  assert.deepEqual(result.unverified.map(item => item.reason),['mismatch','truncated']);
+  const other = {results:[result.results[0], {...result.results[1], id:'1:2'}]};
+  acceptReadback(other,plan);
+  assert.deepEqual(other.verified,[]);
+  assert.deepEqual(other.unverified,[{index:0,reason:'unconfirmed'}]);
+  assert.equal(other.requiresReadback,true);
+  const batch = Array.from({length:100},() => ({op:'create',type:'RECTANGLE',deliverable:true}));
+  const full = appendReadback(batch);
+  assert.equal(full.gaps.length,100);
+  assert.equal(batch.length,100);
+  const guarded = [batch[0],{op:'remove',nodeId:'@vdCheck0'}];
+  appendReadback(guarded);
+  const canvas = runtime();
+  await assert.rejects(canvas.run(guarded), /目标节点不存在/);
+  assert.equal(canvas.host.currentPage.children.length, 1);
 });

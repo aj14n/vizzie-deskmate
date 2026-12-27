@@ -2,12 +2,9 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import YAML from 'yaml';
 import sax from 'sax';
-import { imageType, readBoundedAsset, readFlags } from './doubao-assets.js';
+import { imageType, readAssetPath } from './doubao-assets.js';
 
-const fields = [
-  'display_name', 'display_description', 'vd_scope', 'vd_tier', 'vd_visibility',
-  'vd_order', 'vd_author', 'vd_icon', 'vd_artwork',
-];
+const fields = ['display_name', 'display_description', 'vd_tier', 'vd_order', 'vd_author'];
 const textField = value => typeof value === 'string' ? value.trim() : '';
 
 function frontmatter(text) {
@@ -68,18 +65,14 @@ function validPng(bytes, maxEdge) {
   return false;
 }
 
-async function packagedImage(directory, relative, artwork) {
-  if (!/^[\w.-]+(?:\/[\w.-]+)*$/.test(relative) || relative.split('/').some(p => p === '.' || p === '..')) return;
-  const ext = path.extname(relative).toLowerCase();
-  if (ext !== '.png' && (artwork || ext !== '.svg')) return;
+async function packagedImage(directory, relative) {
+  const artwork = relative === 'vd/artwork.png';
+  const svg = relative === 'vd/icon.svg';
   const file = path.join(directory, relative);
-  if (await fs.realpath(file) !== path.join(await fs.realpath(directory), relative)) return;
-  const handle = await fs.open(file, readFlags);
-  try {
-    const bytes = await readBoundedAsset(handle, await handle.stat(), (artwork ? 512 : 64) * 1024);
-    if (!bytes || !(ext === '.svg' ? validSvg(bytes) : validPng(bytes, artwork ? 2048 : 512))) return;
-    return 'data:image/' + (ext === '.svg' ? 'svg+xml' : 'png') + ';base64,' + bytes.toString('base64');
-  } finally { await handle.close(); }
+  if (await fs.realpath(file) !== file) return;
+  const bytes = await readAssetPath(file, (artwork ? 512 : 64) * 1024);
+  if (!bytes || !(svg ? validSvg(bytes) : validPng(bytes, artwork ? 2048 : 512))) return;
+  return 'data:image/' + (svg ? 'svg+xml' : 'png') + ';base64,' + bytes.toString('base64');
 }
 
 export async function skillVisuals(directory, name, text, command) {
@@ -90,15 +83,14 @@ export async function skillVisuals(directory, name, text, command) {
     if (value) metadata[field] = value;
   }
   const assets = {};
-  for (const field of ['vd_icon', 'vd_artwork']) {
-    const relative = metadata[field];
-    if (!relative) continue;
-    const image = await packagedImage(directory, relative, field === 'vd_artwork').catch(() => undefined);
+  for (const relative of ['vd/icon.svg', 'vd/icon.png', 'vd/artwork.png']) {
+    if (relative === 'vd/icon.png' && assets['vd/icon.svg']) continue;
+    const image = await packagedImage(directory, relative).catch(() => undefined);
     if (image) assets[relative] = image;
-    else delete metadata[field];
   }
   return {
-    scope: 'plugin', displayName: metadata.display_name || name,
+    isSupport: Object.entries(header.metadata || {}).some(([key, value]) => key.endsWith('_role') && value === 'support'),
+    displayName: metadata.display_name || name,
     description: textField(header.description) || textField(command?.description), metadata, assets,
   };
 }

@@ -5,7 +5,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { canvasInstructions, canvasTools } from './doubao-mcp.js';
-import { toolCallParams, validMcpConnectionId, withTurnMcp } from './doubao-mcp-connection.js';
+import { CANVAS_CALL_ID_META, validMcpConnectionId, callTurnTool } from './doubao-mcp-connection.js';
 import { validId } from './doubao-store.js';
 import { VERSION } from './doubao-version.js';
 
@@ -40,8 +40,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
   const { name, arguments: args = {} } = request.params;
   try {
     // Forward only metadata assigned by this adapter.
-    const params = toolCallParams(name, args, () => transportCallId(extra.requestId));
-    return await withTurnMcp(configRoot, chatId, connectionId, client => client.callTool(params));
+    const params = { name, arguments:args };
+    if (name === 'figma_operations') {
+      const { callId = transportCallId(extra.requestId), ...inputs } = args;
+      params.arguments = inputs;
+      params._meta = { [CANVAS_CALL_ID_META]:callId };
+    }
+    return await callTurnTool(configRoot, chatId, connectionId, params, extra.signal);
   } catch (error) {
     return { isError: true, content: [{ type: 'text', text: error.message }] };
   }

@@ -1,21 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { CallToolResultSchema, isJSONRPCResultResponse } from '@modelcontextprotocol/sdk/types.js';
 import { validId } from './doubao-store.js';
-import { VERSION } from './doubao-version.js';
 
 export const CANVAS_CALL_ID_META = 'vizzie-deskmate/canvasCallId';
 export const validMcpConnectionId = id => validId(id) || typeof id === 'string' && id.startsWith('warm-') && validId(id.slice(5));
-
-export function toolCallParams(name, args, allocateId = randomUUID) {
-  if (name !== 'figma_operations' || !args || Array.isArray(args) || typeof args !== 'object') {
-    return { name, arguments: args };
-  }
-  const { callId = allocateId(), ...inputs } = args;
-  return { name, arguments: inputs, _meta: { [CANVAS_CALL_ID_META]: callId } };
-}
 
 export function mcpConfigFile(root, chatId, connectionId) {
   if (typeof root !== 'string' || !path.isAbsolute(root) || !validId(chatId) || !validMcpConnectionId(connectionId)) {
@@ -24,7 +13,7 @@ export function mcpConfigFile(root, chatId, connectionId) {
   return path.join(root, chatId, connectionId + '.json');
 }
 
-export async function withTurnMcp(root, chatId, connectionId, use, transport='native') {
+export async function callTurnTool(root, chatId, connectionId, params, signal) {
   const file = mcpConfigFile(root, chatId, connectionId);
   let config, url;
   try {
@@ -44,16 +33,16 @@ export async function withTurnMcp(root, chatId, connectionId, use, transport='na
       url.username || url.password || url.search || url.hash) {
     throw Error('无效的本地 MCP 入口。');
   }
-  const client = new Client({ name: 'vizzie-deskmate', version: VERSION });
-  try {
-    await client.connect(new StreamableHTTPClientTransport(url, {
-      requestInit: {
-        redirect: 'error',
-        headers: { Authorization: 'Bearer ' + config.token, 'X-Vizzie-Request-Id': config.requestId, 'X-Vizzie-Transport': transport },
-      },
-    }));
-    return await use(client);
-  } finally {
-    await client.close();
-  }
+  // The CLI has already initialized the stdio server. The local endpoint is
+  // stateless, so a call needs no second handshake or event subscription.
+  const response = await fetch(url, {
+    method: 'POST', redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
+    headers: { Authorization: 'Bearer ' + config.token, 'X-Vizzie-Request-Id': config.requestId,
+      'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+    body: JSON.stringify({ jsonrpc:'2.0', id:1, method:'tools/call', params }),
+  });
+  const packet = await response.json();
+  if (typeof packet.error === 'string') throw Error(packet.error);
+  if (!response.ok || !isJSONRPCResultResponse(packet) || packet.id !== 1) throw Error('本轮 MCP 连接已过期或不可用。');
+  return CallToolResultSchema.parse(packet.result);
 }
