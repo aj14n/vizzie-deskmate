@@ -59,7 +59,7 @@ export function startAppServer({ cwd, binary = 'codex', onMessage, onClose }) {
   }
   async function request(method, params = {}, softTimeoutMs) {
     const id = ++sequence;
-    // A best-effort terminal stop must not disconnect other threads.
+    // Optional lookups and best-effort cleanup must not disconnect other threads.
     const timer = softTimeoutMs == null ? setTimeout(close, 20_000)
       : setTimeout(() => pending.get(id)?.reject(Error('Codex 请求超时。')), softTimeoutMs);
     try {

@@ -1,4 +1,4 @@
-export const VERSION = '0.2.28';
+export const VERSION = '0.2.29';
 export const releasesPage = 'https://github.com/aj14n/vizzie-deskmate/releases';
 export const stableFeed =
   'https://raw.githubusercontent.com/aj14n/vizzie-deskmate/connector-stable/vizzie-stable.json';
