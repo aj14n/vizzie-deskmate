@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "version": "0.2.27",
+  "minSupportedVersion": "0.2.27",
+  "commit": "cbd9df042c330e64da95fc21aaf17b4f24da6828",
+  "connector": {
+    "name": "vizzie-deskmate-doubao-0.2.27.zip",
+    "size": 2925836,
+    "sha256": "98e05b4d279a64460e55f7e9c40d682a63471fe3b3dab2e7a8a95853b49cb3b5"
+  },
+  "platforms": {
+    "darwin-arm64": {
+      "name": "vizzie-node-24.14.0-darwin-arm64.zip",
+      "size": 38376120,
+      "sha256": "87f6b3c3229249007caf90548daef2aeb6a7c7eef4daac9c829d06448266d090",
+      "version": "24.14.0",
+      "executableSha256": "20a18709f0154d668f1bd6f6ea8c2a7ae001447b4b2c339732f22e57a8767a55"
+    },
+    "win32-x64": {
+      "name": "vizzie-node-24.14.0-win32-x64.zip",
+      "size": 34150304,
+      "sha256": "822b1871c2c596cce28d8100fe20aba89e7f6620279c7a4951cfc5991efc0fe1",
+      "version": "24.14.0",
+      "executableSha256": "63c259c81e5d472b5f11c8d506070130cb04a1ecf84b80377a34ed6ec9048088"
+    }
+  },
+  "scripts": {
+    "darwin-arm64": {
+      "name": "vizzie-setup.sh",
+      "size": 3913,
+      "sha256": "1a7ce20c4f7a0812731693af688cc6bd5a292260a0699ecbddb90a03fd8707e4"
+    },
+    "win32-x64": {
+      "name": "vizzie-setup.ps1",
+      "size": 4969,
+      "sha256": "f4c356d841ba496248fedb7c0c489d21e0c8370cc026d161c9a2be4479afef09"
+    }
+  }
+}
