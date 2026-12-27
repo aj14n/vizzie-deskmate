@@ -50,6 +50,7 @@ test('production dependencies omit build artifacts and reject local data before 
 
 const fixture = () =>
   releaseFiles('a'.repeat(40), {
+    previous: catalogFor('0.2.27'),
     connector: async () => Buffer.from('connector'),
     runtime: async (platform) => ({
       bytes: Buffer.from(platform),

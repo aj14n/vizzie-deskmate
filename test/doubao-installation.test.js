@@ -219,7 +219,7 @@ test('a trial failure restores the old combination without replacing user data, 
 });
 
 test('the original pairing loads the same session once after CLI contention and a failed trial', async (t) => {
-  const { base, data, old, next, register } = await installationFiles(t);
+  const { base, data, old, next, register } = await installationFiles(t, { live: true });
   let now = 0;
   const start = () => startBridge(t, {
     root: data, port: old.port, binary: path.join(data, 'no-cli'), historyDelays: [],

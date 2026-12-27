@@ -5,6 +5,7 @@ import net from 'node:net';
 import { once } from 'node:events';
 import { randomInt, randomUUID } from 'node:crypto';
 import { defaultLabel, writeRecord } from '../scripts/doubao-files.mjs';
+import { VERSION } from '../bridge/doubao-version.js';
 import {
   connectorName,
   platforms,
@@ -95,6 +96,7 @@ export const pairingToken = 'b'.repeat(64);
 // The opt-in OS job owns its real registration and uninstalls before cleanup.
 export async function installationFiles(t, {
   legacy = false,
+  live = false,
   label = defaultLabel + '.audit-' + randomUUID(),
 } = {}) {
   const port = await freePort();
@@ -111,7 +113,7 @@ export async function installationFiles(t, {
     data,
     port,
     label,
-    version: legacy ? '0.2.25' : '0.2.27',
+    version: live ? VERSION : legacy ? '0.2.25' : '0.2.27',
     ...(!legacy && { node: process.execPath, managed: true, activationId: randomUUID() }),
   };
   const next = {
@@ -119,7 +121,7 @@ export async function installationFiles(t, {
     managed: true,
     node: process.execPath,
     release: path.join(base, 'versions', 'next'),
-    version: '0.2.28',
+    version: live ? VERSION.replace(/\d+$/, patch => String(Number(patch) + 1)) : '0.2.28',
     activationId: randomUUID(),
   };
   const register = record => writeRecord(registration, {

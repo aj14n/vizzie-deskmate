@@ -4,7 +4,7 @@
 
 **中文** · [English](#english) · [使用指南](docs/guide.md) · [Releases](https://github.com/aj14n/vizzie-deskmate/releases)
 
-**设计同桌**是一款 Figma 插件。选中图层，在插件里告诉豆包工作你想怎么改，结果会直接出现在画布上。改完的文字、颜色和布局都可以继续在 Figma 里编辑。
+**设计同桌**是一款 Figma 插件。选中图层，在插件里告诉豆包工作或 Codex 你想怎么改，结果会直接出现在画布上。改完的文字、颜色和布局都可以继续在 Figma 里编辑。
 
 比如，选中一张海报，发一句「保留金属声波，把海报底色改成朱红」。你也可以让豆包工作检查尺寸、批量重命名图层，或把画板导出为 PNG、JPG、SVG 或 PDF。
 
@@ -27,7 +27,7 @@
 
 在 Apple 芯片 Mac 或 Windows x64 上打开 [Figma 桌面版](https://www.figma.com/downloads/)，选择一个你能编辑的文件。首次准备还需要一个能在本机执行命令的 AI 助手。[豆包工作 App](https://www.doubao.com/work) 和团队技能均可选。
 
-**如果你的组织已经提供「设计同桌」**，在 Figma 里打开插件，直接[连接豆包工作](#connect-zh)。
+**如果你的组织已经提供「设计同桌」**，在 Figma 里打开插件，直接[连接设计同桌](#connect-zh)。
 
 <a id="dev-zh"></a>
 
@@ -49,15 +49,17 @@ npm run figma:dev
 
 <a id="connect-zh"></a>
 
-### 连接豆包工作
+### 连接设计同桌
 
 1. 在插件里点 **复制安装指令**。已经连接过的用户只需在面板提示迁移时操作一次。
 2. 在同一台电脑的 AI 助手里粘贴并发送，按提示允许执行本机命令。连接器会准备独立的 Node.js 和所需的豆包 CLI。需要登录时，在 Figma 面板里扫码，无需回填配对码。
 3. 在空白测试页发送「画一个 320 × 180 的绿色矩形。」点回复中的作品名可以定位到图层，再说「把它改成蓝色。」检查同一图层的颜色。
 
-**新对话默认全部允许。** 豆包支持该模式时，从第一条消息开始就可以调用工具。若想逐次批准，请在发送前打开 **运行设置**，选择 **始终询问**。已有对话沿用原权限。
+**使用 Codex**　连接器 0.2.28 起支持本机 Codex CLI。用 ChatGPT 账号登录 Codex 并授权访问 Figma 后，在新对话的 **运行设置** 中选择 Codex 模型。审批沿用 Codex 的设置。
 
-连接器在本机运行。豆包工作可能在线处理选区文字、图层属性、预览和附件，请只使用允许分享的内容。
+**豆包工作新对话默认全部允许。** 豆包支持该模式时，从第一条消息开始就可以调用工具。若想逐次批准，请在发送前打开 **运行设置**，选择 **始终询问**。已有对话沿用原权限。
+
+连接器在本机运行。所选助手可能在线处理选区文字、图层属性、预览和附件，请只使用允许分享的内容。
 
 [导出设计](docs/guide.md#导出设计) · [团队技能](docs/guide.md#团队技能) · [更新](docs/guide.md#更新连接器) · [故障排查](docs/guide.md#遇到问题) · [开发指南](docs/guide.md#vd-dev)
 
@@ -69,7 +71,7 @@ npm run figma:dev
 
 [中文](#chinese) · **English** · [User guide in Chinese](docs/guide.md)
 
-Vizzie Deskmate lets you edit a Figma design by chatting with Doubao Work. Select a layer, describe a change in the plugin, and see it on the canvas. You can keep editing the text, colors, and layout in Figma.
+Vizzie Deskmate lets you edit a Figma design by chatting with Doubao Work or Codex. Select a layer, describe a change in the plugin, and see it on the canvas. You can keep editing the text, colors, and layout in Figma.
 
 For example, select a poster and ask, “Keep the metallic waveform and change the background to vermilion.” You can also inspect dimensions, rename layers in batches, or export a frame as PNG, JPG, SVG, or PDF.
 
@@ -92,7 +94,7 @@ Manage skills in **插件·技能** in Doubao Work. After installing, enabling o
 
 Open an editable file in [Figma Desktop](https://www.figma.com/downloads/) on an Apple Silicon Mac or Windows x64 PC. For initial setup, use an AI assistant that can run commands on that computer. The [Doubao Work app](https://www.doubao.com/work) and team skills are optional. The plugin interface is in Chinese.
 
-**If your organization already provides Vizzie Deskmate**, open it in Figma and skip to [Connect to Doubao Work](#connect-en).
+**If your organization already provides Vizzie Deskmate**, open it in Figma and skip to [Connect to Vizzie Deskmate](#connect-en).
 
 <a id="dev-en"></a>
 
@@ -114,15 +116,17 @@ In Figma Desktop, choose **Plugins → Development → Import plugin from manife
 
 <a id="connect-en"></a>
 
-### Connect to Doubao Work
+### Connect to Vizzie Deskmate
 
 1. In Figma, click **复制安装指令** (Copy installation instructions). If you are upgrading an older installation, do this once when prompted.
 2. Paste the instructions into your local AI assistant and send them once. Allow the setup commands to run. The connector manages its own Node.js runtime and prepares the Doubao CLI. If prompted, scan the QR code in Figma to sign in. Pairing finishes automatically.
 3. In a blank test page, ask the plugin to draw a green 320 × 180 rectangle. Click the result name to locate it. Ask for a blue fill and check that the original layer changes color.
 
-**New chats default to 全部允许 (Allow all)** when available. This applies from the first message. To review each tool call, choose **始终询问** (Always ask) in **运行设置** (Run settings) before sending. Existing chats keep their own permissions.
+**Using Codex** requires connector 0.2.28 or later and a local Codex CLI. Sign in to Codex with ChatGPT and authorize Figma access. In a new chat, choose a Codex model in **运行设置** (Run settings). Codex uses its own approval settings.
 
-The connector runs on your computer. Doubao Work may process selected text, layer properties, previews, and attachments online. Only share content you have permission to send.
+**New Doubao Work chats default to 全部允许 (Allow all)** when available. This applies from the first message. To review each tool call, choose **始终询问** (Always ask) in **运行设置** (Run settings) before sending. Existing chats keep their own permissions.
+
+The connector runs on your computer. The selected assistant may process selected text, layer properties, previews, and attachments online. Only share content you have permission to send.
 
 ---
 

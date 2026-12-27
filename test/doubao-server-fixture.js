@@ -128,7 +128,7 @@ export async function until(check) {
   throw Error('Condition not reached');
 }
 
-export async function panelSocket(t,{url,root},options){
+export async function panelSocket(t,{url,root,codexScope},options){
   const peer=new WebSocket(url.replace('http:','ws:')+'/events',options);
   const messages=[];
   peer.on('message',bytes=>messages.push(JSON.parse(bytes.toString())));
@@ -136,7 +136,7 @@ export async function panelSocket(t,{url,root},options){
   await once(peer,'open');
   const send=message=>peer.send(JSON.stringify(message));
   const reply=once(peer,'message');
-  send({type:'hello',token:await fs.readFile(path.join(root,'pairing-token'),'utf8')});
+  send({type:'hello',codexScope,token:await fs.readFile(path.join(root,'pairing-token'),'utf8')});
   await reply;
   return {socket:peer,messages,send};
 }

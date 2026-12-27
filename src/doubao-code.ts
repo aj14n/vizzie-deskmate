@@ -4,6 +4,8 @@ import {
   CANVAS_PROTOCOL, MAX_SELECTION, solidShapeState, selectionTextLimit, MAX_INPUT_BYTES, MAX_ASSET_BYTES, EXPORT_CHUNK_BYTES,
   validNodeId, modifiesCanvas, receiptEvidence, receiptPlacements, receiptProofs,
 } from '../bridge/doubao-operation-contract.js';
+const NEW_CHAT_MODEL = 'vizzie_new_chat_model';
+const RECENT_CHAT = 'vizzie_recent_chat';
 const DOUBAO_STORAGE = 'vizzie_doubao_connection_v1';
 const FAVORITES = 'vizzie_doubao_favorites_v1';
 const INHERITED_FAVORITES = FAVORITES + '/inherited';
@@ -398,18 +400,30 @@ figma.ui.onmessage = async (message: any) => {
     } else if (message.type === 'canvas_receipt_lookup') {
       await lookupCanvasReceipt(message);
     } else if (message.type === 'init') {
-      const [config, favorites, context] = await Promise.all([readPairing(), readFavorites().catch(() => []), selection()]);
+      const [config, favorites, context, model, recent] = await Promise.all([
+        readPairing(), readFavorites().catch(() => []), selection(),
+        figma.clientStorage.getAsync(NEW_CHAT_MODEL).catch(() => undefined), figma.clientStorage.getAsync(RECENT_CHAT).catch(() => ''),
+      ]);
       if (!favorites.some(name => !name.includes(':'))) delete config.chatId;
-      figma.ui.postMessage({ type: 'init', requestId: message.requestId, protocol:CANVAS_PROTOCOL,pagedReads:1,canvasChecks:1,receiptLookup:1,config, favorites, selection:context });
+      figma.ui.postMessage({ type: 'init', requestId: message.requestId, protocol:CANVAS_PROTOCOL,pagedReads:1,canvasChecks:1,receiptLookup:1,config, favorites, model, recent, selection:context });
     } else if (message.type === 'read-pairing') {
       const {token,wasConnected,setup} = await readPairing();
       figma.ui.postMessage({type:'pairing',requestId:message.requestId,token,wasConnected,setup});
     } else if (message.type === 'save-favorites') {
       if (!Array.isArray(message.names) || !message.names.every((name: unknown) => typeof name === 'string')) return;
       await saveFavorites(message.names, message.migrating === true);
+    } else if (message.type === 'save-model') {
+      await figma.clientStorage.setAsync(NEW_CHAT_MODEL, { agent:message.agent, model:message.model });
+    } else if (message.type === 'save-recent') {
+      await figma.clientStorage.setAsync(RECENT_CHAT, message.chatId);
     } else if (message.type === 'save-config') {
       await savePairing(message);
     } else if (message.type === 'snapshot') {
+      if (message.linksOnly) {
+        const captured = await selection(undefined, 0, message.detached === true);
+        figma.ui.postMessage({ type:'snapshot', requestId:message.requestId, selection:captured });
+        return;
+      }
       // Reserve the turn before exporting. A late preview can only fill its own
       // entry, never replace a newer turn or restore one that was released.
       const turn: SentPage = { requestId: message.requestId };

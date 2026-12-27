@@ -191,6 +191,17 @@ test('live fragments coalesce once across gaps, duplicates and a snapshot', () =
   assert.equal(session.cursor, 7);
 });
 
+test('a missing Codex thread keeps already displayed messages read-only across a restart', () => {
+  const sessions = {}, chats = new Map();
+  const events = [user, started, event(3, 'codex', {type:'agentMessage', id:'answer', text:'Original'}), event(4,'finished',{state:'done'})];
+  const chat = rememberEvents(sessions, chats, 'A', events, {seq:4, state:'done'});
+  chat.restarting = true;
+  rememberEvents(sessions, chats, 'A', [], {agent:'codex', seq:4, state:'done', reset:true, events:[], historyOnly:true});
+  assert.equal(chat.draft.historyOnly, true);
+  assert.deepEqual(chat.events, events);
+  assert.equal(needsRecovery(chat, 4), false);
+});
+
 test('a replacement cursor requires the same user boundary and cannot overwrite a fresh stream twice', () => {
   const sessions = {}, rows = history({id:'A',seq:4,state:'running',updatedAt:4});
   const chunk = (seq,text) => event(seq,'native',{sessionUpdate:'agent_message_chunk',messageId:'one',content:{type:'text',text}});

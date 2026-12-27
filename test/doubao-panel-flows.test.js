@@ -785,6 +785,31 @@ test('live and replayed starts update shared permissions without consuming a new
     check(mode().includes('始终询问'), 'native fallback not reflected');
   }, panel, 400));
 
+test('a lost Doubao login protects the draft and leaves Codex available for a new chat', t =>
+  runPanel(t, async ({ $, start, open, click, input, editor, routes, capabilities, sockets, tick, check, wake, a, turns }) => {
+    const codex = { ...capabilities, agent:'codex', accountScope:'native', permissionOptions:[],
+      models:[{ agent:'codex', id:'other', name:'Native' }], preferred:{ model:'other' } };
+    capabilities.codex = codex;
+    await start();
+    await open('A');
+    await input('原对话草稿');
+    routes['/capabilities'] = codex;
+    routes['/chats'] = [];
+    sockets.at(-1).close();
+    await tick(350);
+    check(!document.body.innerText.includes('历史内容') && !editor().textContent && !editor().isContentEditable,
+      'the other login exposed or took over the draft');
+    check($('#btn-new-chat').checkVisibility(), 'the surviving agent cannot start a chat');
+    await click('#btn-new-chat');
+    check($('#run-model-label').innerText.includes('Native') && editor().isContentEditable && !editor().textContent,
+      'new chat did not open on Codex');
+    routes['/capabilities'] = capabilities;
+    routes['/chats'] = [a];
+    await wake();
+    await open('A');
+    check(editor().textContent === '原对话草稿' && !turns().length, 'original draft lost or replayed');
+  }, panel, 400));
+
 test('the first confirmed native mode survives capability changes on the same panel', t =>
   runPanel(t, async ({ $, start, input, click, turns, check, emit, beginTurn, capabilities, wake, accept }) => {
     accept('C');
