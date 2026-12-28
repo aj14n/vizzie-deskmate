@@ -276,9 +276,10 @@ test('the latest running work replaces progress in place and final prose streams
   t.tool('a', 'Read text', 'in_progress');
   t.tool('b', 'Check layout', 'in_progress');
   const expanded = { executionOpen: { 'demo/turn-a/active': true } };
-  assert.match(t.view().html, /vd-exec-label[^>]*>正在处理…/);
+  assert.match(t.view().html, /vd-exec-label[^>]*>Check layout/);
   assert.match(t.view(expanded).html, /Check layout.*?处理中/s);
   t.tool('b', '', 'completed');
+  assert.match(t.view().html, /vd-exec-label[^>]*>Read text/);
   assert.match(t.view(expanded).html, /Read text.*?处理中.*?Check layout.*?完成/s);
   t.tool('a', '', 'completed');
   t.text('The result is', 'reply');
@@ -545,17 +546,19 @@ test('partial native history can fill gaps without erasing or duplicating visibl
   assert.deepEqual(texts(t.replies('done')[0].body), ['Already visible', 'Part two', 'Late']);
 });
 
-test('a question presents the original reply without adding checklist totals or tool counts', () => {
+test('a question presents the original reply with a separate step count and no invented checklist totals', () => {
   for (const answer of ['甲、乙、丙', '甲、乙、丙。6/8 已核对。']) {
     const t = transcript({ text: '哪三张' });
     t.tool('file', 'local_runtime', 'in_progress');
-    assert.doesNotMatch(t.view().html, /工作目录|核验|\d+ 步/);
+    assert.match(t.view().html, /vd-exec-count">1 步/);
+    assert.doesNotMatch(t.view().html, /核验/);
     t.tool('file', '', 'completed');
     t.text(answer);
     t.end();
     const { html } = t.view();
     assert.ok(html.includes(answer));
-    assert.doesNotMatch(html.replace(answer, ''), /6\/8|核验|核对|\d+ 步|已完成|任务完成|已写入|Campaign/);
+    assert.match(html, /vd-exec-count">已完成 1 步/);
+    assert.doesNotMatch(html.replace(answer, ''), /6\/8|核验|核对|任务完成|已写入|Campaign/);
   }
 });
 
@@ -569,7 +572,8 @@ test('interrupted writes retain confirmed links and use the standard reply statu
   assert.match(html, /www.figma.com\/design\/designA\/\?node-id=2%3A3/);
   assert.match(html, /Poster/);
   assert.doesNotMatch(html, /改动暂时无法确认/);
-  assert.doesNotMatch(html, /已写入|完成|未收到最终回复/);
+  assert.match(html, /已写入画布.*?1 个图层/s);
+  assert.doesNotMatch(html, /已完成|未收到最终回复/);
   const stop = transcript();
   stop.canvas('write');
   stop.end('cancelled');
@@ -596,7 +600,8 @@ test('a standalone link remains copyable and its actual export preview is visibl
   assert.match(html, /Poster A/);
   assert.match(html, /复制回复内容/);
   assert.match(html, /<figure/);
-  assert.doesNotMatch(html, /<details|未收到最终回复|放入并定位/);
+  assert.match(html, /已写入画布.*?<\/details>.*?<figure/s);
+  assert.doesNotMatch(html, /未收到最终回复|放入并定位/);
   assert.deepEqual(reply.links, [href]);
 });
 

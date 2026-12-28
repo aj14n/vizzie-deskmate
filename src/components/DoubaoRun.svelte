@@ -1,4 +1,5 @@
 <script lang="ts">
+  import GroupHeading from './GroupHeading.svelte';
   import IconButton from './IconButton.svelte';
   import { onMount, tick } from 'svelte';
   import { icon } from '../v7-icons.js';
@@ -8,12 +9,13 @@
     { agent: 'doubao', label: '豆包工作', models: models.filter(m => (m.agent ?? 'doubao') === 'doubao') },
     { agent: 'codex', label: 'Codex', models: models.filter(m => m.agent === 'codex') },
   ].filter(group => group.models.length));
-  const grouped = $derived(groups.length > 1);
+  let collapsed = $state<Record<string, boolean>>({});
+  const tabStop = $derived(selected && !collapsed[selected.agent ?? 'doubao']
+    ? selected : groups.find(group => !collapsed[group.agent])?.models[0]);
   let open = $state(false);
   let panel: HTMLElement, button = $state<HTMLButtonElement>(), menu = $state<HTMLElement>();
 
   onMount(() => {
-    if (!grouped) return;
     const pick = panel.querySelector<HTMLButtonElement>('.vd-run-model-pick[aria-checked="true"]');
     pick?.focus({ preventScroll: true });
     pick?.scrollIntoView({ block: 'nearest' });
@@ -46,7 +48,7 @@
   if (open && e.key === 'Escape') { e.preventDefault(); open = false; button?.focus(); }
 }} onpointerdown={e => { if (!menu?.contains(e.target as Node) && !button?.contains(e.target as Node)) open = false; }} />
 
-<div id="run-popover" class="vd-popover" class:grouped role="region" aria-labelledby="run-title" bind:this={panel}>
+<div id="run-popover" class="vd-popover" role="region" aria-labelledby="run-title" bind:this={panel}>
   <div class="vd-popover-head">
     <div class="vd-popover-title-row">
       <strong id="run-title">运行设置</strong>
@@ -57,17 +59,19 @@
     </div>
   </div>
   <div class="vd-run-section is-first">
-    {#if !grouped}<div class="vd-run-sec-head"><strong>模型选择</strong></div>{/if}
     <div id="run-model-list" class="vd-run-model-list vd-scroll" role="radiogroup" tabindex="-1" aria-label="模型选择" onkeydown={move} onscroll={() => open=false}>
       {#each groups as group (group.agent)}
         <div class="model-block">
-          {#if grouped}<div class="model-group">{group.label}</div>{/if}
-          {#each group.models as m (m.id)}
+          <GroupHeading label={group.label} count={group.models.length} expanded={!collapsed[group.agent]} onclick={() => {
+            open = false;
+            collapsed[group.agent] = !collapsed[group.agent];
+          }} />
+          {#each collapsed[group.agent] ? [] : group.models as m (m.id)}
             {@const active = m.id === selected?.id && group.agent === (selected?.agent ?? 'doubao')}
             <div class="vd-run-model-row" class:is-selected={active}>
               <button type="button" class="vd-run-model-pick" data-agent={group.agent} data-run-model={m.id} role="radio" aria-checked={active}
-                aria-label={grouped ? group.label + ' ' + (m.name || m.id) : undefined}
-                tabindex={active ? 0 : -1} onclick={() => { changeModel(m.id, group.agent); open=false; }}>
+                aria-label={group.label + ' ' + (m.name || m.id)}
+                tabindex={m === tabStop ? 0 : -1} onclick={() => { changeModel(m.id, group.agent); open=false; }}>
                 {@html icon('run-check')}<span class="vd-run-model-name" title={m.name}>{m.name || m.id}</span>
               </button>
               {#if active && m.efforts?.length}
@@ -109,24 +113,17 @@
 </div>
 
 <style>
-  .grouped { max-height: min(430px, calc(100dvh - 202px)); }
-  .grouped .vd-run-model-list {
-    display: block; max-height: 282px; flex: auto; overscroll-behavior: contain; scroll-padding-block: 25px 5px;
+  .vd-popover { max-height: min(430px, calc(100dvh - 202px)); }
+  .vd-run-model-list {
+    display: block; max-height: 282px; flex: auto; overscroll-behavior: contain;
   }
-  .model-block + .model-block { margin-top: 9px; }
-  .model-group {
-    position: sticky; top: 0; z-index: 1; background: var(--vd-raised);
-    display: flex; align-items: center; gap: 10px; padding: 2px 8px 6px; user-select: none;
-    font: 600 11.5px/16px var(--font-ui); color: color-mix(in srgb, var(--vd-muted) 76%, var(--vd-ink));
-  }
-  .model-group::after { content: ''; height: 1px; background: var(--vd-line); flex: 1; }
-  .vd-popover:not(.grouped) .model-block { display: contents; }
-  .grouped .vd-run-model-row + .vd-run-model-row { margin-top: 1px; }
-  .grouped .vd-run-model-pick { height: 34px; }
-  .grouped .vd-run-model-name { font-size: 12.5px; }
-  .grouped .vd-run-model-pick:focus-visible { outline: 0; }
-  .grouped .vd-run-model-row:has(.vd-run-model-pick:focus-visible) { outline: 1px solid var(--vd-signal-line); outline-offset: -1px; }
+  .model-block + .model-block { margin-top: 6px; }
+  .vd-run-model-row + .vd-run-model-row { margin-top: 1px; }
+  .vd-run-model-pick { height: 34px; }
+  .vd-run-model-name { font-size: 12.5px; }
+  .vd-run-model-pick:focus-visible { outline: 0; }
+  .vd-run-model-row:has(.vd-run-model-pick:focus-visible) { outline: 1px solid var(--vd-signal-line); outline-offset: -1px; }
   @media (max-height: 460px) {
-    .grouped { max-height: calc(100dvh - 148px); }
+    .vd-popover { max-height: calc(100dvh - 148px); }
   }
 </style>

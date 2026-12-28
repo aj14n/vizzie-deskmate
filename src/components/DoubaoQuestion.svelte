@@ -1,12 +1,10 @@
 <script lang="ts">
-  import IconButton from './IconButton.svelte';
   import Button from './Button.svelte';
   import { tick, untrack } from 'svelte';
   import { validateElicitationAnswer } from '../../bridge/doubao-elicitation.js';
   import DoubaoInteractionCard from './DoubaoInteractionCard.svelte';
-  import { icon } from '../v7-icons.js';
 
-  type Action = 'accept' | 'decline' | 'cancel';
+  type Action = 'accept' | 'decline';
   type Option = { value: string; title: string; description?: string };
   type Field = {
     key: string; title: string; description?: string; required: boolean; minLength: number; maxLength: number;
@@ -14,7 +12,7 @@
   };
   type Question = {
     id: string; canSkip?: boolean; message?: string; fields: Field[];
-    resolution?: { action: Action; answers?: string[]; answerPairs?: { title: string; answer: string }[]; closedByUser?: boolean };
+    resolution?: { action: Action | 'cancel'; answers?: string[]; answerPairs?: { title: string; answer: string }[]; closedByUser?: boolean };
   };
 
   type Answer = {values: Record<string,string>; submitting?: Action};
@@ -45,9 +43,8 @@
   const defaultCustomLabel = /^自定义描述[.…\s]*$/;
   const introduction = $derived(question.message && !/^input requested[.!]?$/i.test(question.message)
     && question.message !== heading ? question.message : '');
-  let attempted = $state(false);
+  let edited = $state(false);
   const invalid = $derived.by(() => {
-    if (!attempted) return '';
     // Prompt for a blank custom response before other missing answers.
     const blank = question.fields.find(({ custom }) => custom && values[custom.key] === '');
     if (blank) return '请填写「' + blank.title + '」。';
@@ -80,10 +77,7 @@
   async function respond(action: Action) {
     if (closed || disabled) return;
     error = '';
-    if (action === 'accept') {
-      attempted = true;
-      if (invalid) return;
-    }
+    if (action === 'accept' && invalid) return;
     answer.submitting = action;
     try {
       await onanswer(question.id, action, action === 'accept' ? { ...values } : undefined);
@@ -94,11 +88,8 @@
   }
 </script>
 
-<form onsubmit={event => { event.preventDefault(); void respond('accept'); }}>
+<form oninput={() => edited = true} onsubmit={event => { event.preventDefault(); void respond('accept'); }}>
   <DoubaoInteractionCard {result}>
-    {#snippet headerAction()}
-      <span class="dismiss"><IconButton small icon="close" label="关闭提问" {disabled} onclick={() => respond('cancel')} /></span>
-    {/snippet}
     {#snippet children()}
       {#if introduction}<span class="vd-interact-detail">{introduction}</span>{/if}
       {#if closed}
@@ -115,7 +106,7 @@
       {:else}
         {#each question.fields as field (field.key)}
           <fieldset {disabled}>
-            <legend>{field.title}{#if field.required}<span class="required" aria-label="必填">*</span>{/if}</legend>
+            <legend>{field.title}</legend>
             {#if field.description}<span class="vd-interact-detail">{field.description}</span>{/if}
             {#if field.options}
               <div class="vd-interact-options">
@@ -150,14 +141,14 @@
             {/if}
           </fieldset>
         {/each}
-        {#if invalid || error}<span class="vd-copy-error" role="alert">{invalid || error}</span>{/if}
+        {#if (edited && invalid) || error}<span class="vd-copy-error" role="alert">{invalid || error}</span>{/if}
       {/if}
     {/snippet}
     {#snippet actions()}
       {#if question.canSkip !== false}
         <Button {disabled} onclick={() => respond('decline')}>跳过</Button>
       {/if}
-      <Button tone="primary" type="submit" {disabled}>
+      <Button tone="primary" type="submit" disabled={disabled || !!invalid}>
         {submitting ? '正在提交' : '提交回答'}
       </Button>
     {/snippet}
@@ -165,8 +156,6 @@
 </form>
 
 <style>
-  .dismiss { position: absolute; right: 24px; }
-  .required { margin-left: 3px; color: var(--vd-danger); }
   .answer { display: grid; gap: 2px; }
   .answer span { color: var(--vd-muted); }
   .answer strong { white-space: pre-wrap; }

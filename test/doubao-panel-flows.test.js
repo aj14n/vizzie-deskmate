@@ -104,7 +104,7 @@ async function home({ $, tick, check, start, routes, calls, click, turns, starte
   await emit(rows[1], 'question', { id:'later' }, 'later', 'waiting_input');
   await tick();
   check($('.vd-history-alert').innerText === '2' && $('#mini-label').textContent === '等待回答', 'mini did not follow the most recent waiting chat');
-  check($('#run-model-label').innerText.includes('全部允许'), 'default permission hidden');
+  check($('#run-settings-btn').title.includes('全部允许'), 'default permission hidden');
   const br = () => document.createElement('br');
   editor().dispatchEvent(new CompositionEvent('compositionstart', {bubbles:true}));
   await input('标  题',br(),'');
@@ -212,7 +212,7 @@ async function history({ $, start, open, a, b, routes, click, check, input, edit
   check(!calls('/chats/A').length && !$('.vd-turns'), 'automatically resumed history');
   await open('A');
   check($('#conv-title').innerText === a.title && $('#messages-area').innerText.includes('历史内容结果'), 'history missing');
-  check($('#run-model-label').innerText.includes('按需确认'), 'changed historical permission');
+  check($('#run-settings-btn').title.includes('按需确认'), 'changed historical permission');
   await input('不要丢');
   radius(15);
   check(px('.vd-earlier button','height') === 26 && px('.vd-earlier button','borderRadius') === 8, 'earlier button affected by compact controls');
@@ -542,7 +542,7 @@ test('late assistant output stays with the original request and a timeout remain
     check(copied.at(-1) === '已有内容', 'lost partial timeout text');
     replies[2].querySelector('.vd-exec-toggle').click();
     await tick();
-    check($('.vd-exec-badge') && $('.vd-exec-steps li') && !$('.vd-exec-count'), 'missing execution details or duplicate counter');
+    check($('.vd-exec-badge') && $('.vd-exec-steps li') && $('.vd-exec-count')?.innerText.includes('步'), 'missing execution details or step count');
   }, panel, 320));
 
 test('pending assets cannot be inserted, confirmed output is only located, and files retry independently', t =>
@@ -575,11 +575,13 @@ test('pending assets cannot be inserted, confirmed output is only located, and f
     await emit(a,'file',{name:'brief.txt',path:'/sample/brief.txt'},'art');
     await emit(a,'finished',{state:'done'},'art');
     await tick(1000);
+    check(!$('details.vd-results').open && $('details.vd-results summary').innerText.includes('1 个图层'), 'canvas results not collapsed');
+    await click('details.vd-results summary');
     check(!$('.vd-results img') && $('.vd-node-link')?.innerText.includes('封面') && !host.some(m => m.type === 'open-node'), 'confirmed image was duplicated or auto-selected');
     await click('.vd-node-link');
     check(host.at(-1).nodeId === '3:2' && reads === 2, 'lost target or missing automatic file retry');
     await click('.vd-msg-assistant-text .vd-mini-btn');
-    check(reads === 3 && $('.vd-results')?.innerText.includes('brief.txt'), 'manual file retry failed');
+    check(reads === 3 && $('.vd-file-list')?.innerText.includes('brief.txt'), 'manual file retry failed');
     await beginTurn(a, 'preview', '另存一张图片');
     await emit(a,'image',{id:previewId,name:'preview.png',source:'published',mimeType:'image/png'},'preview');
     await emit(a,'finished',{state:'done'},'preview');
@@ -737,7 +739,7 @@ test('live and replayed starts update shared permissions without consuming a new
   runPanel(t, async ({ $, start, click, input, turns, check, open, a, emit, beginTurn, routes, sockets, tick, wake, accept }) => {
     accept('A');
     a.permissionMode = 'always_allow';
-    const mode = () => $('#run-model-label').innerText;
+    const mode = () => $('#run-settings-btn').title;
     const choose = async value => {
       await click('#run-settings-btn');
       await click('[data-run-perm='+value+']');
@@ -824,7 +826,7 @@ test('the first confirmed native mode survives capability changes on the same pa
     await emit(chat, 'finished', {state:'done'}, first.requestId);
     capabilities.permissionOptions = options;
     await wake();
-    check($('#run-model-label').innerText.includes('始终询问'), 'new capabilities raised existing permissions');
+    check($('#run-settings-btn').title.includes('始终询问'), 'new capabilities raised existing permissions');
     await input('继续');
     await click('#send-btn');
     check(!Object.hasOwn(turns().at(-1).body,'permissionMode'), 'reset mode on an existing session');
@@ -1016,3 +1018,39 @@ test('background assistant indicators expire without a final socket notification
     check(!labels().length && !$('#send-btn').disabled && !turns().length &&
       $('#messages-area').innerText.includes('未收到最终回复'), 'idle connection kept an expired assistant');
   }, panel, 320));
+
+test('collapsed models keep their selection and both connected agents remain visible', t =>
+  runPanel(t, async ({ $, start, capabilities, click, check, geometry, px }) => {
+    capabilities.codex = { ...capabilities, agent:'codex', accountScope:'native', permissionOptions:[],
+      models:[{ agent:'codex', id:'other', name:'Native' }], preferred:{ model:'other' } };
+    await start();
+    await click('#run-settings-btn');
+    const group = '#run-model-list .vd-group-heading';
+    check($(group).innerText.includes('(1)') && px('#run-refresh-btn svg', 'width') === 12, 'model header geometry');
+    await click(group);
+    check(!$('[data-agent=doubao]') && $('[data-agent=codex]').tabIndex === 0, 'hidden selection blocked keyboard access');
+    await click(group);
+    check($('[data-agent=doubao]').getAttribute('aria-checked') === 'true', 'collapse changed model');
+    await click('#run-close-btn');
+    await click('#settings-btn');
+    check($('.vd-topo-state').innerText.includes('2 个 Agent') && $('.vd-topo-graph').innerText.includes('Codex'), 'missing agent');
+    geometry();
+  }, panel, 320));
+
+test('a hundred delivered files share one collapsed list while single downloads remain direct', t =>
+  runPanel(t, async ({ $, start, a, check, open, click }) => {
+    for (const n of [1, 100]) {
+      const add = (kind, data) => a.events.push({ kind, data, seq:++a.seq, requestId:String(n), at:Date.now() });
+      add('user', {text:'Export'});
+      for (let i=1; i<=n; i++) add('export', {id:n+'-'+i, name:'Poster '+i+'.pdf'});
+      add('finished', {state:'done'});
+    }
+    await start();
+    await open('A');
+    check($('.vd-file-list button').checkVisibility() && !$('details.vd-results').open, 'wrong default disclosure');
+    await click('details.vd-results summary');
+    const list = $('details.vd-results .vd-file-list');
+    list.scrollTop = list.scrollHeight;
+    check(list.clientHeight === 220 && list.children.length === 100 && list.lastElementChild.innerText.includes('100.pdf')
+      && list.lastElementChild.getBoundingClientRect().bottom <= list.getBoundingClientRect().bottom + 1, 'last export unreachable');
+  }, panel, 400));

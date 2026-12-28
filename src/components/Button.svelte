@@ -19,6 +19,8 @@
   }
   .full { width: 100%; }
   .wrap { white-space: normal; overflow-wrap: anywhere; padding-block: 5px; flex-shrink: 1; }
+  .wrap.is-normal { line-height: 1.65; }
+  .is-drawer { min-height: 32px; padding: 0; font: 550 12px/18px var(--font-ui); color: var(--vd-ink); }
   .is-compact { min-height: 28px; padding-inline: 10px; font-size: 11.5px; border-radius: var(--vd-radius-compact); }
   .is-setup { min-height: 42px; font-size: 14px; border-radius: 12px; }
   .is-signin { min-height: 36px; font-size: 13px; padding-inline: 18px; border-radius: 10px; }

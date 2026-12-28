@@ -13,13 +13,17 @@
   };
   let openImages = $state<Record<string, boolean>>({});
   const completed = $derived(done && steps.every(step => step.status === 'completed' || step.role === 'progress' || !!step.resolution));
-  const title = $derived(done ? '处理过程' : progress || '正在处理…');
+  const active = $derived(steps.findLast(step => step.role === 'tool' &&
+    (step.status === 'pending' || step.status === 'in_progress')));
+  const title = $derived(done ? '处理过程' : progress?.trim() || active?.text?.trim() || '正在处理…');
+  const count = $derived((completed ? '已完成 ' : '') + steps.length + ' 步');
 </script>
 
 <div class="vd-exec">
-  <button type="button" class="vd-exec-toggle" aria-expanded={expanded} aria-label="处理过程" onclick={toggle}>
+  <button type="button" class="vd-exec-toggle" aria-expanded={expanded} aria-label={title + '，' + count} onclick={toggle}>
     <span class="vd-exec-badge">{@html icon(completed ? 'tick' : 'layers', 11)}</span>
     <span class="vd-exec-label" title={title}>{title}</span>
+    <span class="vd-exec-count">{count}</span>
     {@html icon('chev-right')}
   </button>
   {#if expanded}
