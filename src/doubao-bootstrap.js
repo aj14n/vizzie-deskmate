@@ -9,7 +9,30 @@ const mac = String.raw`#!/bin/bash
 set -euo pipefail
 umask 077
 fail() { echo "$1" >&2; exit 1; }
-[[ $(uname -s) == Darwin && $(sysctl -n hw.optional.arm64) == 1 ]] || fail '需要 Apple 芯片 Mac。'
+unknown='无法确认这台 Mac 的芯片架构，请在本机终端重试。'
+probe() {
+  if ! result=$(LC_ALL=C "$@" 2>&1); then
+    case "$result" in
+      *'Operation not permitted'*|*'Permission denied'*) fail '当前环境无权读取系统架构，请在本机终端重试。' ;;
+      *) fail "$unknown" ;;
+    esac
+  fi
+}
+probe uname -s
+[[ $result == Darwin ]] || fail '需要 Apple 芯片 Mac。'
+probe uname -m
+case "$result" in
+  arm64) ;;
+  x86_64)
+    # Rosetta reports x86_64 even on Apple silicon.
+    probe sysctl -n hw.optional.arm64
+    case "$result" in
+      1) ;;
+      0) fail '需要 Apple 芯片 Mac。' ;;
+      *) fail "$unknown" ;;
+    esac ;;
+  *) fail "$unknown" ;;
+esac
 [[ $1 =~ ^[a-f0-9]{64}$ && $2 =~ ^[0-9]{13}$ && $3 =~ ^(setup|repair|authorize)$ ]] || fail '请重新复制完整准备指令。'
 unset NODE_OPTIONS NODE_PATH
 args=(--agent --setup-challenge "$1" --expires-at "$2" --mode "$3")
