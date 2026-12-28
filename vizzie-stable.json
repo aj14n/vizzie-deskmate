@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "version": "0.2.29",
+  "version": "0.2.30",
   "minSupportedVersion": "0.2.27",
-  "commit": "1b1538b4290000ee44ae79874ae010144ffdb716",
+  "commit": "a4bfae8d241a831d0498d538fbd674290bde2e96",
   "connector": {
-    "name": "vizzie-deskmate-doubao-0.2.29.zip",
-    "size": 2939125,
-    "sha256": "f48a05495e1a41673885ec9f1e86c56f3f975ccdf47ffe044e95670b57164a0d"
+    "name": "vizzie-deskmate-doubao-0.2.30.zip",
+    "size": 2939119,
+    "sha256": "5eba420ae22685c5f8ab53735c588e183bb7bf40f0480017c0b257832f0974ac"
   },
   "platforms": {
     "darwin-arm64": {
@@ -27,8 +27,8 @@
   "scripts": {
     "darwin-arm64": {
       "name": "vizzie-setup.sh",
-      "size": 3913,
-      "sha256": "1a7ce20c4f7a0812731693af688cc6bd5a292260a0699ecbddb90a03fd8707e4"
+      "size": 4510,
+      "sha256": "8f385cf7c16148bbba1bb533d69863d8245a5c3eef9c1e181f02583ad77e9769"
     },
     "win32-x64": {
       "name": "vizzie-setup.ps1",
