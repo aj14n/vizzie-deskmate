@@ -287,6 +287,7 @@ button.vd-layer-ref:hover { background: color-mix(in srgb, var(--vd-accent) 20%,
 .vd-msg-source-item .vd-layer-name { flex: 1; }
 .vd-msg-source-item small { font: 500 10px/1 var(--font-mono); color: var(--vd-faint); flex: none; }
 .vd-msg-attachments {
+  max-height: 98px; overflow-y: auto;
   display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; width: 100%;
 }
 .vd-msg-attachments.is-single { grid-template-columns: minmax(0, 172px); width: auto; }
@@ -357,10 +358,14 @@ button.vd-layer-ref:hover { background: color-mix(in srgb, var(--vd-accent) 20%,
 .vd-exec-step-row small { font: 500 10px/1 var(--font-mono); color: var(--vd-success); flex: none; }
 .vd-exec-code { margin: 6px 0 0; padding: 7px 9px; border-radius: 8px; background: var(--vd-hover); box-shadow: inset 0 0 0 1px var(--vd-line); color: var(--vd-muted); font: 500 10.5px/1.55 var(--font-mono); white-space: pre-wrap; word-break: break-all; }
 
-/* Limit a single preview, never the list. The conversation owns scrolling. */
-.vd-media-list { --vd-media-height: min(34vh, 220px); }
+.vd-media-list { --vd-media-height: min(34vh, 220px); max-height: var(--vd-media-height); overflow-y: auto; }
 
-/* Reply outputs share one compact list. */
+/* Canvas links and file deliveries share the same disclosure. */
+.vd-result-group > summary { display: flex; width: 100%; height: 34px; padding: 0 10px 0 12px; gap: 8px; border-radius: 11px; font-size: 12px; font-weight: 550; color: var(--vd-ink-2); }
+.vd-result-group > summary svg:first-child { width: 14px; height: 14px; color: inherit; margin-right: 4px; }
+.vd-result-group > summary:hover { background: var(--vd-hover); }
+.vd-exec-count, .vd-result-count { white-space: nowrap; margin-left: auto; color: var(--vd-muted); font-size: 11px; font-weight: 400; }
+.vd-file-list > * + * { box-shadow: inset 0 1px var(--vd-line); }
 .vd-results { min-width: 0; border-radius: 12px; background: var(--vd-surface); box-shadow: inset 0 0 0 1px var(--vd-line-strong); }
 .vd-results > * + * { box-shadow: inset 0 1px var(--vd-line); }
 .vd-frame summary { cursor: pointer; width: fit-content; list-style: none; user-select: none; display: inline-flex; align-items: center; gap: 5px; padding: 2px 0; transition: color .15s; }
@@ -541,8 +546,11 @@ img.stamp {object-fit:contain}
 .vd-model-btn .vd-model-orb { width: 8px; height: 8px; border-radius: 50%; flex: none; background: conic-gradient(from 200deg, var(--vd-signal-strong), var(--vd-accent), var(--vd-signal-strong)); box-shadow: 0 0 0 2px var(--vd-hover); }
 @media (max-width:365px) {
   .vd-skill-trigger .vd-kbd-hint, .vd-masthead .vd-header-sep { display:none; }
-  .vd-skill-trigger, .vd-model-btn { padding-inline:5px; gap:4px; }
-  .vd-conn { padding-inline:4px; gap:5px; }
+  .vd-model-btn .vd-model-orb { display: none; }
+  .vd-skill-trigger { padding-inline: 7px; }
+  .vd-composer-tools { gap: 4px; }
+  .vd-masthead .vd-header-actions { gap: 3px; }
+  .vd-conn { padding-inline: 9px; gap: 7px; }
 }
 .vd-model-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .vd-model-btn .vd-model-chev { opacity: .6; transition: transform .3s var(--ease-out); }
@@ -614,7 +622,6 @@ img.stamp {object-fit:contain}
 .vd-run-section { padding: 10px 12px 12px; border-top: 1px solid var(--vd-line); display: flex; flex-direction: column; gap: 8px; flex: none; }
 .vd-run-section.is-first { border-top: 0; flex: 1; min-height: 0; padding: 0 6px 8px; }
 .vd-run-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 2px; font-size: 11px; }
-.vd-run-section.is-first .vd-run-sec-head { padding: 0 8px; }
 .vd-run-sec-head strong { color: var(--vd-muted); font-weight: 600; }
 .vd-run-model-list { flex: 1; min-height: 0; max-height: 204px; overflow-y: auto; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 1px; }
 .vd-run-model-row { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 4px; border-radius: 10px; color: var(--vd-ink); font-size: 12px; transition: background-color .15s; }
@@ -645,12 +652,8 @@ img.stamp {object-fit:contain}
 /* ---------------------------------------------------------------
    Skill lists
    --------------------------------------------------------------- */
-.vd-sec-block { display: flex; flex-direction: column; gap: 1px; }
-.vd-sec-head { display: flex; align-items: center; justify-content: space-between; padding: 6px 10px 5px 8px; font-size: 11px; font-weight: 600; color: var(--vd-muted); }
+.vd-sec-block { flex: none; display: flex; flex-direction: column; gap: 1px; }
 .vd-empty { margin: 0; padding: 28px 12px; text-align: center; font: 400 12px/1.5 var(--font-ui); color: var(--vd-muted); }
-.vd-sec-title { display: inline-flex; align-items: center; gap: 6px; }
-.vd-sec-title svg:not(.vd-chevron) { width: 12px; height: 12px; color: var(--vd-signal-strong); }
-.vd-sec-count { font: 500 10px/1 var(--font-mono); color: var(--vd-faint); }
 .vd-skill-row { position: relative; min-width: 0; display: flex; align-items: center; gap: 4px; padding: 6px 4px 6px 6px; border-radius: 11px; transition: background-color .15s var(--ease-soft); }
 /* The moving row stays opaque while crossing its neighbours. */
 .vd-skill-row.is-relocating { animation: vd-skill-lift .64s linear; }
@@ -693,11 +696,6 @@ img.stamp {object-fit:contain}
 @keyframes vd-burst-ring { from { transform: scale(.3); opacity: 1; } to { transform: scale(1.25); opacity: 0; border-width: 0; } }
 @keyframes vd-burst-dots { 0% { transform: scale(.4); opacity: 0; } 30% { opacity: 1; } 100% { transform: scale(1.5); opacity: 0; } }
 
-.vd-other-wrap { padding-top: 7px; display: flex; flex-direction: column; gap: 2px; }
-.vd-collapse-btn::before { content: ""; position: absolute; inset: -7px 0 auto; height: 1px; background: var(--vd-line); }
-.vd-collapse-btn { position: relative; width: 100%; display: flex; align-items: center; justify-content: space-between; padding: 7px 10px 7px 8px; border-radius: 9px; color: var(--vd-muted); font-size: 11px; font-weight: 600; transition: background-color .15s, color .15s; }
-.vd-collapse-btn:hover { background: var(--vd-hover); color: var(--vd-ink); }
-.vd-count-chip { font: 500 10px/1 var(--font-mono); color: var(--vd-faint); }
 
 .pill-curated { display: inline-flex; align-items: center; gap: 4px; height: 17px; padding: 0 6px 0 5px; border-radius: 5px; font-size: 10px; font-weight: 650; letter-spacing: .02em; color: var(--vd-signal-text); background: var(--vd-signal-wash); flex: none; }
 .pill-curated::before { content: ''; width: 4px; height: 4px; background: currentColor; transform: rotate(45deg); }
@@ -709,12 +707,11 @@ img.stamp {object-fit:contain}
    Full-height skills page
    --------------------------------------------------------------- */
 .vd-skills-page, .vd-settings-page { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--vd-paper); animation: vd-rise .45s var(--ease-out) both; }
-.vd-skills-head { padding: 12px 14px; display: flex; flex-direction: column; gap: 11px; flex: none; }
+.vd-skills-head { padding: 12px 14px 10px; display: flex; flex-direction: column; gap: 11px; flex: none; }
 .vd-page-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .vd-page-heading h2 { margin: 0; font: 680 19px/1.2 var(--font-display); letter-spacing: -.03em; }
 .vd-count-badge { font: 500 10.5px/1 var(--font-mono); color: var(--vd-faint); }
-.vd-skills-list { flex: 1; min-height: 0; overflow-y: auto; padding: 2px 10px 14px; display: flex; flex-direction: column; gap: 14px; }
-.vd-skills-foot { padding: 10px 14px; border-top: 1px solid var(--vd-line); font-size: 11px; color: var(--vd-faint); display: flex; align-items: center; justify-content: space-between; gap: 8px; flex: none; }
+.vd-skills-list { --vd-group-end: 14px; flex: 1; min-height: 0; overflow-y: auto; padding: 2px 10px 14px; display: flex; flex-direction: column; gap: 7px; }
 
 /* ---------------------------------------------------------------
    Connection settings
@@ -722,7 +719,7 @@ img.stamp {object-fit:contain}
 .vd-settings-head { padding: 12px 14px 10px; flex: none; }
 .vd-settings-body { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 14px 14px; display: flex; flex-direction: column; gap: 10px; }
 .vd-topo-stage {
-  position: relative; border-radius: 16px; overflow: hidden; padding: 13px 12px 15px;
+  flex: none; position: relative; border-radius: 16px; overflow: hidden; padding: 13px 12px 15px;
   background-color: var(--vd-surface);
   background-image:
     radial-gradient(ellipse 80% 70% at 50% 0%, color-mix(in srgb, var(--vd-signal) 12%, transparent), transparent 70%),
@@ -760,15 +757,13 @@ img.stamp {object-fit:contain}
 .vd-conduit-dot.is-live { fill: var(--vd-signal-strong); }
 .vd-conduit-dot.is-ai { fill: var(--vd-success); }
 .vd-conduit-dot.is-pending { fill: var(--vd-warning); }
-.vd-conduit-tag { white-space: nowrap; position: absolute; bottom: -1px; height: 15px; padding: 0 5px; border-radius: 4px; background: var(--vd-paper); box-shadow: inset 0 0 0 1px var(--vd-line-strong); font: 600 9px/15px var(--font-mono); color: var(--vd-muted); }
-.vd-conduit-tag.is-broken { color: var(--vd-danger); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--vd-danger) 40%, transparent); }
 .vd-module-card { border-radius: 14px; background: var(--vd-surface); box-shadow: inset 0 0 0 1px var(--vd-line-strong); overflow: hidden; }
 .vd-module-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 12px; }
 .vd-module-lead { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .vd-module-ico { width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center; flex: none; background: var(--vd-hover); color: var(--vd-muted); }
 .vd-module-title-wrap { display: flex; flex-direction: column; min-width: 0; gap: 2px; }
 .vd-module-title-line { display: flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600; color: var(--vd-ink); }
-.vd-module-sub { font-size: 11px; color: var(--vd-muted); }
+.vd-module-sub { font-size: 10.5px; color: var(--vd-muted); }
 .vd-status-pill { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 8px; border-radius: 999px; font-size: 10px; font-weight: 650; flex: none; }
 .vd-status-pill.is-pending { color: var(--vd-warning); background: var(--vd-warning-wash); box-shadow: inset 0 0 0 1px var(--vd-warning-line); }
 .vd-progress-track { height: 4px; border-radius: 999px; background: var(--vd-press); overflow: hidden; }

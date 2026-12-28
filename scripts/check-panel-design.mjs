@@ -15,7 +15,7 @@ const controls = new Map([
 const nativeControls = {
   DoubaoApp: [
     '#restore-btn', '#history-drawer-btn', '.vd-conv-title', '.vd-scrim', '.vd-layer-ref', '.vd-draft-chip',
-    '.vd-skill-trigger', '.vd-model-btn', '.vd-stop-btn', '.vd-send-btn', '[data-filter]',
+    '.vd-skill-trigger', '.vd-model-btn', '.vd-stop-btn', '.vd-send-btn',
     '.vd-drawer-scrim', '.vd-drawer-item-main',
   ],
   DoubaoExecution: ['.vd-exec-toggle'],
@@ -23,7 +23,7 @@ const nativeControls = {
   DoubaoNodeLink: ['.vd-layer-ref'],
   DoubaoReplyFile: ['.inline'],
   DoubaoRun: ['.vd-run-model-pick', '.vd-effort-dd-btn', '.vd-effort-opt', '[data-run-perm]'],
-  DoubaoSkillList: ['.vd-collapse-btn'],
+  GroupHeading: ['.vd-group-heading'],
   DoubaoSkillRow: ['.vd-skill-main', '.vd-like-btn'],
   DoubaoWelcome: ['.vd-welcome-link', '.vd-welcome-card'],
 };

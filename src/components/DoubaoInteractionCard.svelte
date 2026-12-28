@@ -2,12 +2,11 @@
   import type { Snippet } from 'svelte';
   import { icon } from '../v7-icons.js';
 
-  let { permission = false, result = '', children, actions, headerAction }: {
+  let { permission = false, result = '', children, actions }: {
     permission?: boolean;
     result?: string;
     children: Snippet;
     actions?: Snippet;
-    headerAction?: Snippet;
   } = $props();
   const title = $derived(result || (permission ? '等待授权' : '等待回答'));
 </script>
@@ -19,7 +18,6 @@
       <strong class="vd-interact-state" class:is-done={!!result} class:is-live={!result} aria-live="polite">{title}</strong>
     </div>
     {#if !result}
-      {@render headerAction?.()}
       <span class="vd-status-dot is-waiting" aria-hidden="true"></span>
     {/if}
   </header>

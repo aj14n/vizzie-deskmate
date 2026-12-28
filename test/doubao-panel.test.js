@@ -92,7 +92,7 @@ test('selection and retry belong to the original draft across chats and pages', 
   await tick();
   check(!posts.length && $('#send-btn').disabled, 'late selection answered a new send');
   await open('B');
-  check($('#run-model-label').innerText.includes('始终询问'), 'missing mode widened the old chat');
+  check($('#run-settings-btn').title.includes('始终询问'), 'missing mode widened the old chat');
   // Match A's cursor so a misrouted message would render instead of waiting behind a gap.
   const previous = 'previous-b';
   emit(b, 'user', { text: 'B history' }, previous, 'connecting');
@@ -265,7 +265,8 @@ test('the built panel stops both waiting turns and ignores a late response', t =
     await tick();
     if (kind === 'question') {
       await click('form input:not(:checked)');
-      await click('form button[type=submit]');
+      check($('form button[type=submit]').disabled && !$('form .vd-interact-head button') && !$('form legend').innerText.includes('*'),
+        'blank custom answer enabled submission or showed redundant controls');
       check($('form textarea') && $('form [role=alert]')?.innerText === '请填写「Color」。', 'empty custom choice submitted');
       await click('form input[value=blue]');
       check(!$('form textarea') && !$('form [role=alert]'), 'preset kept the custom answer');
@@ -464,16 +465,19 @@ for (const width of [320, 400]) test(`skills preserve the selected source, favor
     await query('designer');
     for (const [key, source] of [['enterprise:e2','企业'], ['personal:shared','个人']]) {
       const row = $('[data-select="' + key + '"]');
-      check(row?.innerText.includes(source) && row.innerText.includes('designer'), 'source or author missing');
+      check(row && !row.innerText.includes(source) && row.innerText.includes('designer'), 'visible source or missing author');
       check(row.closest('.vd-skill-row').scrollWidth <= $('#page-list').clientWidth, 'row overflowed');
     }
     await click('#page-list [data-like="personal:shared"]');
     check(migrations.join() === 'true,true,false', 'manual selection treated like an automatic migration');
     check(writes.at(-1).includes('account:A:personal:shared') && !writes.at(-1).includes('account:A:enterprise:e2'), 'wrong favorite');
-    await click('[data-filter="liked"]');
-    check($('#page-list [data-select="personal:shared"]') && !$('#page-list [data-select="enterprise:e2"]'), 'favorite filter');
-    await click('[data-filter="other"]');
-    check($('#page-list .vd-empty') && $('#page-search') === search, 'ordinary filter');
+    check(!$('#view-skills [data-filter]') && !$('.vd-skills-foot'), 'removed skill controls returned');
+    await click('#page-list [data-group=design] .vd-group-heading');
+    check($('#page-list [data-select="personal:shared"]') && !$('#page-list [data-select="enterprise:e2"]'), 'independent group toggle');
+    await click('#page-list [data-group=liked] .vd-group-heading');
+    check(!$('#page-list [data-select]') && $('#page-search') === search, 'collapsed groups lost search');
+    await query('');
+    check($('#page-list [data-select="enterprise:e2"]'), 'search overwrote saved group state');
     await click('#page-close-btn');
     await click('#composer-skill-btn');
     const filter = $('#popover-search');

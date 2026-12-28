@@ -110,8 +110,9 @@
   let panel: HTMLElement, welcomeCanvas = $state<HTMLCanvasElement>(), miniCanvas: HTMLCanvasElement;
   let searchInput = $state<HTMLInputElement>();
   let picker = $state<ReturnType<typeof DoubaoSkillList>>();
-  let otherExpanded = $state(false);
-  let drawer = $state(false), query = $state(''), skillFilter = $state('all');
+  let skillGroups = $state<Record<string, boolean>>({});
+  $effect(() => { accountScope; skillGroups = {}; });
+  let drawer = $state(false), query = $state('');
   let favorites = $state<string[]>([]), preview = $state<string | null>(null);
   let renaming = $state(''), renameInput = $state<HTMLInputElement>();
   let notice = $state<{ text: string }>();
@@ -131,6 +132,7 @@
   const upgradeRequired = $derived(service.stage === 'upgrade' || !!service.update.required);
   const connectionLabel = $derived(service.stage === 'online' && !socketReady ? '连接豆包中' : statusLabel(service));
   const pending = $derived(!connected || upgradeRequired);
+  const waiting = $derived(pending && !['setup', 'repair'].includes(service.stage));
   const gate = $derived(['setup', 'migrating', 'updating', 'changed', 'login'].includes(service.stage));
   const action = $derived(connectionAction(service));
   // Losing one login hides its transcript and draft. Navigation still belongs
@@ -212,6 +214,7 @@
     : waitingElsewhere[0]?.state ?? (anyBusy ? 'running' : state));
   const mini = $derived(miniStatus(miniState));
   const miniLabel = $derived(upgradeRequired ? connectionLabel : mini.label);
+  const permissionLabel = $derived(permissionModes[permissionMode]?.label);
   const modelTitle = $derived((selectedModel?.name || selectedModel?.id || '暂无模型') +
     (selectedModel?.efforts?.includes(effort) ? ' · ' + (effortLabels[effort] || effort) : ''));
   function pageLabel(target?: {fileName?: string; pageName?: string}) {
@@ -1032,7 +1035,6 @@
 
   async function expand() {
     if (popover !== 'skills') { query = ''; promptInput?.resetSlash(); }
-    skillFilter = 'all';
     await showView('skills');
   }
 
@@ -1046,7 +1048,7 @@
   function skillLayout(list: HTMLElement) {
     const top = list.getBoundingClientRect().top;
     const layout = new Map<string, {item:HTMLElement, y:number}>();
-    for (const item of list.querySelectorAll<HTMLElement>('.vd-skill-row, .vd-sec-head, .vd-collapse-btn, .vd-empty')) {
+    for (const item of list.querySelectorAll<HTMLElement>('.vd-skill-row, .vd-group-heading, .vd-empty')) {
       const name = item.querySelector<HTMLElement>('[data-like]')?.dataset.like;
       const group = item.closest<HTMLElement>('[data-group]')?.dataset.group;
       layout.set(name || group + ':' + item.className, {item, y:item.getBoundingClientRect().top - top});
@@ -1071,7 +1073,7 @@
     await tick();
     const heart = list ? list.querySelector<HTMLButtonElement>('[data-like="' + CSS.escape(key) + '"]') : button;
     heart?.classList.toggle('is-burst', adding);
-    if (e.detail === 0) (heart || list?.querySelector<HTMLElement>('[data-toggle-other]') || searchInput)?.focus();
+    if (e.detail === 0) (heart || list?.querySelector<HTMLElement>('[data-group] .vd-group-heading') || searchInput)?.focus();
     if (!list || !before) return;
     const timing = {delay:70, duration:420, fill:'backwards' as const, easing:getComputedStyle(list).getPropertyValue('--ease-soft').trim()};
     for (const [layoutKey,{item,y}] of skillLayout(list)) {
@@ -1155,9 +1157,9 @@
 </script>
 
 {#snippet refresh(id: string, label: string)}
-  <MiniButton  id={id+'-refresh-btn'}  data-refresh={label} aria-label={'刷新'+label}
+  <MiniButton icon="refresh" id={id+'-refresh-btn'} data-refresh={label} aria-label={'刷新'+label}
     aria-busy={refreshBusy || undefined} disabled={refreshBusy || !connected}
-    onclick={() => refreshFrom(label)}>{@html icon('refresh')}刷新</MiniButton>
+    onclick={() => refreshFrom(label)}>刷新</MiniButton>
 {/snippet}
 
 {#snippet skillSearch(id: string)}
@@ -1214,7 +1216,7 @@
     <div class="vd-header-actions">
       <span class="vd-header-sep" aria-hidden="true"></span>
       <span id="conn-status" class="vd-conn">
-        <span class="vd-status-dot" class:is-online={!pending} class:is-waiting={pending} aria-hidden="true"></span>
+        <span class="vd-status-dot" class:is-online={!pending} class:is-waiting={waiting} aria-hidden="true"></span>
         <span id="conn-label">{connectionLabel}</span>
       </span>
       <IconButton id="settings-btn" icon="settings" label="连接设置" active={view === 'settings'}
@@ -1319,10 +1321,12 @@
             </button>
           {/if}
           {#if !masked && capabilities}
-          <button id="run-settings-btn" type="button" class="vd-model-btn" title={modelTitle} aria-label={permissionMode ? '运行设置，本对话' + permissionModes[permissionMode]?.label : '运行设置'}
+          <button id="run-settings-btn" type="button" class="vd-model-btn"
+            title={permissionLabel ? modelTitle + ' · 本对话工具权限：' + permissionLabel : modelTitle}
+            aria-label={permissionLabel ? '运行设置，本对话' + permissionLabel : '运行设置'}
             class:is-active={popover==='run'} aria-expanded={popover==='run'} bind:this={runButton} onclick={() => togglePopover('run')}>
             <span class="vd-model-orb" aria-hidden="true"></span>
-            <span id="run-model-label" class="vd-model-label">{permissionMode ? permissionModes[permissionMode]?.label + ' · ' + (selectedModel?.name || model) : modelTitle}</span>{@html icon('model-chev')}
+            <span id="run-model-label" class="vd-model-label">{modelTitle}</span>{@html icon('model-chev')}
           </button>
           {/if}
           {#if !masked && busy}
@@ -1343,13 +1347,13 @@
               <strong>{@html icon('skill')}选择技能</strong>
               <div class="vd-header-actions">
                 {@render refresh('popover','技能列表')}
-                <MiniButton id="popover-expand-btn"  title="展开为全高技能列表"  onclick={expand}>{@html icon('expand')}展开</MiniButton>
+                <MiniButton id="popover-expand-btn" icon="expand" title="展开为全高技能列表"  onclick={expand}>展开</MiniButton>
                 <IconButton small icon="close" id="popover-close-btn"  label="关闭技能列表" onclick={() => { popover=null; promptInput?.focus(); }} />
               </div>
             </div>
             {@render skillSearch('popover-search')}
           </div>
-          <DoubaoSkillList bind:this={picker} {skills} selectedKey={draft?.skillKey || ''} {favoriteKeys} {favorite} {choose} {query} compact bind:otherExpanded />
+          <DoubaoSkillList bind:this={picker} {skills} selectedKey={draft?.skillKey || ''} {favoriteKeys} {favorite} {choose} {query} compact bind:expanded={skillGroups} />
         </div>
       {:else if popover === 'run'}
         <DoubaoRun {models} selected={selectedModel} {changeModel} bind:effort {effortLabels}
@@ -1395,16 +1399,8 @@
           </div>
         </div>
         {@render skillSearch('page-search')}
-        <div class="vd-segments" role="group" aria-label="筛选技能">
-          {#each [['all','全部'],['liked','收藏'],['other','其他']] as [key,label]}
-            <button type="button" data-filter={key} class:is-active={skillFilter===key} aria-pressed={skillFilter===key} onclick={() => skillFilter=key}>{label}</button>
-          {/each}
-        </div>
       </div>
-      <DoubaoSkillList {skills} selectedKey={draft?.skillKey || ''} {favoriteKeys} {favorite} {choose} {query} filter={skillFilter} bind:otherExpanded />
-      <div class="vd-skills-foot">
-        <span>技能由豆包工作同步</span>
-      </div>
+      <DoubaoSkillList {skills} selectedKey={draft?.skillKey || ''} {favoriteKeys} {favorite} {choose} {query} bind:expanded={skillGroups} />
     </div>
   {:else if view === 'settings'}
     <section id="view-settings" class="vd-settings-page" aria-labelledby="settings-title">
@@ -1415,7 +1411,7 @@
         </div>
       </div>
       <div class="vd-settings-body vd-scroll">
-        <DoubaoTopology {connected} {pending} {service} label={connectionLabel} />
+        <DoubaoTopology {connected} {pending} {waiting} {service} doubao={!!doubao} codex={!!codex} label={connectionLabel} />
       </div>
     </section>
   {/if}
@@ -1429,7 +1425,7 @@
     class:is-open={drawer} class:is-entering={drawer}>
     <div class="vd-drawer-head"><strong>历史对话</strong></div>
     <div class="vd-drawer-new-wrap">
-      <Button id="drawer-new-chat" full icon="plus" disabled={!!openingChat || sending} onclick={newChat}>新对话</Button>
+      <Button id="drawer-new-chat" size="drawer" full icon="plus" disabled={!!openingChat || sending} onclick={newChat}>新对话</Button>
     </div>
     <div id="history-list" class="vd-drawer-list vd-scroll">
       {#each historyGroups as group (group.label)}
@@ -1462,7 +1458,7 @@
                 {/if}
               </button>
               {#if !chat.local}
-                <IconButton small class="vd-drawer-rename" label="重命名对话" icon="pencil" onclick={() => editTitle(chat.id)} />
+                <IconButton compact class="vd-drawer-rename" label="重命名对话" icon="pencil" onclick={() => editTitle(chat.id)} />
               {/if}
             {/if}
           </div>

@@ -28,9 +28,6 @@
         {:else if item.tier === 'community'}
           <span class="pill-other">成员贡献</span>
         {/if}
-        {#if item.tier === 'other' || item.ambiguousName}
-          <span class="pill-other">{item.sourceLabel}</span>
-        {/if}
       </span>
       <span title={item.description} class="vd-skill-desc" class:is-compact={compact}>{item.description}</span>
       {#if !compact}<span class="vd-skill-slug" title={'/' + item.name}>/{item.name}</span>{/if}

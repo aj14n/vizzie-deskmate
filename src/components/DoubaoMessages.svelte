@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { Snippet } from 'svelte';
   import MiniButton from './MiniButton.svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import { icon, mark } from '../v7-icons.js';
@@ -58,6 +59,20 @@
   }
 </script>
 
+{#snippet resultGroup(title: string, count: string, glyph: 'layer' | 'file', content: Snippet)}
+  <details class="vd-results vd-result-group">
+    <summary>
+      {#if glyph === 'layer'}
+        <svg class="vd-layer-icon" aria-hidden="true"><use href="#icon-layer" /></svg>
+      {:else}
+        {@html icon('page', 14)}
+      {/if}
+      {title}<span class="vd-result-count">{count}</span>{@html icon('chev-right')}
+    </summary>
+    {@render content()}
+  </details>
+{/snippet}
+
 {#each messages as reply, index (chatId + '/' + reply.requestId)}
   {@const executionKey = chatId + '/' + reply.requestId + '/' + (reply.done ? 'done' : 'active')}
   {@const origin = reply.users[0]?.selection}
@@ -77,7 +92,8 @@
   }) : reply.files}
   {@const unavailable = reply.unavailable}
   {@const failedIndex = fileIndexFailed && reply.requestId === lastFiles}
-  {@const hasOutput = layers.length || reply.images.length || files.length || reply.exports.length || unavailable.length}
+  {@const fileCount = files.length + reply.exports.length}
+  {@const hasOutput = layers.length || reply.images.length || fileCount || unavailable.length}
   {@const missing = reply.status === 'missing_reply'}
   {@const previous = (missing || reply.status === 'timeout' || reply.checkingReplyUntil) && !reply.body.length && !hasOutput && steps.findLast((step: any) => step.role === 'progress')}
   {@const interruptedText = previous && !reply.checkingReplyUntil && reply.interruptedText || ''}
@@ -149,7 +165,7 @@
           <DoubaoExecution {steps} progress={reply.progress} done={reply.done} expanded={!!executionOpen[executionKey]}
             toggle={() => executionOpen[executionKey] = !executionOpen[executionKey]} {chatId} {token} {openNode} />
         {/snippet}
-        {#if steps.length && !reply.done}{@render execution()}{/if}
+        {#if steps.length}{@render execution()}{/if}
         {#each permissions as message (message.id)}
           <DoubaoPermission {message} selection={origin} choose={canRespond ? permission : undefined} />
         {/each}
@@ -186,24 +202,40 @@
         {#each reply.notices as notice (notice)}
           <div class="attention"><DoubaoText text={notice} {openNode} /></div>
         {/each}
-        {#if hasOutput}
+        {#if layers.length}
+          {#snippet layerList()}
+            <div class="vd-node-links" class:single={layers.length === 1}>
+              {#each layers as item (item.fileKey + '/' + item.nodeId)}
+                <DoubaoNodeLink name={item.name} fileKey={item.fileKey} nodeId={item.nodeId} currentFile={fileKey} {openNode} />
+              {/each}
+            </div>
+          {/snippet}
+          {@render resultGroup('已写入画布', layers.length + ' 个图层', 'layer', layerList)}
+        {/if}
+        {#if reply.images.length}
           <div class="vd-results vd-media-list vd-scroll">
-            {#if layers.length}
-              <div class="vd-node-links" class:single={layers.length === 1}>
-                {#each layers as item (item.fileKey + '/' + item.nodeId)}
-                  <DoubaoNodeLink name={item.name} fileKey={item.fileKey} nodeId={item.nodeId} currentFile={fileKey} {openNode} />
-                {/each}
-              </div>
-            {/if}
             {#each reply.images as asset (asset.id)}
               <DoubaoImage {asset} {chatId} {token} {fileKey} {toast} {requestPlacement} output={asset.source !== 'canvas' && !asset.pendingPlacement} />
             {/each}
+          </div>
+        {/if}
+        {#snippet fileList()}
+          <div class="vd-file-list vd-media-list vd-scroll">
             {#each reply.exports as file (file.id)}
               <DoubaoReplyFile {file} {chatId} requestId={reply.requestId} {token} exported />
             {/each}
             {#each files as file (file.id)}
               <DoubaoReplyFile {file} {chatId} requestId={reply.requestId} {token} />
             {/each}
+          </div>
+        {/snippet}
+        {#if fileCount > 1}
+          {@render resultGroup('已交付文件', fileCount + ' 个文件', 'file', fileList)}
+        {:else if fileCount}
+          <div class="vd-results">{@render fileList()}</div>
+        {/if}
+        {#if unavailable.length}
+          <div class="vd-results vd-media-list vd-scroll">
             {#each unavailable as file (file.reference)}
               <div class="vd-msg-att-cell unavailable">
                 <span class="vd-msg-att-name" title={file.name}>{file.name}</span>
@@ -217,7 +249,6 @@
         {#if failedIndex && retryFiles}
           <MiniButton onclick={retryFiles}>重新加载文件</MiniButton>
         {/if}
-        {#if steps.length && reply.done}{@render execution()}{/if}
         {#if reply.done && (reply.body.length || reply.links.length || interruptedText)}
           <div class="vd-reply-footer" class:is-earlier={reply.requestId !== latest} class:is-latest={reply.requestId === latest}>
             <button type="button" class="vd-copy-btn" title="复制回复内容" aria-label="复制回复内容" onclick={() => copy(reply, interruptedText)}>
