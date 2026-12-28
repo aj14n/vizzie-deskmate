@@ -7,6 +7,7 @@ import { randomBytes, timingSafeEqual, randomUUID, createHash } from 'node:crypt
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { localPairing } from './doubao-pairing.js';
+import { macCodexBinary } from './codex-binary.js';
 import { codexConnection } from './codex.js';
 import { panelLogin } from './doubao-login.js';
 import { DoubaoACP, discoverModels, defaultModel } from './doubao-acp.js';
@@ -1416,7 +1417,8 @@ async function initializeBridge(server, { root, codexBinary, retryStartup = fals
 // Node resolves the entry module through symlinks, including macOS /var.
 if(process.argv[1] && import.meta.url===pathToFileURL(await fs.promises.realpath(process.argv[1]).catch(()=>path.resolve(process.argv[1]))).href){
   const root=process.env.VIZZIE_DOUBAO_DATA||path.join(os.homedir(),'.vizzie-deskmate');
-  createDoubaoBridge({root,retryStartup:true,codexBinary:process.env.VIZZIE_CODEX_BIN || 'codex',port:Number(process.env.VIZZIE_DOUBAO_PORT)||4322,binary:process.env.VIZZIE_DOUBAO_BIN||'doubao'})
+  const codexBinary = process.env.VIZZIE_CODEX_BIN || (process.platform === 'darwin' ? macCodexBinary : 'codex');
+  createDoubaoBridge({root,retryStartup:true,codexBinary,port:Number(process.env.VIZZIE_DOUBAO_PORT)||4322,binary:process.env.VIZZIE_DOUBAO_BIN||'doubao'})
     .then(bridge=>{console.log('Vizzie Deskmate 本地连接已启动（127.0.0.1）。');for(const signal of ['SIGTERM','SIGINT'])process.on(signal,()=>void bridge.close().then(()=>process.exit()));})
     .catch(error=>{console.error(error.message);process.exitCode=1;});
 }

@@ -21,12 +21,14 @@ export function codexConnection({ root, binary, turns, publish, ask, activity, d
   // A new thread initially inherits the server cwd. Keep account indexes out of it.
   const cwd = path.join(storage, 'server');
   const chats = new Map();
-  let client, scope, catalog, checking, directory;
+  let client, scope, catalog, checking, directory, closed = false;
 
-  function connect() {
+  async function connect() {
     if (!client) {
+      const command = typeof binary === 'function' ? await binary() : binary;
+      if (closed) throw Error('Codex 连接已断开。');
       fs.mkdirSync(cwd, { recursive:true, mode:0o700 });
-      const rpc = startAppServer({ cwd, binary, onMessage:message => receive(rpc, message),
+      const rpc = startAppServer({ cwd, binary:command, onMessage:message => receive(rpc, message),
         onClose() {
           if (client !== rpc) return;
           client = catalog = undefined;
@@ -42,7 +44,7 @@ export function codexConnection({ root, binary, turns, publish, ask, activity, d
   }
 
   async function account() {
-    const rpc = connect();
+    const rpc = await connect();
     await rpc.ready;
     const { account } = await rpc.request('account/read').catch(error => {
       rpc.close();
@@ -397,6 +399,7 @@ export function codexConnection({ root, binary, turns, publish, ask, activity, d
     get:id => chats.get(id),
     list:() => [...chats.values()].filter(c => c.seq).map(summary),
     close() {
+      closed = true;
       for (const turn of turns.values()) if (belongs(turn)) finish(turn, { state:'interrupted', error:unknownResult });
       client?.close();
     },

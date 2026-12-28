@@ -6,11 +6,10 @@ import os from 'node:os';
 import { once } from 'node:events';
 import { body, fixture, panelSocket, until } from './doubao-server-fixture.js';
 import { beginDelivery, blankSession, rememberEvents, sessionReplies } from '../src/doubao-session.js';
+import { macCodexBinary } from '../bridge/codex-binary.js';
 import { isActiveTaskState } from '../bridge/doubao-operation-contract.js';
 
-async function codexChat(t, script, options = {}) {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-codex-'));
-  const binary = path.join(root, 'cli.cjs');
+async function writeCli(binary, script = '') {
   await fs.writeFile(binary, `
     if (process.argv[2] === 'auth') { console.error('not logged in'); process.exit(1); }
     const fs = require('node:fs');
@@ -26,6 +25,38 @@ async function codexChat(t, script, options = {}) {
       console.log(JSON.stringify({ id, result }));
     });
   `);
+}
+
+test('macOS discovers a newly installed desktop CLI on refresh and reuses it across panels',
+  { skip:process.platform === 'win32' }, async t => {
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-app-'));
+    t.after(() => fs.rm(home, { recursive:true, force:true }));
+    const apps = path.join(home, 'Applications');
+    const launcher = path.join(apps, 'ChatGPT.app/Contents/Resources/codex-cli/bin/codex');
+    const cli = path.join(home, 'cli.cjs');
+    await writeCli(cli);
+    let probes = 0;
+    const { request } = await fixture(t, { discoverSkills:async () => [], codexBinary:() => {
+      probes++;
+      return macCodexBinary({ home, applications:[apps], searchPath:'', registered:async () => undefined, fallback:[] });
+    } });
+    const first = await (await request('/capabilities')).json();
+    assert.equal(first.connected, true);
+    assert.equal(first.codex, undefined);
+    await fs.mkdir(path.dirname(launcher), { recursive:true });
+    await fs.writeFile(launcher, `#!/bin/sh\nexec "${process.execPath}" "${cli}" "$@"\n`, { mode:0o755 });
+    const next = await (await request('/refresh', {})).json();
+    assert.equal(next.accountScope, first.accountScope);
+    assert.equal(next.codex.models[0].id, 'native');
+    await fs.unlink(launcher);
+    assert.equal((await (await request('/capabilities')).json()).codex.connected, true);
+    assert.equal(probes, 2);
+  });
+
+async function codexChat(t, script, options = {}) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-codex-'));
+  const binary = path.join(root, 'cli.cjs');
+  await writeCli(binary, script);
   const bridge = await fixture(t, { root, binary, codexBinary:binary, identity:undefined, retryStartup:true, ...options });
   t.after(() => fs.rm(root, { recursive:true, force:true }));
   const { request } = bridge;
