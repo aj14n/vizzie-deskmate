@@ -214,6 +214,7 @@
     : waitingElsewhere[0]?.state ?? (anyBusy ? 'running' : state));
   const mini = $derived(miniStatus(miniState));
   const miniLabel = $derived(upgradeRequired ? connectionLabel : mini.label);
+  const permissionLabel = $derived(permissionModes[permissionMode]?.label);
   const modelTitle = $derived((selectedModel?.name || selectedModel?.id || '暂无模型') +
     (selectedModel?.efforts?.includes(effort) ? ' · ' + (effortLabels[effort] || effort) : ''));
   function pageLabel(target?: {fileName?: string; pageName?: string}) {
@@ -1320,7 +1321,9 @@
             </button>
           {/if}
           {#if !masked && capabilities}
-          <button id="run-settings-btn" type="button" class="vd-model-btn" title={permissionMode ? modelTitle + ' · 本对话工具权限：' + permissionModes[permissionMode].label : modelTitle} aria-label={permissionMode ? '运行设置，本对话' + permissionModes[permissionMode]?.label : '运行设置'}
+          <button id="run-settings-btn" type="button" class="vd-model-btn"
+            title={permissionLabel ? modelTitle + ' · 本对话工具权限：' + permissionLabel : modelTitle}
+            aria-label={permissionLabel ? '运行设置，本对话' + permissionLabel : '运行设置'}
             class:is-active={popover==='run'} aria-expanded={popover==='run'} bind:this={runButton} onclick={() => togglePopover('run')}>
             <span class="vd-model-orb" aria-hidden="true"></span>
             <span id="run-model-label" class="vd-model-label">{modelTitle}</span>{@html icon('model-chev')}

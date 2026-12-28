@@ -49,15 +49,18 @@
       <span class="vd-node-title">本机连接器</span>
     </div>
     {#if dual}
-      <svg class="branches" viewBox="0 0 100 97" preserveAspectRatio="none" fill="none" aria-hidden="true">
-        {#each [6, 91] as y}
-          {@const path = 'M0 48.5 H12 C55 48.5 45 ' + y + ' 88 ' + y + ' H100'}
-          <path d={path} class="vd-conduit-base" class:is-broken={!connected} vector-effect="non-scaling-stroke" />
-          {#if connected}
-            <path d={path} class="vd-conduit-pulse" class:is-ai={!pending} class:is-pending={pending} vector-effect="non-scaling-stroke" />
-          {/if}
-        {/each}
-      </svg>
+      <div class="branches" class:live={connected && !pending}>
+        <svg viewBox="0 0 100 97" preserveAspectRatio="none" fill="none" aria-hidden="true">
+          {#each [6, 91] as y}
+            {@const path = 'M0 48.5 H12 C55 48.5 45 ' + y + ' 88 ' + y + ' H100'}
+            <path d={path} class="vd-conduit-base" class:is-broken={!connected} vector-effect="non-scaling-stroke" />
+            {#if connected}
+              <path d={path} class="vd-conduit-pulse" class:is-ai={!pending} class:is-pending={pending} vector-effect="non-scaling-stroke" />
+            {/if}
+          {/each}
+        </svg>
+        <i></i><i></i><i></i>
+      </div>
     {:else}
       {@render conduit(true)}
     {/if}
@@ -95,7 +98,12 @@
   /* Two 74px nodes on an 85px pitch. Align the split with the tile centers. */
   .endpoints { display: grid; gap: 11.25px; }
   .dual > .vd-topo-node, .dual > :global(.vd-topo-conduit) { margin-top: 42.5px; }
-  .branches { width: 100%; height: 97px; margin-top: 20px; overflow: visible; }
+  .branches { position: relative; height: 97px; margin-top: 20px; }
+  .branches svg { display: block; width: 100%; height: 100%; overflow: visible; }
+  .branches i { position: absolute; top: 50%; left: 0; width: 4px; height: 4px; border-radius: 50%; transform: translate(-50%, -50%); background: var(--vd-line-heavy); }
+  .branches.live i { background: var(--vd-success); }
+  .branches i:nth-of-type(2) { left: 100%; top: 6px; }
+  .branches i:last-child { left: 100%; top: 91px; }
   .branches .vd-conduit-base { stroke-linecap: round; }
   .branches .vd-conduit-pulse:last-child { animation-delay: -.99s; }
 </style>

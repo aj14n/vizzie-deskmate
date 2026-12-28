@@ -1054,3 +1054,14 @@ test('a hundred delivered files share one collapsed list while single downloads 
     check(list.clientHeight === 220 && list.children.length === 100 && list.lastElementChild.innerText.includes('100.pdf')
       && list.lastElementChild.getBoundingClientRect().bottom <= list.getBoundingClientRect().bottom + 1, 'last export unreachable');
   }, panel, 400));
+
+test('an unfamiliar permission on a restored chat cannot leak the previous tooltip', t =>
+  runPanel(t, async ({ $, start, capabilities, a, open, check }) => {
+    capabilities.permissionOptions.push({value:'future_mode'});
+    a.permissionMode = 'future_mode';
+    await start();
+    check($('#run-settings-btn').title.includes('全部允许'), 'default permission not shown');
+    await open('A');
+    check($('#run-settings-btn').title === 'Model' && $('#run-settings-btn').getAttribute('aria-label') === '运行设置',
+      'unknown permission left stale or missing labels');
+  }, panel, 320));
