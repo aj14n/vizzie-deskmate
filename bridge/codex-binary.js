@@ -31,10 +31,10 @@ async function registeredAppBinary() {
   } catch { return undefined; }
 }
 
-export async function macCodexBinary({ home = os.homedir(), searchPath = process.env.PATH || '',
-  applications = ['/Applications', path.join(home, 'Applications')], registered = registeredAppBinary,
-  fallback = [path.join(home, '.local/bin/codex'), '/opt/homebrew/bin/codex', '/usr/local/bin/codex'] } = {}) {
-  for (const dir of searchPath.split(':')) {
+export async function macCodexBinary() {
+  const home = os.homedir();
+  const applications = ['/Applications', path.join(home, 'Applications')];
+  for (const dir of (process.env.PATH || '').split(':')) {
     if (path.isAbsolute(dir) && executable(path.join(dir, 'codex'))) return path.join(dir, 'codex');
   }
   for (const app of ['ChatGPT.app', 'Codex.app']) {
@@ -45,9 +45,9 @@ export async function macCodexBinary({ home = os.homedir(), searchPath = process
       }
     }
   }
-  const bundled = await registered();
+  const bundled = await registeredAppBinary();
   if (bundled) return bundled;
-  const cli = fallback.find(executable);
+  const cli = [path.join(home, '.local/bin/codex'), '/opt/homebrew/bin/codex', '/usr/local/bin/codex'].find(executable);
   if (!cli) throw Error('未找到 Codex CLI。');
   return cli;
 }
