@@ -4,7 +4,7 @@
   import Button from './Button.svelte';
   import MiniButton from './MiniButton.svelte';
 
-  let { monitor, service, mode, copied = false } = $props();
+  let { monitor, service, mode, copied } = $props();
   const labels = { setup: '复制安装指令', repair: '复制修复指令', authorize: '复制授权指令' };
   const label = $derived(mode === 'setup' && isLegacyConnector(service) ? '复制更新指令' : labels[mode]);
   let busy = $state(false), fallback = $state(''), message = $state('');
