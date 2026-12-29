@@ -1,6 +1,7 @@
 import { codexItem } from './codex-items.js';
 
 const marker = '\n\n[Figma]\n';
+const canvasContext = '用户正在 Figma 插件中与你协作，设计结果默认交付到当前画布。';
 
 // Keep the user's text intact. The native thread owns the message, including
 // the target captured on this send, so a later page change cannot redirect it.
@@ -14,7 +15,8 @@ export function codexInput({ prompt, selection }, skill, attachments) {
       nodes:nodes.map(({ id, name, type }) => ({ id, name, type, link:link(id) })),
     } : {}),
   };
-  const input = [{ type:'text', text:prompt + marker + JSON.stringify(context), text_elements:[] }];
+  const text = prompt + marker + JSON.stringify(context) + '\n' + canvasContext;
+  const input = [{ type:'text', text, text_elements:[] }];
   if (skill) input.push({ type:'skill', name:skill.name, path:skill.path });
   for (const file of attachments) {
     if (['image/png', 'image/jpeg', 'image/webp'].includes(file.mimeType))
