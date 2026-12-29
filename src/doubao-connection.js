@@ -1,3 +1,4 @@
+import { panelObserver } from './panel-observer.js';
 import { claimSetup, createSetup, migrationActive, preparationInstruction, stopMigration, validSetup } from './doubao-onboarding.js';
 import { isActiveTaskState } from '../bridge/doubao-operation-contract.js';
 
@@ -61,7 +62,7 @@ export function connectorApi(base, state) {
 // ends the repair timer, including when account verification is still pending.
 export function monitorConnection(state, { base, host, online, offline, api }) {
   const { panelId, send: sendNative, readPairing } = host;
-  let active = false, timer, probe, startupLogin = false;
+  let active = false, timer, probe, startupLogin = false, legacyUpgrade = false;
   let instance, missingSince, lastFailure, updatingUntil, loginTimer;
   let updateRead = 0;
   const recoveryMs = 15_000;
@@ -72,6 +73,7 @@ export function monitorConnection(state, { base, host, online, offline, api }) {
     active = true;
     state.token = config.token || '';
     state.wasConnected = !!(config.wasConnected || config.token || config.chatId);
+    if (panelObserver) panelObserver.open(!!config.token);
     if (validSetup(config.setup)) state.setup = config.setup;
     return check();
   }
@@ -86,8 +88,11 @@ export function monitorConnection(state, { base, host, online, offline, api }) {
 
   function copied(mode) {
     if (!pendingSetup(state.setup) || state.setup.mode !== mode) return;
+    if (mode === 'setup' && !state.wasConnected) {
+      if (panelObserver && !legacyUpgrade) panelObserver.copy(!!state.setup.copied);
+      startupLogin = true;
+    }
     state.setup.copied = true;
-    if (mode === 'setup' && !state.wasConnected) startupLogin = true;
     saveSetup();
     void check();
   }
@@ -125,6 +130,11 @@ export function monitorConnection(state, { base, host, online, offline, api }) {
   }
 
   async function migrate(signal) {
+    // The eventual claim runs against the new version, even for upgrades.
+    if (panelObserver) {
+      legacyUpgrade = true;
+      panelObserver.connection('upgrade', undefined, true);
+    }
     if (state.token && state.setup?.mode === 'setup' && validSetup(state.setup)) {
       // Recheck a missed probe, but let the installer take over once tasks
       // have ended or the user has stopped them. A rollback still serves /health.
@@ -165,6 +175,7 @@ export function monitorConnection(state, { base, host, online, offline, api }) {
       if (!active || setup !== state.setup) return false;
       if (token === null) setup.claimed = true;
       if (token) {
+        if (panelObserver && setup.mode === 'setup' && !state.wasConnected && !legacyUpgrade) panelObserver.pair();
         state.token = token;
         state.setup = undefined;
         state.wasConnected = true;
@@ -270,6 +281,7 @@ export function monitorConnection(state, { base, host, online, offline, api }) {
     lastFailure = undefined;
     state.local = true;
     state.version = health.version || '';
+    if (panelObserver) panelObserver.version(state.version);
     if (!health.localReady && isLegacyConnector(state)) return migrate(signal);
     if (!health.localReady) return pause('connecting');
     if (instance && instance !== health.instanceId && state.stage === 'online') pause('reconnecting');

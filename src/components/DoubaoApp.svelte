@@ -22,6 +22,7 @@
     replaceHistory, retryInput, sessionReplies, setSummary, unconfirmed,
   } from '../doubao-session.js';
   import { compatibleCanvas, connectionAction, connectionLabel as statusLabel, connectorApi, initialConnection, monitorConnection } from '../doubao-connection.js';
+  import { panelObserver, observeJournal, observeReceipt } from '../panel-observer.js';
   import { CONNECTOR_PORT } from '../doubao-plugin-config.js';
   import DoubaoSetup from './DoubaoSetup.svelte';
   import DoubaoRecovery from './DoubaoRecovery.svelte';
@@ -184,9 +185,17 @@
   const permissionMode = $derived(initialPermission(capabilities?.permissionOptions,
     draft?.permissionChoice?.mode || session?.permissionMode || (chatId ? 'ask_always' : '')));
   const readyToSend = $derived(synchronized && !masked && !upgradeRequired);
-  const canSend = $derived(!!draft && !draft.historyOnly && !unconfirmed(draft)?.firstScope &&
+  const readyForInput = $derived(!!draft && !draft.historyOnly && !unconfirmed(draft)?.firstScope &&
     readyToSend && !busy && !sending && !addingFiles && !openingChat && !selectionOverflow &&
-    (!skill || !!selectedSkill) && !!selectedModel && !!(draft.prompt.trim() || skill || draft.attachments.length));
+    (!skill || !!selectedSkill) && !!selectedModel);
+  const canSend = $derived(readyForInput && !!(draft.prompt.trim() || skill || draft.attachments.length));
+
+  if (panelObserver) {
+    $effect(() => {
+      panelObserver.connection(service.stage, service.login?.state, upgradeRequired);
+      if (readyForInput) panelObserver.ready(!!doubao, !!codex);
+    });
+  }
 
   let replyClock = $state(0);
   const replies = $derived.by(() => {
@@ -445,6 +454,7 @@
   function readJournal(id: string, journal: any, full = true) {
     const sent = pendingInput(sessions[id]?.draft);
     const read = rememberEvents(sessions, history, id, journal.events, full ? { ...journal, reset:true } : journal, oldSummaries);
+    if (panelObserver) observeJournal(journal, sent?.requestId);
     if (sent && !pendingInput(read.draft)) releasePage(id, sent.requestId);
     return read;
   }
@@ -503,6 +513,7 @@
       const offset = viewport.scrollHeight - viewport.scrollTop;
       draft.readTop = viewport.scrollTop;
       prependPage(page, result);
+      if (panelObserver) observeJournal(result);
       // An in-flight reset must also cover the turns just made visible.
       if (syncRun) synchronizeEvents();
       await tick();
@@ -647,6 +658,7 @@
           return;
         } else if (message.type === 'event') {
           const { chatId: id, event, summary } = message;
+          if (panelObserver) observeReceipt(event);
           if (event.kind === 'finished') releasePage(id, event.requestId);
           const row = summary?.id === id && summary.seq === event.seq ? summary : undefined;
           if (row) setSummary(history, row, oldSummaries);
@@ -718,6 +730,7 @@
     // have changed it just before this one receives the corresponding start.
     const permissionChoice = owner.permissionChoice;
     const native = agent === 'codex';
+    const tier = panelObserver && selectedSkill?.tier;
     const choice = { model, effort, ...(native && { agent }),
       permissionMode: !targetId || permissionChoice ? permissionMode : undefined,
       expectedSkillAccount: selectedSkill ? accountScope : undefined,
@@ -777,13 +790,18 @@
       }
       if (!native && !capturing) sendNative({type:'bind-page', chatId:targetId, requestId, snapshotId});
       capturing = undefined;
+      if (panelObserver) panelObserver.submit(requestId, {
+        agent: native ? 'codex' : 'doubao', fresh: !!firstScope, selection: !!captured.nodes?.length,
+        attachment: !!input.attachments.length, retry: !!unchanged, tier,
+      });
       beginDelivery(owner, { ...input, requestId, fileKey, detached, permissionChoice, firstScope });
       if (chatId === targetId) void scrollToLatest();
       try {
-        await api(`/chats/${targetId}/turn`, { requestId,
+        const response = await api(`/chats/${targetId}/turn`, { requestId,
           ...(unchanged && retry.requestId !== requestId ? { retryOf: retry.requestId } : {}),
           panelId: nativeInitId, selection: captured, ...input, ...choice },
           AbortSignal.timeout(12_000));
+        if (panelObserver && response?.chatId === targetId && response.requestId === requestId) panelObserver.accept(requestId);
       } catch (e: any) {
         const active = unconfirmed(owner);
         if (active?.requestId !== requestId || sessions[targetId]?.draft !== owner) return;
@@ -797,6 +815,7 @@
           throw Error('消息未发送，草稿已保留。');
         }
         if (!e?.historyOnly && returnToHome(targetId, e.message)) {
+          if (panelObserver) panelObserver.sendBlocked('rejected');
           if (current()) handleAccountIssue(e);
           return;
         }
@@ -813,6 +832,7 @@
       try { await refreshHistory(); }
       catch { if (connected && !syncRun) synchronizeEvents(); }
     } catch (e: any) {
+      if (panelObserver) panelObserver.sendBlocked(selectionFailed ? 'selection' : e?.status ? 'rejected' : 'unknown');
       if (current() && handleAccountIssue(e)) return;
       if (!ownsDraft() || owner.sending !== snapshotId) return;
       if (e?.historyOnly) owner.historyOnly = true;
