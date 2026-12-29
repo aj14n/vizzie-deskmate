@@ -66,8 +66,12 @@ export function monitorConnection(state, { base, host, online, offline, api }) {
   let instance, missingSince, lastFailure, updatingUntil, loginTimer;
   let updateRead = 0;
   const recoveryMs = 15_000;
-  const saveSetup = () => sendNative({ type: 'save-config', setup: { ...state.setup } });
+  const saveSetup = () => sendNative({ type: 'save-config', setup: {
+    ...state.setup, ...(panelObserver && legacyUpgrade && state.setup.mode === 'setup' && { upgrade:true }),
+  } });
   const pendingSetup = setup => validSetup(setup) && !setup.claimed;
+  // An upgrade may be claimed by a new panel that only sees the new connector.
+  const installing = () => state.setup.mode === 'setup' && !state.wasConnected && !legacyUpgrade && state.setup.upgrade !== true;
 
   function start(config) {
     active = true;
@@ -88,11 +92,9 @@ export function monitorConnection(state, { base, host, online, offline, api }) {
 
   function copied(mode) {
     if (!pendingSetup(state.setup) || state.setup.mode !== mode) return;
-    if (mode === 'setup' && !state.wasConnected) {
-      if (panelObserver && !legacyUpgrade) panelObserver.copy(!!state.setup.copied);
-      startupLogin = true;
-    }
+    if (panelObserver && installing()) panelObserver.copy(!!state.setup.copied);
     state.setup.copied = true;
+    if (mode === 'setup' && !state.wasConnected) startupLogin = true;
     saveSetup();
     void check();
   }
@@ -130,7 +132,6 @@ export function monitorConnection(state, { base, host, online, offline, api }) {
   }
 
   async function migrate(signal) {
-    // The eventual claim runs against the new version, even for upgrades.
     if (panelObserver) {
       legacyUpgrade = true;
       panelObserver.connection('upgrade', undefined, true);
@@ -175,7 +176,7 @@ export function monitorConnection(state, { base, host, online, offline, api }) {
       if (!active || setup !== state.setup) return false;
       if (token === null) setup.claimed = true;
       if (token) {
-        if (panelObserver && setup.mode === 'setup' && !state.wasConnected && !legacyUpgrade) panelObserver.pair();
+        if (panelObserver && installing()) panelObserver.pair();
         state.token = token;
         state.setup = undefined;
         state.wasConnected = true;

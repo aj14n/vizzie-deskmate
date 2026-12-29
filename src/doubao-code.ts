@@ -80,7 +80,10 @@ async function savePairing(message:any) {
   if (setup && (!/^[a-f0-9]{64}$/.test(setup.verifier) || !Number.isSafeInteger(setup.expiresAt) ||
       !['setup','authorize','repair'].includes(mode))) throw Error('准备请求无效。');
   const next = { token, wasConnected:!!(previous.wasConnected || message.wasConnected || token),
-    ...(setup && {setup:{verifier:setup.verifier,expiresAt:setup.expiresAt,mode,copied:setup.copied === true}}) };
+    ...(setup && { setup: {
+      verifier:setup.verifier, expiresAt:setup.expiresAt, mode, copied:setup.copied === true,
+      ...(mode === 'setup' && setup.upgrade === true && { upgrade:true }),
+    } }) };
   await figma.clientStorage.setAsync(DOUBAO_STORAGE,next);
 }
 const PANEL_SIZE = { width: 400, height: 680 };
