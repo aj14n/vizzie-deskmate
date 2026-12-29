@@ -63,7 +63,7 @@ jobs:
           printf 'commit=%s\nstable=%s\nlegacy=%s\n' "$commit" "$stable" "$legacy" >> "$GITHUB_OUTPUT"
       - name: Install locked dependencies
         run: npm ci --registry=https://registry.npmjs.org/ --no-audit --no-fund
-      - name: Check and package tagged source
+      - name: Build panel and package tagged source
         id: prepare
         run: |
           args=("$RELEASE_TAG" "$RELEASE_KIND")
