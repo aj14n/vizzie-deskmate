@@ -1,10 +1,3 @@
-export function diagnosis({ version, panelVersion, platform = navigator.platform }) {
-  const os = /^Win/i.test(platform) ? 'Windows' : /Mac/i.test(platform) ? 'macOS' : '未知';
-  const connector = /^\d{1,5}\.\d{1,5}\.\d{1,5}$/.test(version) ? version : '未知';
-  const panel = /^(?:Ver\.)?\d{1,5}$/.test(panelVersion) ? panelVersion : '未知';
-  return `平台 ${os}\n插件 ${panel}\n连接器 ${connector}\n环节 本机连接\n类别 本机不可达`;
-}
-
 export async function copyInstruction(text) {
   try {
     if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(text); return; }

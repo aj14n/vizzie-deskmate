@@ -437,11 +437,9 @@ async function repair({ $, start, check, routes, current, calls, copied, click, 
   await click('.vd-service button');
   check(copied[0].includes('修复') && label() === '重新复制', 'repair copy failed');
   await tick(16500);
-  check(label() === '重新复制' && $('.vd-service button + button')?.innerText.includes('复制诊断摘要') &&
-    $('.vd-service .vd-module-title-line').offsetHeight <= 20, 'repair replaced or clipped by diagnostics');
+  check(label() === '重新复制' && document.querySelectorAll('.vd-service button').length === 1 &&
+    $('.vd-service .vd-module-title-line').offsetHeight <= 20, 'repair action changed or title clipped');
   geometry();
-  await click('.vd-service button + button');
-  check(copied.at(-1).includes('本机不可达') && !copied.at(-1).includes('修复后我自己发送'), 'diagnosis contains draft');
   await click('.vd-service button');
   check(copied.at(-1) === copied[0], 'repair instruction no longer available');
   routes['/health'] = current;

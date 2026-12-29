@@ -62,7 +62,7 @@ export function connectorApi(base, state) {
 export function monitorConnection(state, { base, host, online, offline, api }) {
   const { panelId, send: sendNative, readPairing } = host;
   let active = false, timer, probe, startupLogin = false;
-  let instance, missingSince, lastFailure, repairAt, updatingUntil, loginTimer;
+  let instance, missingSince, lastFailure, updatingUntil, loginTimer;
   let updateRead = 0;
   const recoveryMs = 15_000;
   const saveSetup = () => sendNative({ type: 'save-config', setup: { ...state.setup } });
@@ -88,7 +88,6 @@ export function monitorConnection(state, { base, host, online, offline, api }) {
     if (!pendingSetup(state.setup) || state.setup.mode !== mode) return;
     state.setup.copied = true;
     if (mode === 'setup' && !state.wasConnected) startupLogin = true;
-    if (mode === 'repair') repairAt = performance.now();
     saveSetup();
     void check();
   }
@@ -120,7 +119,6 @@ export function monitorConnection(state, { base, host, online, offline, api }) {
     const now = performance.now();
     if (lastFailure === undefined || now - lastFailure > 5000) missingSince = now;
     lastFailure = now;
-    state.diagnosis = repairAt !== undefined && now - Math.max(repairAt, missingSince) >= recoveryMs;
     if (now - missingSince < recoveryMs && (state.stage === 'updating' || state.stage === 'migrating')) return pause('updating');
     if (!state.wasConnected && !state.token && state.setup?.mode !== 'authorize') return pause('setup');
     pause(now - missingSince >= recoveryMs ? 'repair' : 'reconnecting');
@@ -269,8 +267,7 @@ export function monitorConnection(state, { base, host, online, offline, api }) {
       return;
     }
     if (!active || signal.aborted) return;
-    lastFailure = repairAt = undefined;
-    state.diagnosis = false;
+    lastFailure = undefined;
     state.local = true;
     state.version = health.version || '';
     if (!health.localReady && isLegacyConnector(state)) return migrate(signal);

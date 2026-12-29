@@ -104,7 +104,7 @@
   .vd-module-card { margin-top: 20px; text-align: left; }
   .guide { display: grid; gap: 20px; padding: 20px; font: 500 13px/22px var(--font-ui); }
   .guide > div { display: flex; align-items: flex-start; gap: 12px; position: relative; }
-  i { font: 600 12px/22px var(--font-mono); width: 22px; height: 22px; text-align: center; flex: none;
+  i { font: 600 12px/22px var(--font-mono); width: 22px; height: 22px; display: grid; place-items: center; flex: none;
     border-radius: 50%; box-shadow: inset 0 0 0 1px var(--vd-line-heavy); }
   .current i { background: var(--vd-signal); color: var(--vd-signal-ink); box-shadow: 0 0 0 4px var(--vd-signal-wash); }
   .guide > div:first-child i::after { content: ''; position: absolute; top: 27px; left: 11px; height: 11px; width: 1px; background: var(--vd-line-heavy); }
