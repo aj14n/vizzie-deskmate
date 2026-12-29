@@ -96,6 +96,12 @@ test('the host restores pairing and favorites independently without saving chats
   const recent = 'vizzie_doubao_connection_v1/recent/file-a';
   storage.set(recent, 'legacy');
   await host.ui.onmessage({ type:'save-favorites', names:['poster','avatar'] });
+  const upgrade = { ...setup, mode:'setup', upgrade:true };
+  await host.ui.onmessage({ type:'save-config', setup:upgrade });
+  const reopened = runtime();
+  Object.assign(reopened.host.clientStorage, host.clientStorage);
+  const init = await reopened.send({ type:'init', requestId:'reopened' });
+  assert.deepEqual(init.config, { token:'', wasConnected:false, setup:upgrade });
   await host.ui.onmessage({ type:'save-config', token });
   await host.ui.onmessage({ type:'save-config', setup });
   await host.ui.onmessage({ type:'init', requestId:'waiting' });
@@ -110,7 +116,7 @@ test('the host restores pairing and favorites independently without saving chats
   assert.equal(sent.at(-1).favorites.length, 0);
 
   await host.ui.onmessage({ type:'save-config', token, chatId:'chat-a', prompt:'private text',
-    setup:{...setup,prompt:'private text'} });
+    setup:{...setup,upgrade:true,prompt:'private text'} });
   await host.ui.onmessage({ type:'read-pairing', requestId:23 });
   assert.deepEqual(structuredClone(sent.at(-1)), { type:'pairing', requestId:23, token, wasConnected:true, setup });
   assert.equal(storage.get(recent), 'legacy');
