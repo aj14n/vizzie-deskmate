@@ -13,7 +13,8 @@
     "bridge:doubao": "node bridge/doubao-server.js",
     "figma:dev": "node scripts/build.js --dev",
     "figma:prepare": "node scripts/figma-prepare.mjs",
-    "check": "npm run build && tsc --noEmit && node scripts/check-panel-design.mjs && npm test",
+    "check": "node scripts/check.mjs",
+    "check:fast": "node scripts/check.mjs --fast",
     "test": "node --test test/*.test.js",
     "package:connector": "node scripts/package-doubao.mjs",
     "release:prepare": "node scripts/prepare-release.mjs"

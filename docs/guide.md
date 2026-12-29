@@ -79,7 +79,29 @@
 
 ## 本机开发与验收
 
-准备 Node.js 24.14.0、npm 和豆包 CLI。`npm run check` 依次构建、检查 TypeScript 类型与面板设计规范、运行 JavaScript 测试。在仓库根目录依次执行以下命令，无需创建 GitHub Release。
+准备 Node.js 24.14.0、npm 和豆包 CLI。首次检出在仓库根目录运行 `npm ci`。浏览器测试使用 Chrome，可通过 `CHROME_BIN` 指定路径。
+
+### 选择验证范围
+
+- 日常迭代运行 `npm run check:fast`，检查类型、面板设计规范和轻量逻辑，不构建面板或启动 Chrome。
+- 完成功能后运行相关专项，例如 `npm run check -- --suite=panel,skills`。多个专项用英文逗号连接，重叠文件只运行一次。
+- 代码提交 PR 前运行 `npm run check`。它会构建通用面板、检查类型和设计规范，再运行全部 `test/*.test.js`，包括尚未分组的新文件。
+
+| 专项 | 主要覆盖范围 |
+|---|---|
+| `panel` | 首页、对话、登录引导、历史和技能交互，含类型与设计规范检查 |
+| `connector` | 服务、ACP、账号、存储、历史与并发任务 |
+| `canvas` | 画布读写、交付保护、导出与 MCP |
+| `codex` | Codex 连接、模型获取、任务恢复与会话状态 |
+| `skills` | 技能发现、分类、收藏同步与图标 |
+| `install` | 首装、迁移、更新与回退 |
+| `release` | 发布工具、Figma 制品、依赖声明与下载校验 |
+
+`panel` 和 `release` 会自动先构建一次面板。其他专项直接运行相关测试。验证真实面板交互时加上 `panel`。`npm test` 只运行测试，直接使用已有构建产物。
+
+### 构建开发版
+
+在仓库根目录依次执行以下命令，无需创建 GitHub Release。
 
 ```sh
 npm ci
