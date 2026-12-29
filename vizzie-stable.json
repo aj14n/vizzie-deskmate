@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "version": "0.2.30",
+  "version": "0.2.31",
   "minSupportedVersion": "0.2.27",
-  "commit": "a4bfae8d241a831d0498d538fbd674290bde2e96",
+  "commit": "afcf8077d9dda3728040f9a1d0f25c90aeba7409",
   "connector": {
-    "name": "vizzie-deskmate-doubao-0.2.30.zip",
-    "size": 2939119,
-    "sha256": "5eba420ae22685c5f8ab53735c588e183bb7bf40f0480017c0b257832f0974ac"
+    "name": "vizzie-deskmate-doubao-0.2.31.zip",
+    "size": 2940491,
+    "sha256": "e6643271e8503ea847c1ceeb1f1e4b4268dc9a4640e998b17b4105d12ed32001"
   },
   "platforms": {
     "darwin-arm64": {
