@@ -9,7 +9,6 @@ import {
   stopMigration,
   migrationActive,
 } from '../src/doubao-onboarding.js';
-import { diagnosis } from '../src/doubao-copy.js';
 import { bootstrapFiles } from '../src/doubao-bootstrap.js';
 import { VERSION } from '../bridge/doubao-version.js';
 
@@ -30,13 +29,6 @@ test('the single Agent command binds the launcher, challenge, expiry and action 
     }
   }
   assert.throws(() => preparationInstruction({ setup, platform: 'Linux' }), /桌面版/);
-});
-
-test('the repair diagnosis contains only platform, versions and the local connection failure', () => {
-  const summary = diagnosis({platform:'MacIntel', version:'0.2.14', panelVersion:'Ver.7', error:'private-file', token:'private-token'});
-  assert.deepEqual(summary.split('\n'), ['平台 macOS', '插件 Ver.7', '连接器 0.2.14', '环节 本机连接', '类别 本机不可达']);
-  const invalid = diagnosis({version:'bad\nvalue',platform:'private',panelVersion:'test',issue:'constructor'});
-  assert.deepEqual(invalid.split('\n'), ['平台 未知', '插件 未知', '连接器 未知', '环节 本机连接', '类别 本机不可达']);
 });
 
 test('a preparation retry keeps the original challenge for up to one day without extending it', (t) => {

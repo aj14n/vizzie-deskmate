@@ -19,7 +19,7 @@
 </script>
 
 <div class="vd-service vd-module-card" role="status">
-  <div class="vd-module-row" class:diagnostics={action === 'repair' && service.diagnosis}>
+  <div class="vd-module-row">
     <div class="vd-module-lead">
       <span class="vd-module-ico" class:done={copied}>{@html icon(copied ? 'tick' : symbol, 16)}</span>
       <div class="vd-module-title-wrap">
@@ -29,9 +29,6 @@
     </div>
     {#if instruction}
       <InstructionCopy mode={action} {monitor} {service} {copied} />
-      {#if action === 'repair' && service.diagnosis}
-        <InstructionCopy mode="diagnosis" {monitor} {service} />
-      {/if}
     {:else if action === 'retry'}
       <Button tone="primary" size="compact" icon="refresh" busy={service.retrying} onclick={monitor.retryUpdate}>{service.retrying ? '重试中…' : blocked ? '重新连接' : '立即重试'}</Button>
     {/if}
@@ -45,8 +42,6 @@
   .vd-module-ico.done { color: var(--vd-signal); background: var(--vd-signal-wash); }
   .vd-module-title-line { line-height: 19px; }
   .vd-module-lead { flex: 1; }
-  .diagnostics { justify-content: flex-end; }
-  .diagnostics .vd-module-lead { flex-basis: 100%; }
   .vd-module-sub { font-size: 11.5px; line-height: 1.55; text-wrap: balance; }
   @media (max-width: 359px) {
     .vd-module-row { padding: 11px 10px; }
