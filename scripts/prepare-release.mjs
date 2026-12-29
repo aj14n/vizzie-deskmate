@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { VERSION, hasNewerRelease } from '../bridge/doubao-version.js';
@@ -110,7 +111,12 @@ async function main(tag, kind = 'ordinary', prior) {
   }
   const previous = prior ? JSON.parse(await fs.readFile(prior, 'utf8')) : undefined;
   releaseFloor(previous, kind);
-  checkBuild(root, { ...process.env, TZ: 'UTC' });
+  // Release tags are tested locally. Build a fresh panel for the public artifact checks.
+  if (process.env.GITHUB_ACTIONS === 'true') {
+    execFileSync(process.execPath, ['scripts/build.js'], { cwd: root, stdio: 'inherit' });
+  } else {
+    checkBuild(root, { ...process.env, TZ: 'UTC' });
+  }
   await readPanel(path.join(root, 'public-doubao'), { publicRelease: true });
   const files = await releaseFiles(commit, { previous, kind });
   const checksums = releaseChecksums(files, { commit, previous, kind });
