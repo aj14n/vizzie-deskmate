@@ -351,12 +351,18 @@ async function onboarding({ $, check, start, routes, current, capabilities, toke
   routes['/login/status'] = () => ({id:String(id),state:'expired'});
   await wake();
   check($('.scan img')?.src === qr && !$('.vd-turns'), 'first paired panel did not start QR');
+  // The CLI may be busy with the QR flow when the service retries account verification.
+  routes['/capabilities'] = () => Response.json({issue:'account_unavailable'}, {status:409});
+  await wake();
+  check($('.scan img')?.src === qr && $('#conn-label').innerText === '等待登录' &&
+    calls('/login/start').length === 1, 'account probe hid or restarted the active QR');
   const claim = calls('/setup/claim')[0];
   check(claim.headers.Authorization === 'Setup ' + setup.verifier && claim.redirect === 'error' &&
     host.some(m => m.type === 'save-config' && m.token === token && m.wasConnected === true && Object.keys(m).length === 3),
     'pairing depends on login or retains a setup proof');
   await tick(1350);
   check($('.scan.expired') && calls('/login/start').length === 1, 'expired login automatically restarted');
+  routes['/capabilities'] = () => Response.json({issue:'login_required'}, {status:409});
   await click('.scan.expired button');
   check(calls('/login/start').length === 2 && $('.scan img'), 'refresh missing');
   await click('.cancel button');
@@ -365,9 +371,15 @@ async function onboarding({ $, check, start, routes, current, capabilities, toke
     $('.vd-setup h2').innerText === '已取消登录', 'cancel restarted or retained QR');
   geometry();
   await click('.signin button');
-  routes['/capabilities'] = capabilities;
+  current.starting = true;
   routes['/login/status'] = {id:'3',state:'done'};
   await tick(1400);
+  await wake();
+  check(!$('.vd-setup') && $('#conn-label').innerText === '连接豆包中' &&
+    $('#send-btn').disabled, 'stale login_required replaced a confirmed login during startup');
+  current.starting = false;
+  routes['/capabilities'] = capabilities;
+  await wake();
   check($('#prompt-editor')?.isContentEditable && $('#conn-label').innerText === '已连接' &&
     !calls('/chats/A').length && !calls('/chats').some(c => c.method === 'POST'), 'login reentered an old chat');
   check(calls('/login/start').every(c => c.body.panelId === host[0].requestId), 'wrong login panel');

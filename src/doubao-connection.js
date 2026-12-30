@@ -64,6 +64,7 @@ export function monitorConnection(state, { base, host, online, offline, api }) {
   const { panelId, send: sendNative, readPairing } = host;
   let active = false, timer, probe, startupLogin = false, legacyUpgrade = false;
   let instance, missingSince, lastFailure, updatingUntil, loginTimer;
+  let loginConfirmedUntil = 0;
   let updateRead = 0;
   const recoveryMs = 15_000;
   const saveSetup = () => sendNative({ type: 'save-config', setup: {
@@ -195,13 +196,18 @@ export function monitorConnection(state, { base, host, online, offline, api }) {
     if (['account_unavailable', 'account_changed', 'login_required'].includes(issue)) {
       state.hidden = true;
       if (issue === 'account_changed') {
+        loginConfirmedUntil = 0;
         pause('changed');
         resetLogin();
       } else if (issue === 'login_required') {
         pause('login');
         if (startupLogin && !state.login) void login();
         startupLogin = false;
-      } else pause('verifying');
+      } else if (state.stage !== 'login') {
+        // A transient account probe must not hide an existing sign-in or its
+        // refresh button. Only an explicit login_required can open this screen.
+        pause('verifying');
+      }
     } else if (issue === 'doubao_upgrade') pause('upgrade');
     else if (['doubao_unavailable', 'doubao_starting'].includes(issue)) pause('connecting');
     else return false;
@@ -235,7 +241,9 @@ export function monitorConnection(state, { base, host, online, offline, api }) {
       }
       if (result.state === 'done') {
         resetLogin();
-        pause('verifying');
+        loginConfirmedUntil = performance.now() + recoveryMs;
+        probe?.abort();
+        pause('connecting');
         void check();
         return;
       }
@@ -296,13 +304,23 @@ export function monitorConnection(state, { base, host, online, offline, api }) {
     if (!verify && state.stage === 'online' && health.connected && !health.maintenance) return;
     if (health.maintenance) return pause('upgrade');
     if (state.stage === 'checking') state.stage = 'connecting';
-    const pending = await api('/capabilities', undefined, signal);
+    let pending;
+    try {
+      pending = await api('/capabilities', undefined, signal);
+    } catch (error) {
+      // Older connectors cache the pre-login error until discovery finishes.
+      // Keep the panel locked, and only tolerate that stale reply during startup.
+      if (active && !signal.aborted && health.starting && performance.now() < loginConfirmedUntil &&
+          ['login_required', 'account_unavailable'].includes(error.issue)) return pause('connecting');
+      throw error;
+    }
     if (!active || signal.aborted) return;
     if (!pending?.accountScope || pending.accountStatus === 'unavailable') return accountIssue({ issue: 'account_unavailable' });
     if (!pending.connected) return pause('connecting');
     const restarted = !!(instance && health.instanceId && instance !== health.instanceId);
     if (!online(pending, restarted)) return;
     instance = health.instanceId;
+    loginConfirmedUntil = 0;
     startupLogin = false;
     state.wasConnected = true;
     state.hidden = false;

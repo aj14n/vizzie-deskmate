@@ -3357,7 +3357,13 @@ test('login can lag behind OS startup without losing pairing, accepting work or 
   await once(probe,'listening');
   const {port} = probe.address();
   await new Promise(resolve => probe.close(resolve));
-  const pending = fixture(t, {root, port, binary, identity:undefined, retryStartup:true});
+  const discovery = Promise.withResolvers(), resume = Promise.withResolvers();
+  const startup = new FakeACP();
+  startup.onRegister = async () => {
+    discovery.resolve();
+    await resume.promise;
+  };
+  const pending = fixture(t, {root, port, binary, identity:undefined, retryStartup:true, fake:startup});
   for (let i=0;i<100;i++) {
     if (await fs.stat(flag).catch(()=>null)) break;
     await delay(10);
@@ -3384,6 +3390,14 @@ test('login can lag behind OS startup without losing pairing, accepting work or 
   assert.equal((await fetch(url+'/chats',{headers,method:'POST',body:'{}'})).status,409);
   const release = await acquireMaintenance({data:root,port});
   await release();
+  await discovery.promise;
+  try {
+    const waiting = await fetch(url+'/capabilities',{headers});
+    assert.equal(waiting.status,409);
+    assert.equal((await waiting.json()).issue,'doubao_starting');
+  } finally {
+    resume.resolve();
+  }
   const {request,fake} = await pending;
   assert.equal((await (await request('/capabilities')).json()).connected, true);
   assert.deepEqual(await (await request('/chats')).json(),[]);

@@ -182,7 +182,20 @@ async function initializeBridge(server, { root, codexBinary, retryStartup = fals
   let starting = true, startupIssue;
   const needsCliUpdate = error => error.issue === 'doubao_upgrade' || error.code === 'ENOENT' && error.path === binary;
   let wakeStartup, idleTimer;
-  const login = panelLogin(binary,{ready:()=>wakeStartup?.(),verify:identity ? async()=>identity : account});
+  let loginRevision = 0;
+  function accountVerified() {
+    // Account verification finishes before model discovery and ACP startup.
+    // Do not keep reporting the last failed login throughout that work.
+    if (['login_required', 'account_unavailable'].includes(startupIssue)) startupIssue = undefined;
+  }
+  const login = panelLogin(binary, {
+    ready() {
+      loginRevision++;
+      accountVerified();
+      wakeStartup?.();
+    },
+    verify: identity ? async () => identity : account,
+  });
   const updater = createUpdater({
     root,port,canAutoUpdate:()=>port !== 4332 && !closing,
     hasActiveChats,
@@ -225,6 +238,7 @@ async function initializeBridge(server, { root, codexBinary, retryStartup = fals
   // Keep the authenticated status endpoint alive without serving account data.
   async function prepareCLI(run) {
     for (let attempt = 0; !closing; attempt++) {
+      const revision = loginRevision;
       try {
         const ready = canDiscover() && await run(attempt);
         if (ready) return ready;
@@ -232,6 +246,9 @@ async function initializeBridge(server, { root, codexBinary, retryStartup = fals
         if (!retryStartup) throw Error('连接程序正在维护，请稍后重试。');
       } catch (error) {
         if (!retryStartup || error.accountIssue === 'account_changed') throw error;
+        // A failed probe started before the QR confirmation. Retry immediately
+        // instead of overwriting the confirmation and sleeping through it.
+        if (revision !== loginRevision && error.accountIssue) continue;
         const issue = needsCliUpdate(error) ? 'doubao_upgrade' : error.accountIssue;
         if (issue === 'doubao_upgrade' && startupIssue !== issue) void updater.check().catch(()=>{});
         startupIssue = issue;
@@ -248,6 +265,7 @@ async function initializeBridge(server, { root, codexBinary, retryStartup = fals
   async function startDoubao() {
     const ready = await prepareCLI(async () => {
       const userId = identity || await account(binary,true);
+      accountVerified();
       if (!canDiscover()) return;
       const catalog = models || await discoverModels(binary);
       return {userId, catalog, preferred: defaultModel(catalog)};
