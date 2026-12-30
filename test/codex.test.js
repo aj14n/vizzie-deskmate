@@ -7,6 +7,37 @@ import { once } from 'node:events';
 import { body, fixture, panelSocket, until } from './doubao-server-fixture.js';
 import { beginDelivery, blankSession, rememberEvents, sessionReplies } from '../src/doubao-session.js';
 import { isActiveTaskState } from '../bridge/doubao-operation-contract.js';
+import { windowsCodexBinary } from '../bridge/codex-binary.js';
+
+test('Windows prefers PATH and follows the registered Codex desktop package across updates', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-codex-bin-'));
+  t.after(() => fs.rm(root, { recursive:true, force:true }));
+  const install = async dir => {
+    await fs.mkdir(dir, { recursive:true });
+    const file = path.join(dir, 'codex.exe');
+    await fs.writeFile(file, '', { mode:0o755 });
+    return file;
+  };
+  const bin = path.join(root, 'CLI tools');
+  const cli = await install(bin);
+  let app = path.join(root, 'Windows Apps', 'Codex_1');
+  const lookup = t.mock.fn(async () => app);
+  const search = 'relative;"' + bin + '"';
+  assert.equal(await windowsCodexBinary(search, lookup), cli);
+  assert.equal(lookup.mock.callCount(), 0);
+  await fs.unlink(cli);
+  const bundled = await install(path.join(app, 'app', 'resources'));
+  assert.equal(await windowsCodexBinary(search, lookup), bundled);
+  app = path.join(root, 'Windows Apps', 'Codex_2');
+  const updated = await install(path.join(app, 'app', 'resources'));
+  assert.equal(await windowsCodexBinary(search, lookup), updated);
+});
+
+test('Windows ignores relative or missing Codex package locations', async () => {
+  for (const location of ['', 'relative', path.join(os.tmpdir(), 'vd-missing-codex')]) {
+    await assert.rejects(windowsCodexBinary('', async () => location), /未找到 Codex CLI/);
+  }
+});
 
 async function codexFixture(t, script, options) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-codex-'));
@@ -27,9 +58,20 @@ async function codexFixture(t, script, options) {
     });
   `);
   const bridge = await fixture(t, { root, binary, codexBinary:binary, identity:undefined, retryStartup:true, ...options });
-  t.after(() => fs.rm(root, { recursive:true, force:true }));
+  // On Windows the app-server child can still own its cwd while exiting after stdin closes.
+  t.after(() => fs.rm(root, { recursive:true, force:true, maxRetries:8 }));
   return bridge;
 }
+
+test('Doubao remains available when Windows cannot query the Codex package', async t => {
+  const bridge = await codexFixture(t, '', {
+    identity:'1234', retryStartup:false,
+    codexBinary:() => windowsCodexBinary('', async () => { throw Error('AppX unavailable'); }),
+  });
+  const capabilities = await (await bridge.request('/capabilities')).json();
+  assert.equal(capabilities.connected, true);
+  assert.equal(capabilities.codex, undefined);
+});
 
 test('both agents reconnect after the last panel closes and idle resources are released', async t => {
   const idle = 60_000;
@@ -69,6 +111,33 @@ async function codexChat(t, script, options = {}) {
   const input = { ...body(), agent:'codex', model:'native' };
   return { endpoint, first, id, input, request, server:path.join(root, 'codex', 'server') };
 }
+
+test('Codex rechecks enabled skills and sends the selected native path for a shared name', async t => {
+  const { first, id, input, request, server } = await codexChat(t, `
+    if (method === 'skills/list') {
+      const skills = ['system', 'user', 'disabled'].map(scope => ({
+        name:'demo', path:'C:/Codex Skills/' + scope + '/SKILL.md', scope, enabled:scope !== 'disabled',
+      }));
+      result.data = [{ skills:params.forceReload ? skills.reverse() : skills }];
+    }
+    if (method === 'turn/start') {
+      fs.writeFileSync('selected', JSON.stringify(params.input.find(item => item.type === 'skill')));
+      result.turn = { id:'turn' };
+      setImmediate(() => console.log(JSON.stringify({ method:'turn/completed',
+        params:{ threadId:'original', turn:{ id:'turn', status:'completed' } } })));
+    }
+  `);
+  const caps = await (await request('/capabilities')).json();
+  assert.equal(caps.skills.length, 2);
+  const personal = caps.skills.find(s => s.sourceType === 'personal');
+  assert.ok(personal && !personal.path);
+  assert.equal((await request('/chats/' + id + '/turn', {
+    ...input, skill:personal.name, expectedSkillKey:personal.key, expectedSkillAccount:caps.accountScope,
+  })).status, 202);
+  await until(() => first.messages.some(m => m.event?.kind === 'finished'));
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(server, 'selected'), 'utf8')),
+    { type:'skill', name:'demo', path:'C:/Codex Skills/user/SKILL.md' });
+});
 
 test('Codex without a Doubao login recovers a lost turn/start acknowledgement without replay', { timeout:10000 }, async t => {
   const { endpoint, first, id, input, request, server } = await codexChat(t, `

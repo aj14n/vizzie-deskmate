@@ -1068,6 +1068,34 @@ test('background assistant indicators expire without a final socket notification
       $('#messages-area').innerText.includes('未收到最终回复'), 'idle connection kept an expired assistant');
   }, panel, 320));
 
+test('switching agents shows only that agent’s skills and refreshes the Codex selection', t =>
+  runPanel(t, async ({ $, start, capabilities, click, check, editor }) => {
+    const skill = key => ({ name:'shared', key, sourceType:'personal', available:true, verified:true });
+    capabilities.skills = [skill('personal:shared')];
+    capabilities.codex = { ...capabilities, agent:'codex', accountScope:'native', permissionOptions:[],
+      models:[{ agent:'codex', id:'other', name:'Native' }], preferred:{ model:'other' },
+      skills:[skill('codex:one')] };
+    await start();
+    const switchAgent = async agent => {
+      await click('#run-settings-btn');
+      await click('[data-agent=' + agent + ']');
+      await click('#run-close-btn');
+      await click('#welcome-more-skills');
+    };
+    await switchAgent('codex');
+    check($('[data-select="codex:one"]') && !$('[data-select="personal:shared"]'), 'mixed skill catalogs');
+    await click('#page-close-btn');
+    await switchAgent('doubao');
+    check($('[data-select="personal:shared"]') && !$('[data-select="codex:one"]'), 'stale Codex catalog');
+    await click('#page-close-btn');
+    await switchAgent('codex');
+    capabilities.codex.skills = [skill('codex:two')];
+    await click('#page-refresh-btn');
+    check(!$('[data-select="codex:one"]'), 'stale skill survived refresh');
+    await click('[data-select="codex:two"]');
+    check(editor().querySelector('[data-skill-key="codex:two"]'), 'wrong skill inserted');
+  }, panel, 320));
+
 test('collapsed models keep their selection and both connected agents remain visible', t =>
   runPanel(t, async ({ $, start, capabilities, click, check, geometry, px }) => {
     capabilities.codex = { ...capabilities, agent:'codex', accountScope:'native', permissionOptions:[],

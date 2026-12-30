@@ -26,6 +26,12 @@
 
 启动脚本由插件绑定到具体发布版本。它会优先检查已有安装，并可通过正式清单选取连接器。脚本和回执版本号可以不同。若仍失败，请向支持人员提供平台、版本、`phase`、`step` 和 `issue`，不要附带完整命令、配对令牌、账号、对话或作品。
 
+## Windows 上使用 Codex
+
+连接器优先使用 `VIZZIE_CODEX_BIN` 指定的路径，其次在计划任务的 `PATH` 中查找 `codex.exe`。如果没有找到，会通过 `Get-AppxPackage` 查询当前用户从 Microsoft Store 安装的 Codex 桌面版，使用应用自带的 CLI。无需手动把带版本号的安装目录加入 `PATH`。
+
+用 ChatGPT 账号登录 Codex 后，在插件的新对话中打开 **运行设置** 选择 Codex 模型。若系统策略限制应用查询，已连接的豆包仍可使用。
+
 ## 供管理员审核
 
 - **发布来源**　核对 [GitHub Releases](https://github.com/aj14n/vizzie-deskmate/releases) 中的 `vizzie-setup.ps1`、连接器 ZIP、Windows x64 Node.js ZIP 和[正式清单](https://raw.githubusercontent.com/aj14n/vizzie-deskmate/connector-stable/vizzie-stable.json)。命令核验脚本哈希，下载流程核验制品大小和 SHA-256。允许范围应覆盖经审核的 HTTPS 下载及其重定向。
