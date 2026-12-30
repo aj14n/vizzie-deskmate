@@ -3,6 +3,7 @@ import { parseArgs } from 'node:util';
 let publicUpdateFailure, VERSION;
 
 let phase = 'configuration';
+let step = 'configuration';
 
 try {
   const { values } = parseArgs({
@@ -53,6 +54,7 @@ try {
     base,
     setup,
     development,
+    onStep: (value) => { step = value; },
     onWaiting: (error) => console.error(publicUpdateFailure(error).userMessage),
     target: development
       ? {
@@ -82,6 +84,7 @@ try {
         platform: process.platform,
         version: VERSION,
         phase: mode,
+        step,
         issue,
         error: userMessage,
       })

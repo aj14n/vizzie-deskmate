@@ -8,7 +8,7 @@ async function panel({ $, native, check, tick, connector, editor }) {
   let onPlacement;
   const nextPlacement = () => new Promise(resolve => { onPlacement = resolve; });
   const selection = {fileKey:'file',pageId:'page',pageName:'主页',nodes:[]};
-  Object.defineProperty(navigator,'platform',{value:'MacIntel'});
+  Object.defineProperty(navigator,'platform',{value:'MacIntel',configurable:true});
   Object.defineProperty(navigator,'clipboard',{value:{writeText:async text => copied.push(text)}});
   const {init, routes, host, sockets, outgoing, requests, emit, beginTurn} = await connector({onHost(message) {
     if (message.type === 'place-image' && message.action === 'place') onPlacement?.(message);
@@ -266,6 +266,45 @@ for (const width of [320, 400]) {
   test(`paged history, rename and read-only boundaries at ${width}px`, t => runPanel(t, history, panel, width));
 }
 
+for (const width of [320, 400]) test('Windows setup and repair offer both copy formats at ' + width, t =>
+  runPanel(t, async ({ $, start, check, routes, current, copied, host, click, wake, tick, geometry, token }) => {
+    Object.defineProperty(navigator, 'platform', { value:'Win32' });
+    routes['/health'] = () => { throw Error('offline'); };
+    await start({});
+    const ai = '.choices button:first-child', ps = '.choices button:last-child';
+    check($(ai).innerText === '复制 AI 安装指令' && $(ps).innerText === '复制 PowerShell 命令', 'Windows actions');
+    await click(ai);
+    await click(ps);
+    check(copied[0].split('\n').includes(copied[1]) && /^& \{ .+ setup \} catch/.test(copied[1]) &&
+      $('.prepare').innerText.includes('命令已复制'), 'command or copy destination changed');
+    await click('.prepare summary');
+    const field = $('.prepare input');
+    const diagnose = async text => {
+      field.value = text;
+      field.dispatchEvent(new Event('input', { bubbles:true }));
+      await tick();
+      check(!field.value && !$('.prepare').innerText.includes('private'), 'retained user output');
+      return $('.prepare details').innerText;
+    };
+    check((await diagnose('CreateProcess rejected: blocked by policy')).includes('尚未运行'), 'policy confused with repair');
+    const receipt = {approved:false,phase:'setup',issue:'repair',error:'private'};
+    check((await diagnose(JSON.stringify(receipt))).includes('未注明'), 'guessed cause of legacy repair');
+    check((await diagnose(JSON.stringify({...receipt,step:'task_register'}))).includes('注册 Windows 计划任务'), 'missing diagnosis');
+    await click('.prepare > button');
+    check($(ai).innerText === '复制 AI 修复指令', 'no repair from unpaired panel');
+    await click(ps);
+    const setup = host.findLast(m => m.type === 'save-config').setup;
+    check(setup.mode === 'repair' && setup.commandOnly && copied[2].includes(' repair } catch') &&
+      !copied[2].includes(setup.verifier), 'repair repeated setup or exposed verifier');
+    geometry();
+    routes['/health'] = current;
+    await wake();
+    check($(ai).innerText === '复制 AI 修复指令', 'repair lost before approval');
+    routes['POST /setup/claim'] = {token};
+    await wake();
+    check(!$('.vd-setup') && $('#prompt-editor'), 'repair did not pair');
+  }, panel, width));
+
 async function onboarding({ $, check, start, routes, current, capabilities, token, copied, host, calls, click, wake, tick, px, geometry }) {
   routes['/health'] = () => { throw Error('offline'); };
   await start({});
@@ -312,12 +351,18 @@ async function onboarding({ $, check, start, routes, current, capabilities, toke
   routes['/login/status'] = () => ({id:String(id),state:'expired'});
   await wake();
   check($('.scan img')?.src === qr && !$('.vd-turns'), 'first paired panel did not start QR');
+  // The CLI may be busy with the QR flow when the service retries account verification.
+  routes['/capabilities'] = () => Response.json({issue:'account_unavailable'}, {status:409});
+  await wake();
+  check($('.scan img')?.src === qr && $('#conn-label').innerText === '等待登录' &&
+    calls('/login/start').length === 1, 'account probe hid or restarted the active QR');
   const claim = calls('/setup/claim')[0];
   check(claim.headers.Authorization === 'Setup ' + setup.verifier && claim.redirect === 'error' &&
     host.some(m => m.type === 'save-config' && m.token === token && m.wasConnected === true && Object.keys(m).length === 3),
     'pairing depends on login or retains a setup proof');
   await tick(1350);
   check($('.scan.expired') && calls('/login/start').length === 1, 'expired login automatically restarted');
+  routes['/capabilities'] = () => Response.json({issue:'login_required'}, {status:409});
   await click('.scan.expired button');
   check(calls('/login/start').length === 2 && $('.scan img'), 'refresh missing');
   await click('.cancel button');
@@ -326,9 +371,15 @@ async function onboarding({ $, check, start, routes, current, capabilities, toke
     $('.vd-setup h2').innerText === '已取消登录', 'cancel restarted or retained QR');
   geometry();
   await click('.signin button');
-  routes['/capabilities'] = capabilities;
+  current.starting = true;
   routes['/login/status'] = {id:'3',state:'done'};
   await tick(1400);
+  await wake();
+  check(!$('.vd-setup') && $('#conn-label').innerText === '连接豆包中' &&
+    $('#send-btn').disabled, 'stale login_required replaced a confirmed login during startup');
+  current.starting = false;
+  routes['/capabilities'] = capabilities;
+  await wake();
   check($('#prompt-editor')?.isContentEditable && $('#conn-label').innerText === '已连接' &&
     !calls('/chats/A').length && !calls('/chats').some(c => c.method === 'POST'), 'login reentered an old chat');
   check(calls('/login/start').every(c => c.body.panelId === host[0].requestId), 'wrong login panel');
@@ -1015,6 +1066,34 @@ test('background assistant indicators expire without a final socket notification
     await tick(1700);
     check(!labels().length && !$('#send-btn').disabled && !turns().length &&
       $('#messages-area').innerText.includes('未收到最终回复'), 'idle connection kept an expired assistant');
+  }, panel, 320));
+
+test('switching agents shows only that agent’s skills and refreshes the Codex selection', t =>
+  runPanel(t, async ({ $, start, capabilities, click, check, editor }) => {
+    const skill = key => ({ name:'shared', key, sourceType:'personal', available:true, verified:true });
+    capabilities.skills = [skill('personal:shared')];
+    capabilities.codex = { ...capabilities, agent:'codex', accountScope:'native', permissionOptions:[],
+      models:[{ agent:'codex', id:'other', name:'Native' }], preferred:{ model:'other' },
+      skills:[skill('codex:one')] };
+    await start();
+    const switchAgent = async agent => {
+      await click('#run-settings-btn');
+      await click('[data-agent=' + agent + ']');
+      await click('#run-close-btn');
+      await click('#welcome-more-skills');
+    };
+    await switchAgent('codex');
+    check($('[data-select="codex:one"]') && !$('[data-select="personal:shared"]'), 'mixed skill catalogs');
+    await click('#page-close-btn');
+    await switchAgent('doubao');
+    check($('[data-select="personal:shared"]') && !$('[data-select="codex:one"]'), 'stale Codex catalog');
+    await click('#page-close-btn');
+    await switchAgent('codex');
+    capabilities.codex.skills = [skill('codex:two')];
+    await click('#page-refresh-btn');
+    check(!$('[data-select="codex:one"]'), 'stale skill survived refresh');
+    await click('[data-select="codex:two"]');
+    check(editor().querySelector('[data-skill-key="codex:two"]'), 'wrong skill inserted');
   }, panel, 320));
 
 test('collapsed models keep their selection and both connected agents remain visible', t =>

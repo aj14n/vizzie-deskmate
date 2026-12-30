@@ -19,6 +19,14 @@ test('the single Agent command binds the launcher, challenge, expiry and action 
     const hash = createHash('sha256').update(bootstrapFiles[file]).digest('hex');
     for (const mode of ['setup', 'repair', 'authorize']) {
       const text = preparationInstruction({ setup, mode, platform });
+      if (platform === 'Win32') {
+        const command = preparationInstruction({ setup, mode, platform, commandOnly: true });
+        assert.match(command, /^& \{ .+ \}$/);
+        assert.ok(text.split('\n').includes(command));
+        assert.match(command, /Get-FileHash -LiteralPath \$f -Algorithm SHA256/);
+        assert.ok(command.includes(hash) && command.includes([challenge, setup.expiresAt, mode].join(' ')));
+        assert.doesNotMatch(command, /approved|请在本机/);
+      }
       assert.ok(text.includes('https://github.com/aj14n/vizzie-deskmate/releases/download/v' + VERSION + '/' + file));
       assert.ok(text.includes(hash));
       assert.equal(text.split(challenge).length, 2);

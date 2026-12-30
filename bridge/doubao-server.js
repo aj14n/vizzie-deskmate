@@ -7,7 +7,7 @@ import { randomBytes, timingSafeEqual, randomUUID, createHash } from 'node:crypt
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { localPairing } from './doubao-pairing.js';
-import { macCodexBinary } from './codex-binary.js';
+import { macCodexBinary, windowsCodexBinary } from './codex-binary.js';
 import { codexConnection } from './codex.js';
 import { panelLogin } from './doubao-login.js';
 import { DoubaoACP, discoverModels, defaultModel } from './doubao-acp.js';
@@ -23,6 +23,7 @@ import { mcpConfigFile } from './doubao-mcp-connection.js';
 import { VERSION } from './doubao-version.js';
 import { publicUpdateFailure } from './doubao-update-issues.js';
 import { connectorUpdater } from './doubao-connector-update.js';
+import { watchWindowsLauncher } from '../scripts/doubao-service.js';
 import { CANVAS_PROTOCOL, modifiesCanvas, MAX_SELECTION, selectionTextLimit, initialPermission } from './doubao-operation-contract.js';
 import { publishImage, assetBytes, prepareInputs, saveInputs, attachmentBlocks } from './doubao-assets.js';
 import { listReplyFiles, readReplyFile, recordReplyFiles, verifyReplyFile } from './doubao-reply-files.js';
@@ -181,7 +182,20 @@ async function initializeBridge(server, { root, codexBinary, retryStartup = fals
   let starting = true, startupIssue;
   const needsCliUpdate = error => error.issue === 'doubao_upgrade' || error.code === 'ENOENT' && error.path === binary;
   let wakeStartup, idleTimer;
-  const login = panelLogin(binary,{ready:()=>wakeStartup?.(),verify:identity ? async()=>identity : account});
+  let loginRevision = 0;
+  function accountVerified() {
+    // Account verification finishes before model discovery and ACP startup.
+    // Do not keep reporting the last failed login throughout that work.
+    if (['login_required', 'account_unavailable'].includes(startupIssue)) startupIssue = undefined;
+  }
+  const login = panelLogin(binary, {
+    ready() {
+      loginRevision++;
+      accountVerified();
+      wakeStartup?.();
+    },
+    verify: identity ? async () => identity : account,
+  });
   const updater = createUpdater({
     root,port,canAutoUpdate:()=>port !== 4332 && !closing,
     hasActiveChats,
@@ -224,6 +238,7 @@ async function initializeBridge(server, { root, codexBinary, retryStartup = fals
   // Keep the authenticated status endpoint alive without serving account data.
   async function prepareCLI(run) {
     for (let attempt = 0; !closing; attempt++) {
+      const revision = loginRevision;
       try {
         const ready = canDiscover() && await run(attempt);
         if (ready) return ready;
@@ -231,6 +246,9 @@ async function initializeBridge(server, { root, codexBinary, retryStartup = fals
         if (!retryStartup) throw Error('连接程序正在维护，请稍后重试。');
       } catch (error) {
         if (!retryStartup || error.accountIssue === 'account_changed') throw error;
+        // A failed probe started before the QR confirmation. Retry immediately
+        // instead of overwriting the confirmation and sleeping through it.
+        if (revision !== loginRevision && error.accountIssue) continue;
         const issue = needsCliUpdate(error) ? 'doubao_upgrade' : error.accountIssue;
         if (issue === 'doubao_upgrade' && startupIssue !== issue) void updater.check().catch(()=>{});
         startupIssue = issue;
@@ -247,6 +265,7 @@ async function initializeBridge(server, { root, codexBinary, retryStartup = fals
   async function startDoubao() {
     const ready = await prepareCLI(async () => {
       const userId = identity || await account(binary,true);
+      accountVerified();
       if (!canDiscover()) return;
       const catalog = models || await discoverModels(binary);
       return {userId, catalog, preferred: defaultModel(catalog)};
@@ -1417,8 +1436,14 @@ async function initializeBridge(server, { root, codexBinary, retryStartup = fals
 // Node resolves the entry module through symlinks, including macOS /var.
 if(process.argv[1] && import.meta.url===pathToFileURL(await fs.promises.realpath(process.argv[1]).catch(()=>path.resolve(process.argv[1]))).href){
   const root=process.env.VIZZIE_DOUBAO_DATA||path.join(os.homedir(),'.vizzie-deskmate');
-  const codexBinary = process.env.VIZZIE_CODEX_BIN || (process.platform === 'darwin' ? macCodexBinary : 'codex');
+  const codexBinary = process.env.VIZZIE_CODEX_BIN ||
+    ({ darwin:macCodexBinary, win32:windowsCodexBinary }[process.platform] || 'codex');
   createDoubaoBridge({root,retryStartup:true,codexBinary,port:Number(process.env.VIZZIE_DOUBAO_PORT)||4322,binary:process.env.VIZZIE_DOUBAO_BIN||'doubao'})
-    .then(bridge=>{console.log('Vizzie Deskmate 本地连接已启动（127.0.0.1）。');for(const signal of ['SIGTERM','SIGINT'])process.on(signal,()=>void bridge.close().then(()=>process.exit()));})
+    .then(bridge => {
+      console.log('Vizzie Deskmate 本地连接已启动（127.0.0.1）。');
+      const stop = () => void bridge.close().then(() => process.exit());
+      for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, stop);
+      watchWindowsLauncher(stop);
+    })
     .catch(error=>{console.error(error.message);process.exitCode=1;});
 }

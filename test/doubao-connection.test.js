@@ -58,6 +58,29 @@ test('local repair requires continuous failures and never follows a failed accou
   assert.equal(state.hidden, false);
 });
 
+test('a confirmed login only masks stale startup errors briefly and never grants access', async t => {
+  const { state, data, actions } = fixture(t);
+  let now = 100;
+  t.mock.method(performance, 'now', () => now);
+  data['/health'] = { ...current, starting:true, connected:false };
+  data['/capabilities'] = () => response({issue:'login_required'}, 409);
+  data['/login/start'] = {state:'done'};
+  await actions.start({token});
+  assert.equal(state.stage, 'login');
+  await actions.login();
+  await flush();
+  assert.equal(state.stage, 'connecting');
+  assert.equal(state.hidden, true);
+  now += 16000;
+  await actions.check();
+  assert.equal(state.stage, 'login');
+  await actions.login();
+  await flush();
+  data['/health'] = current;
+  await actions.check();
+  assert.equal(state.stage, 'login', 'a live sign-out after startup is authoritative');
+});
+
 test('authorization is reread across files before requesting any user action', async t => {
   const { state, data, actions, requests, shared } = fixture(t);
   shared.token = 'b'.repeat(64);

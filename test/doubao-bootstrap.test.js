@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { createSetup, preparationInstruction } from '../src/doubao-onboarding.js';
@@ -12,6 +13,30 @@ import { sha256, zipFiles } from '../scripts/release-archive.mjs';
 import { catalogFor } from './doubao-release-fixture.js';
 
 const run = promisify(execFile);
+
+test('a repair receipt identifies the failed step without leaking paths or the challenge', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-receipt-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const marker = path.join(root, 'installation.json');
+  const previous = { port: 4322, data: path.join(root, 'original') };
+  await fs.writeFile(marker, JSON.stringify(previous));
+  const challenge = 'b'.repeat(64);
+  const result = await run(process.execPath, [
+    fileURLToPath(new URL('../scripts/setup/first-install.mjs', import.meta.url)),
+    '--development', '--agent', '--mode', 'repair',
+    '--setup-challenge', challenge, '--expires-at', String(Date.now() + 60000),
+  ], { env: {
+    ...process.env, VIZZIE_INSTALL_ROOT: root, VIZZIE_DOUBAO_PORT: '4332',
+    VIZZIE_DOUBAO_SERVICE_LABEL: 'com.vizzie.deskmate.doubao.dev-4332',
+  } }).then(assert.fail, error => error);
+  assert.equal(result.code, 1);
+  assert.equal(result.stderr, '');
+  assert.deepEqual(JSON.parse(result.stdout), {
+    approved: false, version: VERSION, platform: process.platform,
+    phase: 'repair', step: 'installation', issue: 'repair', error: '连接器需要修复。',
+  });
+  assert.deepEqual(JSON.parse(await fs.readFile(marker, 'utf8')), previous);
+});
 
 test(
   'Mac pasted command uses no global Node and rejects altered launchers, archives and executable bytes before running',

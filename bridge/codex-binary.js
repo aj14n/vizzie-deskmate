@@ -14,6 +14,33 @@ function executable(file) {
   } catch { return false; }
 }
 
+async function windowsStoreLocation() {
+  // Ask Windows for the current user's signed package instead of scanning versioned WindowsApps directories.
+  const powershell = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const { stdout } = await run(powershell, ['-NoProfile', '-NonInteractive', '-Command',
+    '[Console]::OutputEncoding = [Text.Encoding]::UTF8; ' +
+    'Get-AppxPackage -Name OpenAI.Codex | ' +
+    "Where-Object { $_.PackageFamilyName -eq 'OpenAI.Codex_2p2nqsd0c76g0' -and $_.SignatureKind -eq 'Store' } | " +
+    'Select-Object -First 1 -ExpandProperty InstallLocation'],
+  { timeout:3000, windowsHide:true });
+  return stdout.trim();
+}
+
+export async function windowsCodexBinary(searchPath = process.env.PATH || '', lookup = windowsStoreLocation) {
+  for (const entry of searchPath.split(';')) {
+    const dir = entry.trim().replace(/^"(.*)"$/, '$1');
+    if (!path.isAbsolute(dir)) continue;
+    const file = path.join(dir, 'codex.exe');
+    if (executable(file)) return file;
+  }
+  const app = await lookup();
+  if (path.isAbsolute(app)) {
+    const file = path.join(app, 'app', 'resources', 'codex.exe');
+    if (executable(file)) return file;
+  }
+  throw Error('未找到 Codex CLI。');
+}
+
 async function registeredAppBinary() {
   // Launch Services can return an arbitrary bundle outside Applications.
   // Check the actual executable's signer before trusting that location.

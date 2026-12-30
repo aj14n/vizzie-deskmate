@@ -1,6 +1,7 @@
 <script>
   import Button from './Button.svelte';
   import InstructionCopy from './InstructionCopy.svelte';
+  import WindowsHelp from './WindowsHelp.svelte';
   import { icon } from '../v7-icons.js';
 
   let { action, service, monitor } = $props();
@@ -16,6 +17,7 @@
   const instruction = $derived(action === 'repair' || action === 'authorize');
   const symbol = $derived(action === 'authorize' ? 'mod-shield' : action === 'wait' ? 'topo-doubao' : 'mod-bridge');
   const copied = $derived(instruction && service.setup?.mode === action && service.setup.copied);
+  const windows = /^Win/i.test(navigator.platform);
 </script>
 
 <div class="vd-service vd-module-card" role="status">
@@ -24,11 +26,15 @@
       <span class="vd-module-ico" class:done={copied}>{@html icon(copied ? 'tick' : symbol, 16)}</span>
       <div class="vd-module-title-wrap">
         <div class="vd-module-title-line" class:vd-thinking={action === 'wait'}>{blocked ? blocked[0] : copied ? done[action] : titles[action]}</div>
-        {#if instruction || blocked}<span class="vd-module-sub">{blocked ? blocked[1] : '发给本机的 AI 助手执行'}</span>{/if}
+        {#if instruction || blocked}
+          <span class="vd-module-sub">{blocked ? blocked[1] : windows && !copied ? '选择一种方式在本机执行'
+            : copied && service.setup.commandOnly ? '在本机 PowerShell 中执行' : '发给本机的 AI 助手执行'}</span>
+        {/if}
       </div>
     </div>
     {#if instruction}
       <InstructionCopy mode={action} {monitor} {service} {copied} />
+      {#if windows}<WindowsHelp />{/if}
     {:else if action === 'retry'}
       <Button tone="primary" size="compact" icon="refresh" busy={service.retrying} onclick={monitor.retryUpdate}>{service.retrying ? '重试中…' : blocked ? '重新连接' : '立即重试'}</Button>
     {/if}

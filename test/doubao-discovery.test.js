@@ -6,11 +6,11 @@ import path from 'node:path';
 import { panelSkills } from '../src/v7-catalog.js';
 import { clearAccountSkillCache, discoverAccountSkills, resolveAccountSkill, skillAccountScope } from '../bridge/doubao-discovery.js';
 
-async function recordInstall(root, workspace, skills) {
+async function recordInstall(root, workspace, skills, otherWorkspaces = {}) {
   const dir = path.join(root, 'sandbox_envs_dir', '.state');
   await fs.mkdir(dir, { recursive: true });
   await fs.writeFile(path.join(dir, 'Preferences'), JSON.stringify({
-    saman: { user_agent_workspace: { remote_skill_install_info_v2: { [workspace]: { skills } } } },
+    saman: { user_agent_workspace: { remote_skill_install_info_v2: { ...otherWorkspaces, [workspace]: { skills } } } },
   }));
 }
 
@@ -18,6 +18,32 @@ async function writeSkill(dir, name, text) {
   await fs.mkdir(path.join(dir, name), { recursive: true });
   await fs.writeFile(path.join(dir, name, 'SKILL.md'), text);
 }
+
+test('Windows lists and resolves slash-keyed installs only for the matching workspace', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-win-skills-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const workspace = path.join(root, 'agent_mode/123/workspace');
+  const slashKey = workspace.replaceAll('\\', '/');
+  const entry = { name: 'demo', id: 's1', skill_source_type: 'SYSTEM', status: 'READY' };
+  await recordInstall(root, slashKey, [entry]);
+  for (const user of ['123', '456']) {
+    await writeSkill(path.join(root, 'agent_mode', user, 'workspace/.skills'), 'demo', '---\nname: demo\n---\n');
+  }
+  const discover = (user, commands, _, selection) => discoverAccountSkills(user, commands, root, selection);
+  assert.deepEqual(await discover('456'), []);
+  assert.deepEqual(panelSkills(await discover('123')).map(s => s.key), ['system:s1']);
+  const select = () => resolveAccountSkill('123', {
+    skill: 'demo', expectedSkillKey: 'system:s1', expectedSkillAccount: skillAccountScope('123'),
+  }, discover);
+  assert.equal(await select(), await fs.realpath(path.join(workspace, '.skills/demo/SKILL.md')));
+
+  // A native entry takes precedence even if an earlier slash-keyed install is still READY.
+  await recordInstall(root, workspace, [{ ...entry, status: 'DISABLED' }], { [slashKey]: { skills: [entry] } });
+  await assert.rejects(select(), /刷新/);
+  assert.deepEqual(await discover('123'), []);
+});
 
 test('tier and display order are independent of installation source', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-account-skills-'));

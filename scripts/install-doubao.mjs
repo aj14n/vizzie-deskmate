@@ -145,6 +145,7 @@ export async function runPreparation({
   confirm = confirmConnectorRelease,
   sleep = delay,
   onWaiting = () => {},
+  onStep = () => {},
 }) {
   const { challenge, expiresAt, mode } = setup;
   if (
@@ -155,6 +156,7 @@ export async function runPreparation({
     !['setup', 'authorize', 'repair'].includes(mode)
   )
     throw updateFailure('authorization');
+  onStep('installation');
   await privateDirectory(base);
   const marker = path.join(base, 'installation.json');
   const old =
@@ -170,7 +172,10 @@ export async function runPreparation({
     throw updateFailure('repair');
   }
   const { port } = location(base, old, target);
+  onStep('lock');
   return withServiceLock(port, async (guard) => {
+    guard.onStep = onStep;
+    onStep('installation');
     if (mode !== 'authorize') await recoverPendingActivation(base, guard, { setup, onWaiting });
     let active = await readRecord(marker);
     if (
@@ -184,12 +189,14 @@ export async function runPreparation({
     if (!localState) {
       if (mode === 'authorize') throw updateFailure('authorization');
       if (local) throw Object.assign(updateFailure('repair'), { download: true });
+      onStep('prepare');
       const next = await prepare(base, active, catalog, {
         archive, nodeArchive, development, target,
       });
       let cli, waiting = false;
       const check = async () => {
         checkSetupExpiry(setup);
+        onStep('release');
         if (!development) await confirm(catalog);
       };
       // Before cutover, retry preparation. After a legacy stop, only retry
@@ -212,7 +219,9 @@ export async function runPreparation({
         }
       };
       const install = async () => {
+        onStep('cli');
         cli ??= await prepareCli(base, next, { allowInstall: !development });
+        onStep('activation');
         return activate({
           base,
           previous: active,
@@ -228,6 +237,7 @@ export async function runPreparation({
       active = await retryCli(install, () => assertInstallationUnchanged(base, active));
     }
     // Approval is local, independent of login, ACP or a model catalog.
+    onStep('approval');
     checkSetupExpiry(setup);
     const receipt = await pairedRequest(active, '/setup/approve', { challenge, expiresAt });
     if (receipt.approved !== true) throw updateFailure('authorization');

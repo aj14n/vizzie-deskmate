@@ -82,6 +82,7 @@ async function savePairing(message:any) {
   const next = { token, wasConnected:!!(previous.wasConnected || message.wasConnected || token),
     ...(setup && { setup: {
       verifier:setup.verifier, expiresAt:setup.expiresAt, mode, copied:setup.copied === true,
+      ...(setup.commandOnly === true && { commandOnly:true }),
       ...(mode === 'setup' && setup.upgrade === true && { upgrade:true }),
     } }) };
   await figma.clientStorage.setAsync(DOUBAO_STORAGE,next);

@@ -3,9 +3,13 @@
   import { icon, mark } from '../v7-icons.js';
   import Button from './Button.svelte';
   import InstructionCopy from './InstructionCopy.svelte';
+  import WindowsHelp from './WindowsHelp.svelte';
   let { service, monitor, canvas = $bindable() } = $props();
+  const windows = /^Win/i.test(navigator.platform);
+  let selected = $state();
+  const mode = $derived(selected ?? (windows && service.setup?.mode === 'repair' ? 'repair' : 'setup'));
   const upgrade = $derived(isLegacyConnector(service));
-  const copied = $derived(service.setup?.mode === 'setup' && service.setup.copied);
+  const copied = $derived(service.setup?.mode === mode && service.setup.copied);
   const waiting = $derived(service.stage === 'migrating');
   const changed = $derived(service.stage === 'changed');
   const login = $derived(service.login?.state);
@@ -41,6 +45,21 @@
       {:else if service.stage === 'updating'}
         <h2>正在更新设计同桌</h2>
         <div class="vd-progress-track"><div class="vd-progress-bar"></div></div>
+      {:else if windows}
+        <h2>{mode === 'repair' ? '修复设计同桌连接器' : upgrade ? '更新设计同桌连接器' : '开始使用设计同桌'}</h2>
+        <p>保留配对、对话和作品，默认等待已有任务完成。</p>
+        <div class="prepare windows">
+          {#key mode}
+            <InstructionCopy {mode} {monitor} {service} {copied} full />
+          {/key}
+          {#if copied}
+            <span role="status">{service.setup.commandOnly ? '命令已复制，请在本机 PowerShell 中执行' : '指令已复制，请发给本机的 AI 助手执行'}</span>
+          {/if}
+          <Button size="compact" tone="quiet" onclick={() => selected = mode === 'setup' ? 'repair' : 'setup'}>
+            {mode === 'setup' ? '已有安装？修复连接器' : '返回安装或更新'}
+          </Button>
+          <WindowsHelp />
+        </div>
       {:else}
         <h2>{upgrade ? '更新设计同桌连接器' : '开始使用设计同桌'}</h2>
         {#if upgrade}<p>已有对话和作品将保留。</p>{/if}
@@ -111,6 +130,7 @@
   .guide > div:not(.current) { color: var(--vd-muted); }
   .again { margin-left: auto; }
   .prepare { margin-top: 18px; }
+  .windows { display: grid; justify-items: center; gap: 10px; font: var(--vd-meta); }
   .tasks .vd-module-row { gap: 6px; padding: 12px; }
   .tasks .vd-module-row + .vd-module-row { border-top: 1px solid var(--vd-line); }
   .tasks .vd-module-ico { width: 26px; height: 26px; border-radius: 8px; }

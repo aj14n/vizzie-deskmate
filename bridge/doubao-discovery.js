@@ -15,7 +15,12 @@ async function installedSkillRecords(file, workspace) {
     const stat = await fs.lstat(file);
     if (!stat.isFile() || stat.size > 8 * 1024 * 1024) return [];
     const { saman } = JSON.parse(await fs.readFile(file, 'utf8'));
-    const records = saman?.user_agent_workspace?.remote_skill_install_info_v2?.[workspace]?.skills;
+    const installs = saman?.user_agent_workspace?.remote_skill_install_info_v2;
+    if (!installs) return [];
+    // Doubao can store Windows workspace keys with forward slashes. Prefer an exact match.
+    const key = process.platform === 'win32' && !Object.hasOwn(installs, workspace)
+      ? workspace.replaceAll('\\', '/') : workspace;
+    const records = installs[key]?.skills;
     return Array.isArray(records) ? records : [];
   } catch (error) {
     if (error.code === 'EACCES' || error.code === 'EPERM') throw error;
