@@ -23,6 +23,7 @@ import { mcpConfigFile } from './doubao-mcp-connection.js';
 import { VERSION } from './doubao-version.js';
 import { publicUpdateFailure } from './doubao-update-issues.js';
 import { connectorUpdater } from './doubao-connector-update.js';
+import { watchWindowsLauncher } from '../scripts/doubao-service.js';
 import { CANVAS_PROTOCOL, modifiesCanvas, MAX_SELECTION, selectionTextLimit, initialPermission } from './doubao-operation-contract.js';
 import { publishImage, assetBytes, prepareInputs, saveInputs, attachmentBlocks } from './doubao-assets.js';
 import { listReplyFiles, readReplyFile, recordReplyFiles, verifyReplyFile } from './doubao-reply-files.js';
@@ -1419,6 +1420,11 @@ if(process.argv[1] && import.meta.url===pathToFileURL(await fs.promises.realpath
   const root=process.env.VIZZIE_DOUBAO_DATA||path.join(os.homedir(),'.vizzie-deskmate');
   const codexBinary = process.env.VIZZIE_CODEX_BIN || (process.platform === 'darwin' ? macCodexBinary : 'codex');
   createDoubaoBridge({root,retryStartup:true,codexBinary,port:Number(process.env.VIZZIE_DOUBAO_PORT)||4322,binary:process.env.VIZZIE_DOUBAO_BIN||'doubao'})
-    .then(bridge=>{console.log('Vizzie Deskmate 本地连接已启动（127.0.0.1）。');for(const signal of ['SIGTERM','SIGINT'])process.on(signal,()=>void bridge.close().then(()=>process.exit()));})
+    .then(bridge => {
+      console.log('Vizzie Deskmate 本地连接已启动（127.0.0.1）。');
+      const stop = () => void bridge.close().then(() => process.exit());
+      for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, stop);
+      watchWindowsLauncher(stop);
+    })
     .catch(error=>{console.error(error.message);process.exitCode=1;});
 }

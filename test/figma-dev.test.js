@@ -39,6 +39,12 @@ test('local plugin isolates the manifest and bootstrap from generic release arti
   assert.ok(setup.command.includes('com.vizzie.deskmate.doubao.dev-4332'));
   assert.ok(setup.command.includes('VIZZIE_INSTALL_ROOT='));
   assert.ok(setup.command.includes('VIZZIE_DOUBAO_DATA='));
+  if (process.platform === 'win32') {
+    const verify = setup.command.indexOf('Get-FileHash');
+    assert.ok(verify > 0 && verify < setup.command.indexOf('tar.exe -xf dev.zip'));
+    assert.ok(setup.command.includes(hash));
+    assert.match(setup.suffix, /finally .*Pop-Location/);
+  }
   await fs.writeFile(path.join(development.staging, 'code.js'), '/* plugin */');
   await fs.writeFile(path.join(development.staging, 'index.html'), '<head></head><body>panel</body>');
   const directory = path.join(root, 'output', 'figma-dev');

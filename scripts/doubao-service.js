@@ -31,6 +31,24 @@ const guards = new WeakSet();
 const windows = process.platform === 'win32';
 const launcher = windows ? 'start-connector.ps1' : 'start-connector.sh';
 
+// Task Scheduler ends the PowerShell action, but can leave its Node child
+// listening. Only the managed launcher starts the bridge in the data folder.
+export function watchWindowsLauncher(onExit) {
+  const data = process.env.VIZZIE_DOUBAO_DATA;
+  if (!windows || !data || path.relative(process.cwd(), data) || !process.env.VIZZIE_DOUBAO_PORT) return;
+  const parent = process.ppid;
+  const timer = setInterval(() => {
+    try {
+      process.kill(parent, 0);
+    } catch (error) {
+      if (error.code !== 'ESRCH') return;
+      clearInterval(timer);
+      onExit();
+    }
+  }, 500);
+  timer.unref();
+}
+
 export async function withServiceLock(port, work) {
   const lockPort = port === 65535 ? 65534 : port + 1;
   const guard = { port, lockPort };
@@ -94,7 +112,8 @@ ${options}<key>RunAtLoad</key><true/>${restart}<key>Umask</key><integer>63</inte
 
 const windowsArguments = (entry) => `-NoProfile -NonInteractive -WindowStyle Hidden -File "${entry}"`;
 
-export function windowsTask({ entry, root, command }) {
+export function windowsTask({ entry, root, command, userSid }) {
+  const user = userSid ? '<UserId>' + xml(userSid) + '</UserId>' : '';
   // Windows paths cannot contain quotes. Double trailing slashes before the closing quote.
   const args = command
     ? command.slice(1).map(arg => '"' + arg.replace(/(\\+)$/, '$1$1') + '"').join(' ')
@@ -102,8 +121,8 @@ export function windowsTask({ entry, root, command }) {
   return `<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Description>Vizzie Deskmate</Description></RegistrationInfo>
-  ${command ? '' : '<Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>'}
-  <Principals><Principal id="Author"><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  ${command ? '' : '<Triggers><LogonTrigger><Enabled>true</Enabled>' + user + '</LogonTrigger></Triggers>'}
+  <Principals><Principal id="Author">${user}<LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
   <Settings>
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
@@ -387,7 +406,8 @@ export function ownsWindowsTask(action, cfg, registration) {
   );
 }
 
-async function windowsService(action, cfg, registration, register) {
+async function windowsService(action, cfg, registration, register, onStep) {
+  onStep?.('task_query');
   const name = 'VizzieDeskmateDoubao' + cfg.label.slice(defaultLabel.length);
   const task = () => {
     const text = run('powershell.exe', [
@@ -395,10 +415,12 @@ async function windowsService(action, cfg, registration, register) {
       '-NonInteractive',
       '-Command',
       '[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); ' +
-        "$t=Get-ScheduledTask -TaskPath '\\' -TaskName " +
+        // SilentlyContinue still exits PowerShell 5.1 with code 1 for a missing task.
+        "try { $t=Get-ScheduledTask -TaskPath '\\' -TaskName " +
         ps(name) +
-        ' -ErrorAction SilentlyContinue; ' +
-        'if($t){@{state=[string]$t.State;actions=@($t.Actions | Select-Object Execute,Arguments,WorkingDirectory)} | ConvertTo-Json -Compress}',
+        ' -ErrorAction Stop } catch { ' +
+        "if ($_.FullyQualifiedErrorId -eq 'CmdletizationQuery_NotFound,Get-ScheduledTask') { exit 0 }; throw }; " +
+        '@{state=[string]$t.State;actions=@($t.Actions | Select-Object Execute,Arguments,WorkingDirectory)} | ConvertTo-Json -Depth 3 -Compress',
     ]).trim();
     return text ? JSON.parse(text) : {};
   };
@@ -407,6 +429,7 @@ async function windowsService(action, cfg, registration, register) {
     throw updateFailure('repair');
   if (state === 'Disabled' && !['stop', 'uninstall'].includes(action))
     throw updateFailure('service_disabled');
+  onStep?.('task_stop');
   if (state === 'Running') scheduler('/End', '/TN', name);
   await waitStopped(cfg.port, () => state === 'Running' && task().state === 'Running', 20);
   if (action === 'stop') return;
@@ -415,17 +438,26 @@ async function windowsService(action, cfg, registration, register) {
     return;
   }
   if (!state || action !== 'restart') {
+    onStep?.('task_register');
     const file = path.join(cfg.root, 'scheduled-task.xml');
-    await writeFile(file, '\ufeff' + windowsTask(cfg), { encoding: 'utf16le' });
-    scheduler('/Create', '/TN', name, '/XML', file, '/F');
+    const userSid = run('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-Command', '[Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
+    ]).trim();
+    if (!/^S-1-(?:\d+-)+\d+$/.test(userSid)) throw updateFailure('repair');
+    await writeFile(file, '\ufeff' + windowsTask({ ...cfg, userSid }), { encoding: 'utf16le' });
+    scheduler('/Create', '/TN', name, '/XML', file, ...(state ? ['/F'] : []));
     await register();
   }
+  onStep?.('task_start');
   scheduler('/Run', '/TN', name);
 }
 
 // Registration points to a fixed OS-native entry, independent of the candidate
 // Node. Ordinary switches restart the existing job instead of registering it.
 export async function service(action, { base, record, guard, previous, timeout }) {
+  // Cleanup must not obscure the step that failed during the trial.
+  const onStep = ['restore', 'uninstall'].includes(action) ? undefined : guard?.onStep;
+  onStep?.('activation');
   if (
     !guards.has(guard) ||
     guard.port !== record?.port ||
@@ -443,7 +475,7 @@ export async function service(action, { base, record, guard, previous, timeout }
   const cfg = { root, port, label, entry, environmentPath };
   const operate = windows ? windowsService : macService;
   if (action === 'stop' || action === 'uninstall') {
-    await operate(action, cfg, registration);
+    await operate(action, cfg, registration, undefined, onStep);
     if (action === 'uninstall') await fs.rm(marker, { force: true });
     return;
   }
@@ -464,9 +496,9 @@ export async function service(action, { base, record, guard, previous, timeout }
   try {
     // Persist ownership before the first OS start. Even if this process dies
     // immediately afterwards, a repair can still recognize its own job.
-    await operate(unchanged && action !== 'repair' ? 'restart' : 'install', cfg, registration, () =>
-      writeRecord(marker, cfg)
-    );
+    await operate(unchanged && action !== 'repair' ? 'restart' : 'install', cfg, registration,
+      () => writeRecord(marker, cfg), onStep);
+    onStep?.('health');
     return await waitLocal(record, current?.instanceId, timeout, action === 'trial');
   } finally {
     delete guard.trial;

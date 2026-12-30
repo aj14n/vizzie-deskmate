@@ -284,9 +284,12 @@ export async function activateInstallation({
     if (stopFirst) return checkStopped();
     await confirm();
     await probe();
+    guard.onStep?.('cli');
   };
-  const verifyCli = () =>
-    cli.activate({ cwd: next.release, verify: !!previous, beforeInstall });
+  const verifyCli = () => {
+    guard.onStep?.('cli');
+    return cli.activate({ cwd: next.release, verify: !!previous, beforeInstall });
+  };
   try {
     await probe();
     if (!stopFirst) {
@@ -305,10 +308,12 @@ export async function activateInstallation({
     if (cliOnly && previous.binary === cli.binary) return previous;
     await confirm();
     if (running) {
+      guard.onStep?.('maintenance');
       release = await pauseService(previous, guard, { setup, automatic, onWaiting });
     }
     // A migration may wait hours. Revalidate the actual target before shutdown.
     if (migration && running) await confirm();
+    guard.onStep?.('activation');
     if (previous) await recheckService(base, previous, running, automatic);
     await release?.check();
     await assertInstallationUnchanged(base, previous);
@@ -329,6 +334,7 @@ export async function activateInstallation({
     attemptedTrial = true;
     const state = await manage('trial', { base, record: next, previous, guard });
     if (state?.version !== next.version || !state.localReady) throw repair();
+    guard.onStep?.('commit');
     const record = { ...next, ...(original?.node && { previous: original }) };
     await writeRecord(marker(base), record);
     switching = false;

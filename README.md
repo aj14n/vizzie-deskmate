@@ -25,7 +25,7 @@
 
 ## 怎么开始？
 
-在 Apple 芯片 Mac 或 Windows x64 上打开 [Figma 桌面版](https://www.figma.com/downloads/)，选择一个你能编辑的文件。首次准备还需要一个能在本机执行命令的 AI 助手。[豆包工作 App](https://www.doubao.com/work) 和团队技能均可选。
+在 Apple 芯片 Mac 或 Windows x64 上打开 [Figma 桌面版](https://www.figma.com/downloads/)，选择一个你能编辑的文件。首次准备可使用能在本机执行命令的 AI 助手，Windows 也支持[手动安装](docs/windows-install.md)。[豆包工作 App](https://www.doubao.com/work) 和团队技能均可选。
 
 **如果你的组织已经提供「设计同桌」**，在 Figma 里打开插件，直接[连接设计同桌](#connect-zh)。
 
@@ -51,8 +51,8 @@ npm run figma:dev
 
 ### 连接设计同桌
 
-1. 在插件里点 **复制安装指令**。已经连接过的用户只需在面板提示迁移时操作一次。
-2. 在同一台电脑的 AI 助手里粘贴并发送，按提示允许执行本机命令。连接器会准备独立的 Node.js 和所需的豆包 CLI。需要登录时，在 Figma 面板里扫码，无需回填配对码。
+1. 在插件里点 **复制安装指令**（Windows 为 **复制 AI 安装指令**），发给同一台电脑的 AI 助手。Windows 也可点 **复制 PowerShell 命令**，按[手动安装与审批指南](docs/windows-install.md)执行。两种方式任选一种。
+2. 连接器会准备独立的 Node.js 和所需的豆包 CLI。需要登录时，在 Figma 面板里扫码，无需回填配对码。
 3. 在空白测试页发送「画一个 320 × 180 的绿色矩形。」点回复中的作品名可以定位到图层，再说「把它改成蓝色。」检查同一图层的颜色。
 
 **使用 Codex**　连接器 0.2.28 起支持本机 Codex CLI。用 ChatGPT 账号登录 Codex 并授权访问 Figma 后，在新对话的 **运行设置** 中选择 Codex 模型。审批沿用 Codex 的设置。
@@ -92,7 +92,7 @@ Manage skills in **插件·技能** in Doubao Work. After installing, enabling o
 
 ## Getting started
 
-Open an editable file in [Figma Desktop](https://www.figma.com/downloads/) on an Apple Silicon Mac or Windows x64 PC. For initial setup, use an AI assistant that can run commands on that computer. The [Doubao Work app](https://www.doubao.com/work) and team skills are optional. The plugin interface is in Chinese.
+Open an editable file in [Figma Desktop](https://www.figma.com/downloads/) on an Apple Silicon Mac or Windows x64 PC. For initial setup, use an AI assistant that can run local commands or use PowerShell on Windows. The [Doubao Work app](https://www.doubao.com/work) and team skills are optional. The plugin interface is in Chinese.
 
 **If your organization already provides Vizzie Deskmate**, open it in Figma and skip to [Connect to Vizzie Deskmate](#connect-en).
 
@@ -118,8 +118,8 @@ In Figma Desktop, choose **Plugins → Development → Import plugin from manife
 
 ### Connect to Vizzie Deskmate
 
-1. In Figma, click **复制安装指令** (Copy installation instructions). If you are upgrading an older installation, do this once when prompted.
-2. Paste the instructions into your local AI assistant and send them once. Allow the setup commands to run. The connector manages its own Node.js runtime and prepares the Doubao CLI. If prompted, scan the QR code in Figma to sign in. Pairing finishes automatically.
+1. In Figma, click **复制安装指令** (**复制 AI 安装指令** on Windows) and send the instructions to your local AI assistant. On Windows, you can also choose **复制 PowerShell 命令** and follow the [manual setup guide in Chinese](docs/windows-install.md).
+2. The connector manages its own Node.js runtime and prepares the Doubao CLI. If prompted, scan the QR code in Figma to sign in. Pairing finishes automatically.
 3. In a blank test page, ask the plugin to draw a green 320 × 180 rectangle. Click the result name to locate it. Ask for a blue fill and check that the original layer changes color.
 
 **Using Codex** requires connector 0.2.28 or later and a local Codex CLI. Sign in to Codex with ChatGPT and authorize Figma access. In a new chat, choose a Codex model in **运行设置** (Run settings). Codex uses its own approval settings.

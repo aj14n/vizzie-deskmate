@@ -27,7 +27,7 @@ const instructions = {
     '准备 Figma「设计同桌」连接器。已有安装会保留配对、对话和作品，正在进行的任务默认等它完成。',
   authorize: '只为 Figma「设计同桌」恢复本机授权，保留已有安装和数据。',
   repair:
-    '修复 Figma「设计同桌」的本机连接。先复查已有服务，优先使用本机程序，保留配对、对话和作品。',
+    '修复 Figma「设计同桌」的本机连接。先复查已有服务，优先使用本机程序，保留配对、对话和作品，默认等待任务完成。',
 };
 
 function quickSetup(platform, args) {
@@ -48,6 +48,7 @@ export function preparationInstruction({
   setup,
   platform = globalThis.navigator?.platform,
   mode = 'setup',
+  commandOnly = false,
 }) {
   if (!validSetup(setup) || !Object.hasOwn(instructions, mode))
     throw Error('准备指令已过期，请重新复制。');
@@ -62,8 +63,9 @@ export function preparationInstruction({
         setup.expiresAt,
         '--mode',
         mode,
-      ].join(' ')
+      ].join(' ') + DEV_SETUP.suffix
     : quickSetup(platform, [challenge, setup.expiresAt, mode].join(' '));
+  if (commandOnly) return command;
   return [
     '请在本机使用 ' +
       (/^Win/i.test(platform) ? 'PowerShell' : 'Bash') +
@@ -71,10 +73,11 @@ export function preparationInstruction({
       instructions[mode],
     ...(DEV_SETUP ? [DEV_SETUP.instructions] : []),
     command,
-    ...(mode === 'setup'
+    ...(mode !== 'authorize'
       ? ['如需等待旧任务，提醒我可回到 Figma 查看进度。请勿替我停止任务。']
       : []),
-    '请等待执行结束。仅当回执 approved 为 true 时报告成功，提醒我回到 Figma 自动连接。如需登录我会在插件中扫码。失败时请说明原因，不要跳过校验、关闭系统保护或输出凭据、对话和文件。',
+    '请等待执行结束。仅当回执 approved 为 true 时报告成功，提醒我回到 Figma 自动连接。如需登录我会在插件中扫码。失败时请提供原始 JSON 回执并说明失败步骤。不要跳过校验、关闭系统保护或输出凭据、对话和文件。',
+    ...(/^Win/i.test(platform) ? ['若策略阻止启动 PowerShell，请停止并提示我查看插件中的 Windows 手动安装说明。'] : []),
   ].join('\n');
 }
 

@@ -8,7 +8,7 @@ async function panel({ $, native, check, tick, connector, editor }) {
   let onPlacement;
   const nextPlacement = () => new Promise(resolve => { onPlacement = resolve; });
   const selection = {fileKey:'file',pageId:'page',pageName:'主页',nodes:[]};
-  Object.defineProperty(navigator,'platform',{value:'MacIntel'});
+  Object.defineProperty(navigator,'platform',{value:'MacIntel',configurable:true});
   Object.defineProperty(navigator,'clipboard',{value:{writeText:async text => copied.push(text)}});
   const {init, routes, host, sockets, outgoing, requests, emit, beginTurn} = await connector({onHost(message) {
     if (message.type === 'place-image' && message.action === 'place') onPlacement?.(message);
@@ -265,6 +265,45 @@ for (const width of [320, 400]) {
   test(`editable home, IME, permissions and manual follow-up at ${width}px`, t => runPanel(t, home, panel, width));
   test(`paged history, rename and read-only boundaries at ${width}px`, t => runPanel(t, history, panel, width));
 }
+
+for (const width of [320, 400]) test('Windows setup and repair offer both copy formats at ' + width, t =>
+  runPanel(t, async ({ $, start, check, routes, current, copied, host, click, wake, tick, geometry, token }) => {
+    Object.defineProperty(navigator, 'platform', { value:'Win32' });
+    routes['/health'] = () => { throw Error('offline'); };
+    await start({});
+    const ai = '.choices button:first-child', ps = '.choices button:last-child';
+    check($(ai).innerText === '复制 AI 安装指令' && $(ps).innerText === '复制 PowerShell 命令', 'Windows actions');
+    await click(ai);
+    await click(ps);
+    check(copied[0].split('\n').includes(copied[1]) && /^& \{ .+ setup \} catch/.test(copied[1]) &&
+      $('.prepare').innerText.includes('命令已复制'), 'command or copy destination changed');
+    await click('.prepare summary');
+    const field = $('.prepare input');
+    const diagnose = async text => {
+      field.value = text;
+      field.dispatchEvent(new Event('input', { bubbles:true }));
+      await tick();
+      check(!field.value && !$('.prepare').innerText.includes('private'), 'retained user output');
+      return $('.prepare details').innerText;
+    };
+    check((await diagnose('CreateProcess rejected: blocked by policy')).includes('尚未运行'), 'policy confused with repair');
+    const receipt = {approved:false,phase:'setup',issue:'repair',error:'private'};
+    check((await diagnose(JSON.stringify(receipt))).includes('未注明'), 'guessed cause of legacy repair');
+    check((await diagnose(JSON.stringify({...receipt,step:'task_register'}))).includes('注册 Windows 计划任务'), 'missing diagnosis');
+    await click('.prepare > button');
+    check($(ai).innerText === '复制 AI 修复指令', 'no repair from unpaired panel');
+    await click(ps);
+    const setup = host.findLast(m => m.type === 'save-config').setup;
+    check(setup.mode === 'repair' && setup.commandOnly && copied[2].includes(' repair } catch') &&
+      !copied[2].includes(setup.verifier), 'repair repeated setup or exposed verifier');
+    geometry();
+    routes['/health'] = current;
+    await wake();
+    check($(ai).innerText === '复制 AI 修复指令', 'repair lost before approval');
+    routes['POST /setup/claim'] = {token};
+    await wake();
+    check(!$('.vd-setup') && $('#prompt-editor'), 'repair did not pair');
+  }, panel, width));
 
 async function onboarding({ $, check, start, routes, current, capabilities, token, copied, host, calls, click, wake, tick, px, geometry }) {
   routes['/health'] = () => { throw Error('offline'); };

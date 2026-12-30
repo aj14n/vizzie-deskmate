@@ -34,11 +34,18 @@ async function localSetup(file) {
   const node = process.execPath.replaceAll("'", windows ? "''" : "'\\''");
   const home = '$HOME/Library/Application Support/Vizzie Deskmate Dev/' + port;
   return {
-    instructions: '仅限本机开发。请先校验本地安装包 "' + archive + '" 的 SHA-256 为 ' + hash +
-      '。校验失败请停止。校验通过后在一次工具调用中解压到新临时目录并进入该目录，在独立的' + (windows ? ' PowerShell ' : ' Bash ') +
-      '进程中执行以下完整命令。安装器会检查依赖、版本、端口和登录状态，无需重复检查。保留所有隔离变量，不修改正式服务，勿改用其他安装包。',
+    instructions: '仅限本机开发。安装包 "' + archive + '" 的 SHA-256 为 ' + hash +
+      (windows ? '。命令会校验并解压安装包，请在独立的 PowerShell 进程中执行。'
+        : '。请先校验，失败请停止。校验通过后在一次工具调用中解压到新临时目录并进入该目录，在独立的 Bash 进程中执行以下完整命令。') +
+      '保留所有隔离变量，不修改正式服务，勿改用其他安装包。',
+    suffix: windows ? ' } finally { Pop-Location; Remove-Item -LiteralPath $work.FullName -Recurse -Force -ErrorAction SilentlyContinue } }' : '',
     command: windows
-      ? "$env:VIZZIE_INSTALL_ROOT=Join-Path $env:LOCALAPPDATA 'Vizzie Deskmate Dev\\" + port +
+      ? "& { $ErrorActionPreference='Stop'; $zip='" + archive.replaceAll("'", "''") +
+        "'; $work=New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())); " +
+        "Push-Location -LiteralPath $work.FullName; try { Copy-Item -LiteralPath $zip -Destination dev.zip; " +
+        "if ((Get-FileHash -LiteralPath dev.zip -Algorithm SHA256).Hash -ne '" + hash + "') { throw '开发安装包校验失败' }; " +
+        "tar.exe -xf dev.zip; if ($LASTEXITCODE) { throw '开发安装包解压失败' }; " +
+        "$env:VIZZIE_INSTALL_ROOT=Join-Path $env:LOCALAPPDATA 'Vizzie Deskmate Dev\\" + port +
         "'; $env:VIZZIE_DOUBAO_DATA=Join-Path $env:VIZZIE_INSTALL_ROOT 'data'; $env:VIZZIE_DOUBAO_PORT='" + port +
         "'; $env:VIZZIE_DOUBAO_SERVICE_LABEL='" + label + "'; tar.exe -xf production.zip " + setupDependency +
         "; if ($LASTEXITCODE) { throw '依赖解压失败' }; $env:VIZZIE_DOUBAO_BIN=(Get-Command doubao).Source; & '"+node+"' scripts/setup/first-install.mjs --development "

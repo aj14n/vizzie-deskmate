@@ -461,7 +461,9 @@ test('fixed launchers quote user paths and request only per-user restart', () =>
   assert.match(plist, /A &amp; B/);
   assert.match(plist, /<key>Umask<\/key><integer>63/);
   assert.match(plist, /<key>KeepAlive<\/key><true/);
-  const task = windowsTask({ ...cfg, entry: "C:\\A & B\\O'Neil\\start-connector.ps1" });
+  const task = windowsTask({ ...cfg, userSid: 'S-1-5-21-1234', entry: "C:\\A & B\\O'Neil\\start-connector.ps1" });
+  assert.match(task, /<LogonTrigger>.*<UserId>S-1-5-21-1234<\/UserId><\/LogonTrigger>/);
+  assert.match(task, /<Principal id="Author"><UserId>S-1-5-21-1234<\/UserId>/);
   assert.ok(task.includes('A &amp; B\\O&apos;Neil'));
   assert.match(task, /InteractiveToken.*LeastPrivilege/);
   assert.match(task, /RestartOnFailure/);
@@ -515,11 +517,14 @@ test(
         path.join(dir, 'doubao-server.js'),
         `
       const http=require('node:http'),crypto=require('node:crypto');
+      import(${JSON.stringify(new URL('../scripts/doubao-service.js', import.meta.url).href)})
+        .then(({ watchWindowsLauncher }) => watchWindowsLauncher(() => process.exit()));
       const instanceId=crypto.randomUUID();
       http.createServer(async (req,res)=>{
         const send=body=>res.end(JSON.stringify(body));
         if (req.url==='/health') return send({product:'vizzie-deskmate',version:${JSON.stringify(reported)},instanceId,localReady:true,connected:false});
         if (req.headers.authorization!=='Bearer ${token}')return res.writeHead(401).end('{}');
+        if (req.url==='/setup/approve')return send({approved:true});
         if (req.url==='/connector-update')return send({phase:'idle',trial:${trial} && process.env.VIZZIE_TRIAL &&
           crypto.createHash('sha256').update(process.env.VIZZIE_TRIAL).digest('hex')});
         if (req.url!=='/maintenance')return res.writeHead(404).end('{}');
@@ -534,7 +539,22 @@ test(
     }
     const install = (previous, target) => apply(base, previous, target, { manage: service });
     await program(record);
-    const installed = await install(null, record);
+    const pending = path.join(base, 'pending-installation.json');
+    const stale = { ...record, version: '0.2.25', release: path.join(base, 'versions', 'stale'), managed: false };
+    await writeRecord(pending, stale);
+    const steps = [];
+    const result = await runPreparation({
+      base, setup: { ...setup(), mode: 'repair' }, target: record, development: true,
+      prepare: async (_, previous) => { assert.equal(previous, null); return record; },
+      prepareCli: async () => noCli, onStep: step => steps.push(step),
+      activate: args => activateInstallation({ ...args, preflight: async () => {} }),
+    });
+    assert.equal(result.approved, true);
+    assert.deepEqual(await readRecord(pending), stale);
+    if (process.platform === 'win32')
+      assert.deepEqual(steps.filter(step => step.startsWith('task_')), ['task_query','task_stop','task_register','task_start']);
+    const installed = await readRecord(marker);
+    assert.equal(installed.release, record.release);
     const first = (await fs.stat(registration)).mtimeMs;
     const repair = { ...next, version: record.version };
     await program(repair, repair.version, false);

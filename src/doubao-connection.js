@@ -82,19 +82,20 @@ export function monitorConnection(state, { base, host, online, offline, api }) {
     return check();
   }
 
-  function prepare(mode) {
+  function prepare(mode, commandOnly = false) {
     if (!pendingSetup(state.setup) || state.setup.mode !== mode) {
       state.setup = { ...createSetup(), mode, copied: false };
       saveSetup();
     }
-    return preparationInstruction({ setup: state.setup, mode });
+    return preparationInstruction({ setup: state.setup, mode, commandOnly });
   }
 
-  function copied(mode) {
+  function copied(mode, commandOnly = false) {
     if (!pendingSetup(state.setup) || state.setup.mode !== mode) return;
     if (panelObserver && installing()) panelObserver.copy(!!state.setup.copied);
     state.setup.copied = true;
-    if (mode === 'setup' && !state.wasConnected) startupLogin = true;
+    state.setup.commandOnly = commandOnly;
+    if (mode !== 'authorize' && !state.wasConnected) startupLogin = true;
     saveSetup();
     void check();
   }
@@ -136,7 +137,7 @@ export function monitorConnection(state, { base, host, online, offline, api }) {
       legacyUpgrade = true;
       panelObserver.connection('upgrade', undefined, true);
     }
-    if (state.token && state.setup?.mode === 'setup' && validSetup(state.setup)) {
+    if (state.token && ['setup', 'repair'].includes(state.setup?.mode) && validSetup(state.setup)) {
       // Recheck a missed probe, but let the installer take over once tasks
       // have ended or the user has stopped them. A rollback still serves /health.
       const switching = state.stage === 'updating' && performance.now() < updatingUntil;
@@ -184,7 +185,8 @@ export function monitorConnection(state, { base, host, online, offline, api }) {
       }
     }
     if (state.token || await reread(signal)) return true;
-    if (active && !signal.aborted) pause(pendingSetup(setup) && setup.mode === 'setup' ? 'setup' : 'authorize');
+    if (active && !signal.aborted) pause(pendingSetup(setup) &&
+      (setup.mode === 'setup' || (setup.mode === 'repair' && !state.wasConnected)) ? 'setup' : 'authorize');
     return false;
   }
 
