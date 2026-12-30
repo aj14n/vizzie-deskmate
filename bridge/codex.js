@@ -398,6 +398,8 @@ export function codexConnection({ root, binary, turns, publish, ask, activity, d
     get connected() { return !!catalog; },
     get:id => chats.get(id),
     list:() => [...chats.values()].filter(c => c.seq).map(summary),
+    // Drop the idle app server without disabling the next capability probe.
+    releaseIdle() { client?.close(); },
     close() {
       closed = true;
       for (const turn of turns.values()) if (belongs(turn)) finish(turn, { state:'interrupted', error:unknownResult });
