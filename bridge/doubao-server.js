@@ -540,7 +540,7 @@ async function initializeBridge(server, { root, codexBinary, retryStartup = fals
   async function releaseIdle() {
     if (hasActiveChats() || closing) return;
     clearTimeout(idleTimer);
-    codex?.close();
+    codex?.releaseIdle();
     if (starting) return;
     await Promise.allSettled([history.close(), invalidatePrewarm(), closeDiscovery()]);
     if (!openPanels() && !hasActiveChats()) releaseCached(null, 0);

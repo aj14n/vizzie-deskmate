@@ -8,7 +8,7 @@ import { body, fixture, panelSocket, until } from './doubao-server-fixture.js';
 import { beginDelivery, blankSession, rememberEvents, sessionReplies } from '../src/doubao-session.js';
 import { isActiveTaskState } from '../bridge/doubao-operation-contract.js';
 
-async function codexChat(t, script, options = {}) {
+async function codexFixture(t, script, options) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-codex-'));
   const binary = path.join(root, 'cli.cjs');
   await fs.writeFile(binary, `
@@ -28,7 +28,38 @@ async function codexChat(t, script, options = {}) {
   `);
   const bridge = await fixture(t, { root, binary, codexBinary:binary, identity:undefined, retryStartup:true, ...options });
   t.after(() => fs.rm(root, { recursive:true, force:true }));
-  const { request } = bridge;
+  return bridge;
+}
+
+test('both agents reconnect after the last panel closes and idle resources are released', async t => {
+  const idle = 60_000;
+  const bridge = await codexFixture(t, '', { identity:'1234', retryStartup:false, acpIdleMs:idle });
+  const capabilities = async () => (await bridge.request('/capabilities')).json();
+  const initial = await capabilities();
+  assert.ok(initial.connected && initial.codex.connected);
+  const endpoint = { ...bridge, codexScope:initial.codex.accountScope };
+  const { socket } = await panelSocket(t, endpoint);
+
+  const discovery = bridge.b.client;
+  t.mock.timers.enable({ apis:['setTimeout'] });
+  socket.close(1000, 'panel-closed');
+  await once(socket, 'close');
+  // The server may observe the WebSocket close after the client.
+  await until(() => { t.mock.timers.tick(idle); return discovery.closed; });
+  t.mock.timers.reset();
+  assert.equal((await (await fetch(bridge.url + '/health')).json()).connected, false);
+
+  const reopened = await capabilities();
+  assert.equal(reopened.connected, true);
+  assert.deepEqual(reopened.codex?.models, initial.codex.models);
+  assert.equal(reopened.codex.accountScope, initial.codex.accountScope);
+  const next = await panelSocket(t, endpoint);
+  assert.equal(next.messages[0].type, 'ready');
+});
+
+async function codexChat(t, script, options = {}) {
+  const bridge = await codexFixture(t, script, options);
+  const { root, request } = bridge;
   const caps = await (await request('/capabilities')).json();
   assert.equal(caps.agent, 'codex');
   const endpoint = { ...bridge, codexScope:caps.accountScope };
