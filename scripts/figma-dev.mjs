@@ -48,7 +48,11 @@ async function localSetup(file) {
         "$env:VIZZIE_INSTALL_ROOT=Join-Path $env:LOCALAPPDATA 'Vizzie Deskmate Dev\\" + port +
         "'; $env:VIZZIE_DOUBAO_DATA=Join-Path $env:VIZZIE_INSTALL_ROOT 'data'; $env:VIZZIE_DOUBAO_PORT='" + port +
         "'; $env:VIZZIE_DOUBAO_SERVICE_LABEL='" + label + "'; tar.exe -xf production.zip " + setupDependency +
-        "; if ($LASTEXITCODE) { throw '依赖解压失败' }; $env:VIZZIE_DOUBAO_BIN=(Get-Command doubao).Source; & '"+node+"' scripts/setup/first-install.mjs --development "
+        "; if ($LASTEXITCODE) { throw '依赖解压失败' }; " +
+        "$cli=Get-Command doubao -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source; " +
+        "if (!$cli) { $cli=Join-Path $env:LOCALAPPDATA 'doubao_cli\\app\\current\\doubao.exe' }; " +
+        "if (!(Test-Path -LiteralPath $cli -PathType Leaf)) { throw '未找到豆包 CLI，请先安装开发依赖。' }; " +
+        "$env:VIZZIE_DOUBAO_BIN=$cli; & '"+node+"' scripts/setup/first-install.mjs --development "
       : '/usr/bin/tar -xf production.zip ' + setupDependency + ' && VIZZIE_INSTALL_ROOT="' + home +
         '" VIZZIE_DOUBAO_DATA="' + home + '/data" VIZZIE_DOUBAO_PORT=' + port +
         ' VIZZIE_DOUBAO_SERVICE_LABEL=' + label + " VIZZIE_DOUBAO_BIN=\"$(command -v doubao)\" '" + node + "' scripts/setup/first-install.mjs --development ",

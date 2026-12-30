@@ -43,6 +43,8 @@ test('local plugin isolates the manifest and bootstrap from generic release arti
     const verify = setup.command.indexOf('Get-FileHash');
     assert.ok(verify > 0 && verify < setup.command.indexOf('tar.exe -xf dev.zip'));
     assert.ok(setup.command.includes(hash));
+    assert.ok(setup.command.includes("Join-Path $env:LOCALAPPDATA 'doubao_cli\\app\\current\\doubao.exe'"));
+    assert.ok(setup.command.includes('Test-Path -LiteralPath $cli -PathType Leaf'));
     assert.match(setup.suffix, /finally .*Pop-Location/);
   }
   await fs.writeFile(path.join(development.staging, 'code.js'), '/* plugin */');
