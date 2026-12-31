@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { beginDelivery, pendingInput, retryInput, unconfirmed, canRewind, prependPage, hasSubmission, recentChats, releaseIdleSessions, replaceHistory, setSummary, needsRecovery, rememberEvents, sessionReplies } from '../src/doubao-session.js';
+import { groupHistory, beginDelivery, pendingInput, retryInput, unconfirmed, canRewind, prependPage, hasSubmission, recentChats, releaseIdleSessions, replaceHistory, setSummary, needsRecovery, rememberEvents, sessionReplies } from '../src/doubao-session.js';
 
 const history = (...rows) => new Map(rows.map(row => [row.id, row]));
 const event = (seq, kind, data = {}, requestId = 'first') => ({ seq, kind, data, requestId, at: seq });
@@ -235,4 +235,17 @@ test('a replacement cursor requires the same user boundary and cannot overwrite 
   rememberEvents(sessions,rows,'A',reset.events,reset);
   assert.equal(chat.cursor,3);
   assert.equal(chat.events.at(-1).kind,'session');
+});
+
+test('history keeps drafts, prioritizes waiting chats and preserves recency within groups', () => {
+  const now = Date.now();
+  const row = (id, state, updatedAt = now) => ({ id, state, updatedAt, title: '新对话', seq: Number(!!state) });
+  const rows = [row('empty'), row('draft'), row('job', 'running'), row('ask', 'waiting_input'),
+    row('allow', 'waiting_permission'), row('past', 'done', 0)];
+  const sessions = { draft: { draft: { prompt: 'unsent' } } };
+  const groups = groupHistory(rows, sessions, [{ id: 'local' }]);
+  assert.deepEqual(groups.map(group => [group.label, ...group.items.map(item => item.id)]), [
+    ['', 'local'], ['进行中', 'ask', 'allow', 'job'], ['今天', 'draft'], ['更早', 'past'],
+  ]);
+  assert.deepEqual(groupHistory([], {}, []), []);
 });

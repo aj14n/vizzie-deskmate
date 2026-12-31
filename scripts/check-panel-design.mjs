@@ -16,8 +16,8 @@ const nativeControls = {
   DoubaoApp: [
     '#restore-btn', '#history-drawer-btn', '.vd-conv-title', '.vd-scrim', '.vd-layer-ref', '.vd-draft-chip',
     '.vd-skill-trigger', '.vd-model-btn', '.vd-stop-btn', '.vd-send-btn',
-    '.vd-drawer-scrim', '.vd-drawer-item-main',
   ],
+  DoubaoHistory: ['.vd-drawer-scrim', '.vd-drawer-item-main'],
   DoubaoExecution: ['.vd-exec-toggle'],
   DoubaoMessages: ['.source', '.vd-layer-ref', '.vd-copy-btn'],
   DoubaoNodeLink: ['.vd-layer-ref'],
