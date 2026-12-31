@@ -159,7 +159,7 @@ export async function executeOperations(host:PluginAPI,binding:Binding,operation
         const node = nodes.get(color.nodeId) as SceneNode;
         const shape = solidShapeState(node);
         if (!shape || (color.selected ? shape !== limits.target?.shape : node.x !== color.x || node.y !== color.y)) {
-          throw Error('图层已变化或不适合快捷改色，请重新读取现稿。');
+          throw Error('图层已变化或不适合快捷修改，请重新读取现稿。');
         }
       }
       if (limits.guard?.center && page.children.length) throw Error('页面已有设计，请先查看现稿并指定空白位置。');
@@ -534,6 +534,14 @@ export async function executeOperations(host:PluginAPI,binding:Binding,operation
         result.ancestorIds = [];
         for (let parent=n.parent; parent && parent.type!=='PAGE' && parent.type!=='DOCUMENT'; parent=parent.parent) {
           result.ancestorIds.push(parent.id);
+        }
+        if (Array.isArray(op.checkOwners) && op.checkOwners.length <= 50) {
+          result.ownerChecks = [];
+          for (const nodeId of op.checkOwners) {
+            if (result.ancestorIds.includes(nodeId)) {
+              result.ownerChecks.push(await checkDelivery({op:'check_delivery',nodeId,version:3}));
+            }
+          }
         }
       }
       if (op.children && 'children' in n) Object.assign(result, pageOf(n.children, op, 'children', op.preview ? 14 : 200));

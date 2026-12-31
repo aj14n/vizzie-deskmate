@@ -83,9 +83,17 @@ export async function checkOriginals(chat, binding, operations, { read, active, 
   const saved = next.length || targets.size > 1 || recheck.size
     ? Object.values(chat.canvasProofs ?? {}).filter(item => samePage(item, binding))
     : [...targets].map(proofFor).filter(Boolean);
+  let ownerChecks;
   while (saved.length && next.length) {
     const ids = next.splice(0, 100);
-    const result = await read(ids.map(nodeId => ({ op: 'inspect', nodeId, fields: ['id'], ancestors: true })));
+    const reads = ids.map(nodeId => ({ op: 'inspect', nodeId, fields: ['id'], ancestors: true }));
+    // Ask for fresh proofs of matching ancestors in the same trip. Old
+    // panels ignore this hint and still get the normal check_delivery batch.
+    if (targets.size === 1 && !recheck.size && saved.length <= 50 &&
+        saved.every(item => item.signature && proofVersion(item.signature) === 3)) {
+      reads[0].checkOwners = saved.map(item => item.nodeId);
+    }
+    const result = await read(reads);
     active();
     if (!samePage(result, binding) || result.results?.length !== ids.length) throw Error('无法确认图层所在的作品。');
     for (const [i, node] of result.results.entries()) {
@@ -93,6 +101,7 @@ export async function checkOriginals(chat, binding, operations, { read, active, 
       if (!Array.isArray(node.ancestorIds)) throw Error('无法确认图层所在的作品。');
       for (const id of node.ancestorIds) if (proofFor(id)) targets.add(id);
     }
+    if (reads[0].checkOwners) ownerChecks = result.results[0].ownerChecks;
   }
 
   const checks = saved.filter(item => targets.has(item.nodeId) || recheck.has(item.nodeId));
@@ -104,14 +113,19 @@ export async function checkOriginals(chat, binding, operations, { read, active, 
   const changes = [], originals = [];
   for (let i = 0; i < checks.length; i += 50) {
     const batch = checks.slice(i, i + 50);
-    const result = await read(batch.map(({ nodeId, signature }) => {
-      const version = signature ? proofVersion(signature) : 2;
-      return {op:'check_delivery',nodeId,...(version > 1 && {version})};
-    }));
-    active();
-    if (!samePage(result, binding) || result.results?.length !== batch.length) throw Error('无法核对原页面的回读结果。');
+    let proofs = ownerChecks;
+    if (!Array.isArray(proofs) || proofs.length !== batch.length ||
+        batch.some((item, index) => proofs[index]?.id !== item.nodeId)) {
+      const result = await read(batch.map(({ nodeId, signature }) => {
+        const version = signature ? proofVersion(signature) : 2;
+        return {op:'check_delivery',nodeId,...(version > 1 && {version})};
+      }));
+      active();
+      if (!samePage(result, binding) || result.results?.length !== batch.length) throw Error('无法核对原页面的回读结果。');
+      proofs = result.results;
+    }
     batch.forEach((item, index) => {
-      const current = result.results[index];
+      const current = proofs[index];
       const differs = changed(item, current);
       // A legacy comparison must not weaken this turn's approval or write guard.
       const signature = current.guardSignature ?? current.signature;
@@ -202,14 +216,19 @@ export function lastVerifiedOutput(chat, binding) {
   return last;
 }
 
-export function bindColorTarget(chat, binding, operations) {
+export function bindShapeTarget(chat, binding, operations) {
   const short = operations.find(op => op.nodeId === 'last' || op.nodeId === 'selected');
   if (!short) return;
   const reject = () => { throw Error('无法核对唯一的纯色图层，未修改。请用 figma_context 查看本轮目标。'); };
-  if (operations.length !== 1 || short.op !== 'set' || short.props?.fills?.length !== 1 ||
-      short.props.fills[0].type !== 'SOLID' || short.width !== undefined || short.height !== undefined ||
-      Object.keys(short.props).some(key => key !== 'name' && key !== 'fills')) reject();
   const selected = short.nodeId === 'selected';
+  const {fills, ...rest} = short.props ?? {};
+  if (operations.length !== 1 || short.op !== 'set' ||
+      Object.keys(rest).some(key => key !== 'name')) reject();
+  // Only the pinned selection has a full send-time shape snapshot. Keep
+  // the unselected "last" shortcut limited to its original color edit.
+  const resize = short.width !== undefined || short.height !== undefined;
+  if (fills !== undefined && (fills.length !== 1 || fills[0].type !== 'SOLID')) reject();
+  if (!selected && (resize || !fills)) reject();
   const last = !selected && binding.nodes.length === 0 && lastVerifiedOutput(chat, binding);
   const nodeId = selected ? binding.nodes.length === 1 && binding.nodes[0].id : last?.id;
   if (!validNodeId(nodeId)) reject();

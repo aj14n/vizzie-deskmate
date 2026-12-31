@@ -13,14 +13,15 @@ const previousWorkspaceInstructionDigests = new Map([
   [1455, 'bfa67279c6d4541d230b29328c89f635137e8e5538e8be59b3a8e11a0ed62959'],
   [574, 'd3f5c9bfee1a21326cc60ca781a5a1a85769bbc301707611837244d5c7aae82c'],
   [701, '65ee857a123203f9eae603186adf2863bb7b3b650a7807ed63396934f61dea72'],
+  [901, '9f013a0a2b42236092b81ba301fe44c7dfb083286b1d28427e8112185d377564'],
 ]);
 
 // Doubao reads this rule from its own cwd. The user's prompt stays unchanged.
 const rule = [
   '操作画布仅用本面板的 MCP，不使用电脑操作、浏览器或命令行访问画布。',
-  '本工作区是 Figma 面板。受托制作或改稿，用 figma_operations 在本轮发送时的目标交付，文字用原生 TEXT，成品标 deliverable:true。',
-  '独立新建单件直接 create，无需先查。默认位置省略坐标，按用途命名。单层纯色改色直接 set，填 fill，nodeId 用 selected（唯一选中）或 last（无选区续改刚交付的单件）。目标不明、简写未命中或其他改稿先用 figma_context 确认，不沿用旧选区。',
-  '单张图片也用 image 放入目标。需要可编辑设计时，图片只是素材。按用户意图修改原稿或另做。核对 verified 足够就简短告知，写入不明只读核对，不重做。',
+  '用 figma_operations 批量操作本轮发送时的目标。明确读取或导出唯一选中层用 selected；多选查属性用 inspect + selection，按需填 fields。无需先查 ID。',
+  '独立新建单件直接 create，默认省略坐标，按用途命名。选中单个顶层纯色图形改色、尺寸或名称，直接 set + selected；无选区续改刚交付单件的颜色用 last + fill。目标不明、简写未命中或其他改稿先用 figma_context 确认，不沿用旧选区。',
+  '按用户意图改稿或另做，文字用原生 TEXT，单图也用 image 放入目标，可编辑设计中图片只是素材。成品标 deliverable:true，verified 足够就简短告知，写入不明只读核对，不重做。',
   '只讨论、仅预览、只要文件时不写画布。讨论直接说设计，不复述工具和节点编号。',
 ].join('\n');
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');

@@ -384,6 +384,7 @@ test('ACP registers with the delivery rule and upgrades only unchanged copies on
   ].join('\n\n');
   const quickStart = "操作画布仅用本面板的 MCP，不使用电脑操作、浏览器或命令行访问画布。\n本工作区是 Figma 面板。每次受托制作或改稿都先调用 MCP 的 figma_context，以发送时的页面和选区为准，不沿用上轮选区，用 figma_operations 在该处交付，文字用原生 TEXT，成品标 deliverable:true。只讨论、仅预览、只要文件时不写画布。\n单张图片也按作品交付。生成后用 publish_image 登记，用 figma_operations 的 image 放入目标，只登记或只回图片链接都未完成画布交付。";
   const integrated = "操作画布仅用本面板的 MCP，不使用电脑操作、浏览器或命令行访问画布。\n本工作区是 Figma 面板。受托制作或改稿，用 figma_operations 在本轮发送时的目标交付，文字用原生 TEXT，成品标 deliverable:true。简单新建、单层纯色修改争取一次完成。其他改稿用 figma_context 确认目标，不沿用旧选区。\n单张图片也用 image 放入目标。需要可编辑设计时，图片只是素材。按用户意图修改原稿或另做。核对 verified 足够就简短告知，写入不明只读核对，不重做。\n只讨论、仅预览、只要文件时不写画布。讨论直接说设计，不复述工具和节点编号。";
+  const singleShape = "操作画布仅用本面板的 MCP，不使用电脑操作、浏览器或命令行访问画布。\n本工作区是 Figma 面板。受托制作或改稿，用 figma_operations 在本轮发送时的目标交付，文字用原生 TEXT，成品标 deliverable:true。\n独立新建单件直接 create，无需先查。默认位置省略坐标，按用途命名。单层纯色改色直接 set，填 fill，nodeId 用 selected（唯一选中）或 last（无选区续改刚交付的单件）。目标不明、简写未命中或其他改稿先用 figma_context 确认，不沿用旧选区。\n单张图片也用 image 放入目标。需要可编辑设计时，图片只是素材。按用户意图修改原稿或另做。核对 verified 足够就简短告知，写入不明只读核对，不重做。\n只讨论、仅预览、只要文件时不写画布。讨论直接说设计，不复述工具和节点编号。";
   const custom = firstDeskmate.replace('Python', 'python');
   for (const [version, previous, expected] of [
     ['original managed file', original, managed],
@@ -391,6 +392,8 @@ test('ACP registers with the delivery rule and upgrades only unchanged copies on
     ['first Deskmate managed file', firstDeskmate, managed],
     ['previous native delivery rule', quickStart, managed],
     ['integrated native delivery rule', integrated, managed],
+    ['single shape rule', singleShape, managed],
+    ['custom single shape rule', singleShape + '!', singleShape + '!'],
     ['edited integrated rule', integrated + '!', integrated + '!'],
     ['user-edited previous rule', quickStart + '\n', quickStart + '\n'],
     ['same-size user edit', custom, custom],
@@ -2565,7 +2568,7 @@ test('a nested edit respects one decision per change of the enclosing frame',asy
   const bridge = await chatFixture(t);
   const {request,fake,chat,route,submit} = bridge;
   chat.delivery={fileKey:selection.fileKey,pageId:selection.pageId,startSeq:0,items:[
-    {key:'one',name:'One',nodeId:'4:21',signature:'original',type:'FRAME',state:'verified'},
+    {key:'one',name:'One',nodeId:'4:21',signature:'v3:original',type:'FRAME',state:'verified'},
   ]};
   const peer=await canvasPeer(t,bridge,selection);
   let cursor=0;
@@ -2573,6 +2576,8 @@ test('a nested edit respects one decision per change of the enclosing frame',asy
     await until(()=>peer.calls().length===cursor+1);
     const call=peer.calls()[cursor++];
     assert.equal(call.operations[0].op,op);
+    // Simulate an older panel that returns ancestry without owner proofs.
+    if (op==='inspect') assert.deepEqual(call.operations[0].checkOwners,['4:21']);
     peer.reply(call,[result]);
   };
   for(const allowed of [false,true]){

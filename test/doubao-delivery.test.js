@@ -586,7 +586,9 @@ for (const marked of [false,true]) test('a manual move of ' +
   const seen=await inspect(cover);
   assert.deepEqual({x:seen.x,y:seen.y},position);
   assert.equal(canvas.creations(),3,'read-only references never clone');
+  const start=resumed.peer.calls().length;
   const response=toolValue(await edit(title.id));
+  if (!marked) assert.equal(resumed.peer.calls().length-start,2,'check the owner during the ancestry read, then write');
   const copy=host.currentPage.children[2];
   assert.equal(response.requiresReadback,true);
   assert.deepEqual(response.protectedCopies,[copy.id]);
@@ -680,6 +682,50 @@ test('reading the current selection never allows a stale target, even inside a m
   assert.equal(old.name,'Edited');
 });
 
+test('one read batch can inspect and export the sent layer without looking up its ID', async t => {
+  const {host,canvas,submit,finish,peer} = await hostedCanvas(t);
+  const frame = canvas.create('FRAME'), other = canvas.create('FRAME');
+  host.currentPage.selection = [frame];
+  const client = await submit('Check size and export JPG');
+  host.currentPage.selection = [other];
+  frame.exportAsync = async () => Buffer.from([255,216,255,217]);
+  const {results} = toolValue(await invokeCanvas(client,
+    {op:'inspect',nodeId:'selected',fields:['width','height']},
+    {op:'export',nodeId:'selected',format:'JPG'}));
+  assert.equal(peer.calls().length,1);
+  assert.equal(results[0].id,frame.id);
+  assert.equal(results[0].width,frame.width);
+  assert.equal(results[1].nodeId,frame.id);
+  assert.ok(results[1].asset.id);
+  assert.equal(canvas.undoSteps(),0);
+  await finish();
+});
+
+test('selection inspection is flat, ordered and cannot expand ambiguous reads or writes', async t => {
+  const {host,canvas,submit,finish,peer} = await hostedCanvas(t);
+  const layers = Array.from({length:6}, () => canvas.create('FRAME')).reverse();
+  const inspect = {op:'inspect',nodeId:'selection',fields:['width','height']};
+  host.currentPage.selection = layers;
+  const client = await submit('Compare dimensions');
+  host.currentPage.selection = [];
+  for (const batch of [
+    [{...inspect,nodeId:'selected'}], [{...inspect,children:true}],
+    [{op:'set',nodeId:'selection',name:'Changed'}],
+    [{op:'create',type:'FRAME'},inspect],
+    [{op:'create',type:'FRAME'},{...inspect,nodeId:'selected'}],
+  ]) assert.equal((await invokeCanvas(client,...batch)).isError,true);
+  assert.equal(peer.calls().length,0);
+  const {results} = toolValue(await invokeCanvas(client,inspect));
+  assert.deepEqual(results.map(item=>item.id),layers.map(layer=>layer.id));
+  assert.equal(results[0].characters,undefined);
+  await finish();
+  const empty = await submit('Check again');
+  assert.equal((await invokeCanvas(empty,inspect)).isError,true);
+  assert.equal(peer.calls().length,1);
+  assert.equal(canvas.undoSteps(),0);
+  await finish();
+});
+
 test('one context call reads the sent title and a write verifies it without a second model request', async t => {
   const {host,canvas,submit,finish,chat,peer} = await hostedCanvas(t);
   const frame = canvas.create('FRAME'), title = canvas.create('TEXT');
@@ -688,6 +734,7 @@ test('one context call reads the sent title and a write verifies it without a se
   host.currentPage.selection = [frame];
   const client = await submit('Enlarge the headline');
   host.currentPage.selection = [];
+  assert.equal((await invokeCanvas(client,{op:'inspect',nodeId:title.id,ancestors:true,checkOwners:[frame.id]})).isError,true);
   const internal = await invokeCanvas(client, {op:'check_delivery',nodeId:frame.id});
   assert.equal(internal.isError,true);
   assert.equal(peer.calls().length,0,'the internal proof API is not a model-facing read');
@@ -695,6 +742,10 @@ test('one context call reads the sent title and a write verifies it without a se
   assert.equal(context.livePartial,false);
   assert.equal(context.live[0].id,frame.id);
   assert.equal(context.live[0].children[0].characters,'Headline');
+  assert.equal(context.nodes[0].name,frame.name);
+  assert.ok(!('name' in context.live[0]));
+  frame.name='Manual rename';
+  assert.equal((await contextOf(client)).live[0].name,'Manual rename');
   const result = toolValue(await invokeCanvas(client, {op:'set',nodeId:title.id,props:{fontSize:32},deliverable:true}));
   assert.equal(result.verified[0].id,title.id);
   assert.equal(result.verified[0].fontSize,32);
@@ -791,6 +842,36 @@ test('an unmarked set keeps the last verified artwork link unless the caller opt
     [[shape.id],[shape.id],[]]);
 });
 
+test('one selected set resizes and names only an unchanged sent shape, never last', async t => {
+  const {submit,finish,host,canvas,peer} = await hostedCanvas(t);
+  const shape = canvas.create('RECTANGLE'), other = canvas.create('FRAME');
+  shape.fills = [{type:'SOLID',color:{r:1,g:0,b:0}}];
+  host.currentPage.selection = [shape];
+  const edit = {op:'set',nodeId:'selected',width:240,height:120,name:'Badge',deliverable:true};
+  const first = await submit('Resize and name the badge');
+  host.currentPage.selection = [];
+  assert.equal((await invokeCanvas(first,{...edit,props:{x:10}})).isError,true);
+  const {results,verified} = toolValue(await invokeCanvas(first,edit));
+  assert.equal(peer.calls().length,1);
+  assert.equal(results[0].id,shape.id);
+  assert.equal(results[0].width,undefined);
+  assert.deepEqual([verified[0].name,verified[0].width,verified[0].height],['Badge',240,120]);
+  await finish();
+  const next = await submit('Resize again');
+  assert.equal((await invokeCanvas(next,{...edit,nodeId:'last',width:300})).isError,true);
+  assert.equal(peer.calls().length,1);
+  await finish();
+  host.currentPage.selection = [shape];
+  const final = await submit('Resize this badge');
+  host.currentPage.selection = [other];
+  shape.width = 260;
+  assert.equal((await invokeCanvas(final,{...edit,width:300})).isError,true);
+  assert.equal(shape.width,260);
+  assert.equal(other.width,100);
+  assert.equal(canvas.undoSteps(),1);
+  await finish();
+});
+
 test('selected uses the send-time shape, rejects a changed layer and never falls back to the previous one', async t => {
   const {submit,finish,host,canvas} = await hostedCanvas(t);
   const a = canvas.create('RECTANGLE'), b = canvas.create('RECTANGLE');
@@ -841,6 +922,10 @@ test('delivery checks the final image, text and instance values after the entire
       {op:'set',nodeId:title.id,props:{characters:'Wrong'}},
       {op:'instance_properties',nodeId:button.id,values:{label:'Cancel'}});
     const result = toolValue(await invokeCanvas(client,...batch));
+    assert.ok(result.results[0].assetId);
+    assert.equal(result.results[1].id,title.id);
+    assert.equal(result.results[1].characters,changed ? 'Spring 2027' : undefined);
+    assert.equal(result.verified[1].characters,changed ? 'Wrong' : 'Spring 2027');
     assert.deepEqual(result.unverified?.map(g => g.field),changed ? ['fills','characters','componentProperties'] : undefined);
     await finish();
     assert.equal(!!chat.events.findLast(e=>e.kind==='canvas_finished').data.result.requiresReadback, changed);
@@ -1003,5 +1088,73 @@ for (const changed of ['text','parent']) test('a changed '+changed+' during font
   assert.equal(title.characters,changed==='parent' ? '旧值' : '用户修改');
   assert.equal(title.fontSize,12);
   assert.equal(canvas.undoSteps(),0);
+  await finish();
+});
+
+for (const interrupt of ['manual edit','cancel']) test('nested continuation survives '+interrupt+' and retry',async t=>{
+  const {host,canvas,peer,submit,finish,stop}=await hostedCanvas(t);
+  const first=await submit('Create a card');
+  toolValue(await invokeCanvas(first,
+    {op:'create',type:'FRAME',as:'card',name:'Card',deliverable:true},
+    {op:'create',type:'TEXT',parentId:'@card',props:{characters:'Draft'}}));
+  await finish();
+  const [card]=host.currentPage.children, [title]=card.children;
+  const other=canvas.create('FRAME');
+  host.currentPage.selection=[card];
+  const second=await submit('Revise the title');
+  let delayed;
+  const callId=randomUUID();
+  const edit=(client,id=callId)=>client.callTool({name:'figma_operations',arguments:{
+    callId:id,description:'Edit title',operations:[{op:'set',nodeId:title.id,props:{characters:'Revised'}}],
+  }});
+  if (interrupt==='manual edit') {
+    beforeNextWrite(host,'set',()=>{title.characters='Manual';});
+    const rejected=await edit(second);
+    assert.equal(rejected.isError,true);
+    assert.match(rejected.content[0].text,/再次变化/);
+    assert.equal((await edit(second)).isError,true);
+    await finish();
+  } else {
+    // Deliver the old proof only after cancellation and a new submission.
+    const send=host.ui.postMessage;
+    host.ui.postMessage=message=>{
+      if (message.type==='canvas_result' && !delayed) delayed=message;
+      else send(message);
+    };
+    let settled=false;
+    const pending=edit(second).catch(()=>null).finally(()=>{settled=true;});
+    await until(()=>delayed);
+    assert.equal(delayed.result.results[0].ownerChecks[0].id,card.id);
+    await stop();
+    await until(()=>settled);
+    const stale=await pending;
+    assert.ok(!stale || stale.isError);
+    host.ui.postMessage=send;
+  }
+  assert.equal(canvas.undoSteps(),1);
+  const retry=await submit('Retry title');
+  host.currentPage.selection=[other];
+  if (delayed) {
+    peer.send(delayed);
+    await peer.flush();
+    assert.equal(peer.calls().length,2);
+    assert.equal(title.characters,'Draft');
+  }
+  const id=randomUUID();
+  const result=toolValue(await edit(retry,id));
+  const calls=peer.calls().length;
+  assert.deepEqual(toolValue(await edit(retry,id)),result);
+  assert.equal(peer.calls().length,calls);
+  assert.equal(canvas.undoSteps(),2);
+  if (interrupt==='manual edit') {
+    const copy=host.currentPage.children[2];
+    assert.deepEqual(result.protectedCopies,[copy.id]);
+    assert.equal(result.requiresReadback,true);
+    assert.equal(copy.children[0].characters,'Manual');
+    assert.equal(title.characters,'Manual');
+  } else {
+    assert.equal(title.characters,'Revised');
+  }
+  assert.equal(other.children.length,0);
   await finish();
 });
