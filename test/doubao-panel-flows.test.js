@@ -555,8 +555,14 @@ flowTest('pending assets cannot be inserted, confirmed output is only located, a
     await start();
     await open('A');
     const assetId = 'a'.repeat(64), previewId = 'b'.repeat(64);
-    const bytes = await new Promise(resolve => document.createElement('canvas').toBlob(resolve));
-    routes['/chats/A/assets/'+assetId] = routes['/chats/A/assets/'+previewId] = () => new Response(bytes);
+    // Keep native blob I/O off Chrome's virtual clock and control exactly when placement can read.
+    const png = document.createElement('canvas').toDataURL().split(',')[1];
+    const bytes = Uint8Array.from(atob(png), c => c.charCodeAt(0));
+    const read = Promise.withResolvers();
+    const blob = new Blob([bytes], { type: 'image/png' });
+    blob.arrayBuffer = () => read.promise;
+    routes['/chats/A/assets/'+assetId] = routes['/chats/A/assets/'+previewId] = () =>
+      Object.assign(new Response(), { blob: async () => blob });
     let reads = 0;
     routes['/chats/A/files'] = () => {
       if (++reads < 3) throw Error('read unavailable');
@@ -596,17 +602,12 @@ flowTest('pending assets cannot be inserted, confirmed output is only located, a
     const lookup = host.findLast(m => m.type === 'place-image');
     check(lookup.action === 'lookup', 'published image automatically inserted');
     native({type:'placement-result',requestId:lookup.requestId,existing:false});
-    const readBytes = Blob.prototype.arrayBuffer;
-    Blob.prototype.arrayBuffer = async function() {
-      await tick(120);
-      return readBytes.call(this);
-    };
     const placing = nextPlacement();
     await click('.vd-img-canvas-btn');
     check($('.vd-img-canvas-btn').disabled, 'placement allowed repeated clicks while reading');
+    read.resolve(bytes.buffer);
     const place = await placing;
-    Blob.prototype.arrayBuffer = readBytes;
-    check(place.bytes?.length === bytes.size && place.assetId === previewId, 'manual placement failed');
+    check(place.bytes?.length === bytes.length && place.assetId === previewId, 'manual placement failed');
     native({type:'placement-result',requestId:place.requestId,existing:false});
     await tick(60);
     check($('.vd-img-canvas-btn').innerText.includes('定位图层') && $('.vd-img-canvas-btn').classList.contains('is-canvas'), 'placed action missing');
