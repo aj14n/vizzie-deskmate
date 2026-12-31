@@ -34,7 +34,7 @@ async function codexFixture(t, script, options) {
 test('both agents reconnect after the last panel closes and idle resources are released', async t => {
   const idle = 60_000;
   const bridge = await codexFixture(t, '', { identity:'1234', retryStartup:false, acpIdleMs:idle });
-  const capabilities = async () => (await bridge.request('/capabilities')).json();
+  const capabilities = () => bridge.request.json('/capabilities');
   const initial = await capabilities();
   assert.ok(initial.connected && initial.codex.connected);
   const endpoint = { ...bridge, codexScope:initial.codex.accountScope };
@@ -60,12 +60,12 @@ test('both agents reconnect after the last panel closes and idle resources are r
 async function codexChat(t, script, options = {}) {
   const bridge = await codexFixture(t, script, options);
   const { root, request } = bridge;
-  const caps = await (await request('/capabilities')).json();
+  const caps = await request.json('/capabilities');
   assert.equal(caps.agent, 'codex');
   const endpoint = { ...bridge, codexScope:caps.accountScope };
   const first = await panelSocket(t, endpoint);
   assert.equal(first.messages[0].type, 'ready');
-  const { id } = await (await request('/chats', { agent:'codex', accountScope:caps.accountScope })).json();
+  const { id } = await request.json('/chats', { agent:'codex', accountScope:caps.accountScope });
   const input = { ...body(), agent:'codex', model:'native' };
   return { endpoint, first, id, input, request, server:path.join(root, 'codex', 'server') };
 }
@@ -85,7 +85,7 @@ test('Codex without a Doubao login recovers a lost turn/start acknowledgement wi
     }
   `);
   const closed = once(first.socket, 'close');
-  assert.equal((await request('/chats/' + id + '/turn', input)).status, 202);
+  await request.expect(202, '/chats/' + id + '/turn', input);
   await closed;
 
   const sessions = { [id]:blankSession() };
@@ -95,16 +95,16 @@ test('Codex without a Doubao login recovers a lost turn/start acknowledgement wi
   for (const { event, summary } of first.messages.filter(m => m.type === 'event'))
     rememberEvents(sessions, history, id, [event], summary);
   assert.equal(session.state, 'running');
-  assert.equal((await request('/capabilities')).status, 200);
+  await request.expect(200, '/capabilities');
   const next = await panelSocket(t, endpoint);
   assert.equal(next.messages[0].chats[0].id, id);
-  const read = await (await request('/chats/' + id + '?requestId=' + input.requestId)).json();
+  const read = await request.json('/chats/' + id + '?requestId=' + input.requestId);
   rememberEvents(sessions, history, id, read.events, read);
   assert.equal(session.state, 'done');
   assert.equal(isActiveTaskState(session.state), false);
   assert.equal(session.draft.delivery, undefined);
   assert.deepEqual(sessionReplies(session).map(reply => reply.body[0].text), ['已完成']);
-  assert.equal((await request('/chats/' + id + '/turn', input)).status, 200);
+  await request.expect(200, '/chats/' + id + '/turn', input);
   const starts = await fs.readFile(path.join(server, 'starts'), 'utf8');
   assert.equal(starts.trim().split('\n').length, 1);
   assert.equal(JSON.parse(starts).threadId, 'original');
@@ -125,9 +125,9 @@ test('Codex keeps models available through a skill timeout and scopes terminal c
     if (method === 'thread/backgroundTerminals/terminate') return; // No acknowledgement.
   `, { cancelGraceMs:100 });
   const route = '/chats/' + id;
-  assert.equal((await request(route + '/turn', input)).status, 202);
+  await request.expect(202, route + '/turn', input);
   await until(() => first.messages.some(m => m.event?.data?.id === 'current'));
-  assert.equal((await request(route + '/cancel', { requestId:input.requestId })).status, 202);
+  await request.expect(202, route + '/cancel', { requestId:input.requestId });
   await until(() => first.messages.some(m => m.event?.kind === 'finished' && m.event.data.state === 'cancelled'));
   assert.equal(first.socket.readyState, first.socket.OPEN);
 

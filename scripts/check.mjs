@@ -5,7 +5,7 @@ const suites = {
   panel: ['doubao-panel', 'doubao-panel-flows', 'doubao-ui-race', 'doubao-connection',
     'doubao-onboarding', 'doubao-reply', 'doubao-session', 'doubao-image-preview',
     'panel-design', 'v7-catalog', 'v7-motion'],
-  connector: ['doubao-server', 'doubao-acp', 'doubao-history', 'doubao-login', 'doubao-store',
+  connector: ['doubao-server', 'doubao-server-history', 'doubao-acp', 'doubao-history', 'doubao-login', 'doubao-store',
     'doubao-discovery', 'doubao-assets', 'doubao-mcp-stdio', 'doubao-connection'],
   canvas: ['doubao-canvas', 'doubao-delivery', 'doubao-export', 'doubao-assets', 'doubao-mcp-stdio'],
   codex: ['codex', 'doubao-session', 'doubao-connection'],

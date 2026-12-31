@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
-import os from 'node:os';
+import { scratch } from './scratch.js';
 import path from 'node:path';
 import { randomUUID, createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
@@ -15,7 +15,7 @@ import net from 'node:net';
 import { WebSocket } from 'ws';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { discoverAccountSkills, skillAccountScope } from '../bridge/doubao-discovery.js';
-import { validateTurn } from '../bridge/doubao-server.js';
+import { validateTurn } from '../bridge/doubao-turn-input.js';
 import { canvasInstructions } from '../bridge/doubao-mcp.js';
 import { createCanvasBroker } from '../bridge/doubao-canvas-broker.js';
 import { CANVAS_PROTOCOL, EXPORT_CHUNK_BYTES } from '../bridge/doubao-operation-contract.js';
@@ -28,11 +28,13 @@ import { DoubaoACP } from '../bridge/doubao-acp.js';
 import { connectorUpdater } from '../bridge/doubao-connector-update.js';
 import { acquireMaintenance, inspectInstallation } from '../scripts/doubao-service.js';
 import { claimSetup, createSetup } from '../src/doubao-onboarding.js';
-import { models, selection, body, FakeACP, fixture, createChat, toolEvent, nativeOperation, nativeClient, until, panelSocket, canvasPeer, toolValue } from './doubao-server-fixture.js';
+import {
+  models, selection, body, FakeACP, fixture, createChat, chatFixture, runningTurn, waitForState, cancelTurn,
+  startedRegistration, historyText, emitNative, toolEvent, nativeOperation, nativeClient, until, panelSocket, canvasPeer, toolValue,
+} from './doubao-server-fixture.js';
 
 test('the service starts through a directory alias and checks its own pairing data', async t => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-alias-'));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const root = scratch(t, 'vd-alias-');
   const alias = path.join(root, 'alias');
   await fs.symlink(fileURLToPath(new URL('../bridge/', import.meta.url)), alias, 'junction');
   await fs.writeFile(path.join(root, 'pairing-token'), 'invalid');
@@ -43,26 +45,6 @@ test('the service starts through a directory alias and checks its own pairing da
 
 const exec = promisify(execFile);
 const startupError = () => Object.assign(Error('Internal error: MCP server startup failed.'), { code: -32603 });
-
-async function chatFixture(t, options) {
-  const bridge = await fixture(t, options);
-  const { id } = await createChat(bridge.request);
-  const route = '/chats/' + id, chat = bridge.b.store.get(id);
-  async function submit(input = body(), current = chat) {
-    const count = bridge.fake.prompts.length;
-    assert.equal((await bridge.request('/chats/' + current.id + '/turn', input)).status, 202);
-    await until(() => bridge.fake.prompts.length === count + 1);
-    return bridge.fake.prompts[count];
-  }
-  return { ...bridge, id, route, chat, submit };
-}
-
-async function runningTurn(t, options, input = body()) {
-  const bridge = await chatFixture(t, options);
-  const prompt = await bridge.submit(input);
-  const decide = (id, optionId = 'allow_once') => bridge.request(bridge.route + '/permission', { id, optionId });
-  return { ...bridge, input, prompt, decide };
-}
 
 async function canvasTurn(t, { receiptLookup, ...options } = {}, input) {
   const bridge = await runningTurn(t, options, input);
@@ -85,7 +67,6 @@ function promptResources(prompt) {
 }
 function turnConfig(bridge,chatId,requestId){return mcpConfigFile(path.join(bridge.store.root,'mcp'),chatId,requestId);}
 const warmRegistration = fake => fake.registrations.findLast(r=>r.method==='load' && r.connectionId);
-const startedRegistration = chat => chat.events.findLast(e=>e.kind==='started').data.mcpRegistration;
 async function nativeWire(t, registration) {
   const transport=new StdioClientTransport({...registration,stderr:'pipe'});
   const messages=[];
@@ -114,18 +95,31 @@ async function nativeWire(t, registration) {
   };
 }
 
-test('bridge authenticates and rejects untrusted origins and host headers',async t=>{const {request,url}=await fixture(t);assert.equal((await fetch(url+'/chats')).status,401);assert.equal((await request('/chats',undefined,{Origin:'https://untrusted.test'})).status,403);const hostStatus=await new Promise((resolve,reject)=>{http.get(url+'/chats',{headers:{Host:'untrusted.test'}},res=>{res.resume();resolve(res.statusCode);}).on('error',reject);});assert.equal(hostStatus,403);assert.equal((await request('/chats')).status,200);});
+test('bridge authenticates and rejects untrusted origins and host headers', async t => {
+  const { request, url } = await fixture(t);
+  assert.equal((await fetch(url + '/chats')).status, 401);
+  await request.expect(403, '/chats', undefined, { Origin: 'https://untrusted.test' });
+  const hostStatus = await new Promise((resolve, reject) => {
+    http.get(url + '/chats', { headers: { Host: 'untrusted.test' } }, res => {
+      res.resume();
+      resolve(res.statusCode);
+    }).on('error', reject);
+  });
+  assert.equal(hostStatus, 403);
+  await request.expect(200, '/chats');
+});
 
 test('two chats submit independently; duplicate requests do not replay; cancel is scoped',async t=>{
   const {b,fake,request}=await fixture(t);const a=await createChat(request),c=await createChat(request);const input=body();
-  assert.equal((await request(`/chats/${a.id}/turn`,input)).status,202);assert.equal((await request(`/chats/${a.id}/turn`,input)).status,200);
-  assert.equal((await request(`/chats/${a.id}/turn`,{...input,prompt:'changed'})).status,409);
-  assert.equal((await request(`/chats/${c.id}/turn`,body())).status,202);await until(()=>fake.prompts.length===2);
+  await request.expect(202, `/chats/${a.id}/turn`,input);
+  await request.expect(200, `/chats/${a.id}/turn`,input);
+  await request.expect(409, `/chats/${a.id}/turn`,{...input,prompt:'changed'});
+  await request.expect(202, `/chats/${c.id}/turn`,body());
+  await until(()=>fake.prompts.length===2);
   const first=b.store.get(a.id),second=b.store.get(c.id);
   assert.notEqual(first.sessionId,second.sessionId);
   assert.notEqual(first.cwd,second.cwd);
-  await request(`/chats/${a.id}/cancel`,{requestId:input.requestId});
-  await until(()=>first.state==='cancelled');
+  await cancelTurn(request, first, input.requestId);
   assert.equal(second.state,'running');
   await fake.finish(second);
   assert.equal(fake.prompts.length,2);assert.equal(fake.prompts[0].text,input.prompt);assert.deepEqual(promptResources(fake.prompts[0]), []);
@@ -136,7 +130,7 @@ test('a delayed stop cannot cancel a newer turn and an old panel cannot guess it
   const chat=f.b.store.create(),route='/chats/'+chat.id;
   const first=body(),second=body();
   await f.request(route+'/turn',first);
-  await until(()=>chat.state==='running');
+  await waitForState(chat, 'running');
   const token=await fs.readFile(path.join(f.root,'pairing-token'),'utf8');
   const payload=JSON.stringify({requestId:first.requestId});
   const delayed=http.request(f.url+route+'/cancel',{method:'POST',headers:{
@@ -147,18 +141,18 @@ test('a delayed stop cannot cancel a newer turn and an old panel cannot guess it
   await incoming;
   await f.fake.finish(chat);
   await f.request(route+'/turn',second);
-  await until(()=>chat.state==='running');
+  await waitForState(chat, 'running');
   delayed.end('}');
   const [rejected]=await response;
   rejected.resume();
   assert.equal(rejected.statusCode,409);
-  for(const input of [{},{requestId:randomUUID()}])assert.equal((await f.request(route+'/cancel',input)).status,409);
-  assert.equal((await(await f.request(route+'/turn',first)).json()).state,'done');
-  assert.equal((await(await f.request(route+'/turn',second)).json()).state,'running');
+  for(const input of [{},{requestId:randomUUID()}])await f.request.expect(409, route+'/cancel',input);
+  assert.equal((await f.request.json(route+'/turn',first)).state,'done');
+  assert.equal((await f.request.json(route+'/turn',second)).state,'running');
   assert.equal(chat.requests[second.requestId].state,'running');
   assert.equal(f.fake.prompts.length,2);
-  assert.equal((await f.request(route+'/cancel',{requestId:second.requestId})).status,202);
-  await until(()=>chat.state==='cancelled');
+  await f.request.expect(202, route+'/cancel',{requestId:second.requestId});
+  await waitForState(chat, 'cancelled');
 });
 
 test('only active turn progress refreshes the idle deadline, which pauses while the user must respond', async t => {
@@ -189,23 +183,23 @@ test('only active turn progress refreshes the idle deadline, which pauses while 
   assert.equal(question.kind, 'question');
   t.mock.timers.tick(idle * 2);
   assert.equal(chat.state, 'waiting_input');
-  assert.equal((await request(route + '/answer', { id: question.data.id, action: 'decline' })).status, 200);
+  await request.expect(200, route + '/answer', { id: question.data.id, action: 'decline' });
   t.mock.timers.tick(idle * 2);
   assert.equal(chat.state, 'waiting_permission');
-  assert.equal((await request(route + '/permission', { id: permission.data.id, optionId: 'allow_once' })).status, 200);
+  await request.expect(200, route + '/permission', { id: permission.data.id, optionId: 'allow_once' });
   assert.equal(chat.events.find(e => e.kind === 'permission_resolved').data.optionId, 'allow_once');
   t.mock.timers.tick(idle * 0.75);
   progress('different-session', 'agent_message_chunk');
   progress(sessionId, 'available_commands_update');
   t.mock.timers.tick(idle * 0.75);
   t.mock.timers.reset();
-  await until(() => chat.state === 'failed');
+  await waitForState(chat, 'failed');
   const reply = doubaoReplies(chat.events,chat.state).at(-1);
   assert.equal(reply.status,'timeout');
   assert.deepEqual(reply.notices,[]);
   assert.doesNotMatch(chat.events.at(-1).data.error,/已停止/);
   assert.ok(process.closed);
-  assert.equal((await request(route + '/turn', input)).status, 200);
+  await request.expect(200, route + '/turn', input);
   assert.equal(fake.prompts.length, 1);
 });
 
@@ -214,8 +208,8 @@ test('repeated unacknowledged cancellations stop the task once without blocking 
   let cancels = 0;
   const first = fake.prompts[0].process;
   first.cancel = () => { cancels++; };
-  for (let i = 0; i < 2; i++) assert.equal((await request(route + '/cancel', {requestId:chat.requestId})).status, 202);
-  await until(() => chat.state === 'interrupted');
+  for (let i = 0; i < 2; i++) await request.expect(202, route + '/cancel', {requestId:chat.requestId});
+  await waitForState(chat, 'interrupted');
   assert.equal(cancels, 1);
   assert.match(chat.events.at(-1).data.error, /未确认停止/);
   assert.ok(first.closed);
@@ -231,9 +225,9 @@ test('a native disconnect interrupts an unresolved prompt and rejects late resul
   await request(route + '/turn', input);
   await until(() => !!finish);
   fake.prompts[0].process.emit('disconnect', Error('Agent disconnected'));
-  await until(() => chat.state === 'interrupted');
+  await waitForState(chat, 'interrupted');
   finish({ stopReason: 'end_turn' });
-  assert.equal((await request(route + '/turn', input)).status, 200);
+  await request.expect(200, route + '/turn', input);
   assert.equal(chat.state, 'interrupted');
   assert.equal(fake.prompts.length, 1);
   assert.equal(chat.events.filter(e => e.kind === 'finished').length, 1);
@@ -245,7 +239,7 @@ test('only an explicit native completion is reported as done', async t => {
   for (const stopReason of ['max_tokens', 'max_turn_requests', 'refusal', undefined]) {
     fake.onPrompt = async () => stopReason && { stopReason };
     await request(route + '/turn', body());
-    await until(() => chat.state === 'failed');
+    await waitForState(chat, 'failed');
     assert.equal(chat.events.at(-1).data.stopReason, stopReason);
     assert.ok(chat.events.at(-1).data.error);
   }
@@ -264,9 +258,9 @@ test('a restart after acceptance but before dispatch preserves one definite fail
   first.b.store.save(beforeDispatch);
   for(let i=0;i<2;i++){
     const next=await fixture(t,{root:first.root});
-    const failed=await(await next.request(route+'/turn',input)).json();
+    const failed=await next.request.json(route+'/turn',input);
     assert.equal(failed.state,'failed');
-    const history=await(await next.request(route+'/events')).json();
+    const history=await next.request.json(route+'/events');
     assert.deepEqual(history.events.map(e=>e.kind),['user','finished']);
     assert.equal(history.events[1].data.state,'failed');
     assert.equal(history.events[1].requestId,input.requestId);
@@ -288,8 +282,7 @@ test('concurrent authenticated reconnects share discovery recovery without repla
   await request(route + '/turn', body());
   await until(() => !!release);
   const reconnect = request('/capabilities');
-  await request(route + '/cancel', {requestId:chat.requestId});
-  await until(() => chat.state === 'cancelled');
+  await cancelTurn(request, chat);
   release();
   assert.equal((await (await reconnect).json()).connected, true);
   assert.notEqual(b.client, first);
@@ -310,13 +303,13 @@ test('an outdated ACP after reconnect offers repair until a compatible session s
   const {b, request, fake} = await fixture(t);
   b.client.emit('disconnect');
   fake.onRegister = () => { throw Object.assign(Error('outdated'), {issue:'doubao_upgrade'}); };
-  assert.equal((await (await request('/capabilities')).json()).issue, 'doubao_upgrade');
-  const repair = await (await request('/connector-update')).json();
+  assert.equal((await request.json('/capabilities')).issue, 'doubao_upgrade');
+  const repair = await request.json('/connector-update');
   assert.equal(repair.startupIssue, 'doubao_upgrade');
   assert.equal(repair.required,true);
   fake.onRegister = undefined;
-  assert.equal((await (await request('/refresh', {})).json()).connected, true);
-  assert.equal((await (await request('/connector-update')).json()).startupIssue, undefined);
+  assert.equal((await request.json('/refresh', {})).connected, true);
+  assert.equal((await request.json('/connector-update')).startupIssue, undefined);
 });
 
 test('a failed discovery candidate backs off until a manual refresh recovers the bridge', async t => {
@@ -324,15 +317,15 @@ test('a failed discovery candidate backs off until a manual refresh recovers the
   const previous = b.client;
   previous.emit('disconnect', Error('Discovery failed'));
   fake.onRegister = ({ process }) => process.emit('disconnect', Error('candidate exited before initialization'));
-  assert.equal((await request('/capabilities')).status, 400);
-  assert.equal((await (await request('/capabilities')).json()).connected, false);
+  await request.expect(400, '/capabilities');
+  assert.equal((await request.json('/capabilities')).connected, false);
   assert.equal((await (await fetch(url + '/health')).json()).connected, false);
   assert.equal(fake.registrations.length, 2);
   assert.ok(previous.closed);
   assert.equal(b.client, undefined);
   assert.ok(fake.registrations.at(-1).process.closed);
   fake.onRegister = undefined;
-  assert.equal((await (await request('/refresh', {})).json()).connected, true);
+  assert.equal((await request.json('/refresh', {})).connected, true);
   assert.notEqual(b.client, previous);
 });
 
@@ -417,10 +410,10 @@ for (const outcome of ['ready', 'failed']) test('cancelling during native regist
   fake.onRegister = () => registration.promise;
   await request(route + '/turn', input);
   await until(() => fake.registrations.length === 2);
-  assert.equal((await request(route + '/cancel', { requestId: input.requestId })).status, 202);
+  await request.expect(202, route + '/cancel', { requestId: input.requestId });
   if (outcome === 'ready') registration.resolve();
   else registration.reject(startupError());
-  await until(() => chat.state === 'cancelled');
+  await waitForState(chat, 'cancelled');
   assert.deepEqual(fake.registrations.map(r => r.mcpServers.length), [0, 1]);
   assert.equal(fake.prompts.length, 0);
   await assert.rejects(fs.access(turnConfig(b, chat.id, input.requestId)), { code: 'ENOENT' });
@@ -430,7 +423,7 @@ test('an unprompted registration does not strand the first message on an empty n
   const {fake,chat,root,request,route,close} = await chatFixture(t);
   fake.onRegister = () => false;
   await request(route + '/turn', body());
-  await until(() => chat.state === 'failed');
+  await waitForState(chat, 'failed');
   assert.equal(chat.events.at(-1).data.mcpRegistration.reason, 'readiness-unknown');
   assert.equal(chat.sessionId, undefined);
   assert.equal(fake.prompts.length, 0);
@@ -462,7 +455,7 @@ test('failed native registration never opens a second transport or sends a promp
     const session = chat.sessionId, input = body();
     fake.onRegister = handler;
     await request(route + '/turn', input);
-    await until(() => chat.state === 'failed');
+    await waitForState(chat, 'failed');
     assert.equal(chat.sessionId, session);
     assert.equal(fake.prompts.length, 0);
     assert.deepEqual(fake.registrations.map(r => r.mcpServers.length), [0, 1]);
@@ -478,7 +471,7 @@ test('a post-prompt startup error never retries the message', async t => {
   fake.onPrompt = async () => { throw startupError(); };
   const input = body();
   await request(route + '/turn', input);
-  await until(() => chat.state === 'failed');
+  await waitForState(chat, 'failed');
   assert.equal(fake.prompts.length, 1);
   assert.deepEqual(fake.registrations.map(r => r.mcpServers.length), [0, 1]);
   assert.equal(startedRegistration(chat).transport, 'native');
@@ -489,8 +482,11 @@ test('cancel invalidates only the matching request permission before an old allo
   const { request, fake, chat } = await runningTurn(t);
   const sessionId=chat.sessionId;fake.emit('request',{id:99,method:'session/request_permission',params:{sessionId,toolCall:{title:'Bash'},options:[{optionId:'allow_once'}]}});
   const permission=chat.events.find(e=>e.kind==='permission').data;
-  await request(`/chats/${chat.id}/cancel`,{requestId:chat.requestId});assert.equal((await request(`/chats/${chat.id}/permission`,{id:permission.id,optionId:'allow_once'})).status,409);
-  assert.deepEqual(fake.responses.find(r=>r.id===99).result,{outcome:{outcome:'cancelled'}});await until(()=>chat.state==='cancelled');assert.equal(chat.events.find(e=>e.kind==='permission_resolved').data.outcome,'cancelled');
+  await request(`/chats/${chat.id}/cancel`,{requestId:chat.requestId});
+  await request.expect(409, `/chats/${chat.id}/permission`,{id:permission.id,optionId:'allow_once'});
+  assert.deepEqual(fake.responses.find(r=>r.id===99).result,{outcome:{outcome:'cancelled'}});
+  await waitForState(chat, 'cancelled');
+  assert.equal(chat.events.find(e=>e.kind==='permission_resolved').data.outcome,'cancelled');
 });
 
 test('question answers resume the original prompt and terminated cards reject late clicks', async t => {
@@ -531,7 +527,7 @@ test('question answers resume the original prompt and terminated cards reject la
   });
   assert.deepEqual(second.events.find(event => event.kind === 'question_resolved').data.answers, ['青蓝午后']);
   await fake.finish(second);
-  await until(() => first.state === 'cancelled');
+  await waitForState(first, 'cancelled');
   assert.equal(fake.prompts.length, 2);
 });
 
@@ -550,8 +546,7 @@ test('native scope, permissions and replay stay bound to their original process 
   const config=JSON.parse(await fs.readFile(configFile,'utf8'));
   assert.equal(fake.prompts[0].text,first.prompt);
   assert.deepEqual(promptResources(fake.prompts[0]), []);
-  await request(route+'/cancel',{requestId:first.requestId});
-  await until(()=>chat.state==='cancelled');
+  await cancelTurn(request, chat, first.requestId);
 
   const next={...body(),prompt:'把这个标题改成春日上新',selection:{...selection,pageId:'2:3',nodes:[{id:'next-title',name:'新标题',text:'next text'}]}};
   await submit(next);
@@ -566,7 +561,7 @@ test('native scope, permissions and replay stay bound to their original process 
   assert.equal((await canvasContext(firstClient, {requestId:next.requestId})).isError,true);
   await assert.rejects(fs.readFile(configFile),{code:'ENOENT'});
   assert.equal((await fetch(config.url,{method:'POST',headers:{Authorization:'Bearer '+config.token,'X-Vizzie-Request-Id':first.requestId}})).status,401);
-  firstProcess.emit('notification',{method:'session/update',params:{sessionId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'stale turn'}}}});
+  emitNative(firstProcess, sessionId, historyText(undefined, 'stale turn'));
   firstProcess.emit('request',{id:55,method:'session/request_permission',params:{sessionId,toolCall:{},options:[]}});
   assert.equal(fake.responses.find(r=>r.id===55).result.outcome.outcome,'cancelled');
   assert.ok(!chat.events.some(e=>e.data?.content?.text==='stale turn'||e.data?.content?.text==='history must not duplicate'));
@@ -642,12 +637,11 @@ test('a clean cancellation warms only after closure and binds the next selection
   read(warmed.process,'new-read',fileURLToPath(fake.prompts[1].blocks[0].uri));
   await until(()=>fake.responses.some(r=>r.id==='new-read'));
   assert.deepEqual(fake.responses.find(r=>r.id==='new-read').result,{content:'new brief'});
-  oldProcess.emit('notification',{method:'session/update',params:{sessionId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'late old prompt'}}}});
+  emitNative(oldProcess, sessionId, historyText(undefined, 'late old prompt'));
   assert.ok(!chat.events.some(e=>e.data?.content?.text==='late old prompt'));
   assert.ok(!chat.events.some(e=>e.kind==='canvas_started'));
 
-  await request(route+'/cancel',{requestId:next.requestId});
-  await until(()=>chat.state==='cancelled');
+  await cancelTurn(request, chat, next.requestId);
   await assert.rejects(fs.access(warmConfig),{code:'ENOENT'});
   assert.equal((await canvasContext(adapter)).isError,true);
   assert.notEqual(warmRegistration(fake).connectionId,warmed.connectionId);
@@ -675,7 +669,7 @@ test('home prepares tools without history, credentials or user content until the
   assert.equal(chat.sessionId, undefined);
   assert.deepEqual(b.store.list(), []);
   const input = {...body(), permissionMode:'ask_always'};
-  assert.equal((await request('/chats/'+id+'/turn', input)).status, 202);
+  await request.expect(202, '/chats/'+id+'/turn', input);
   await until(() => fake.prompts.length);
   const [sent] = fake.prompts;
   assert.equal(sent.process, slot.process);
@@ -797,15 +791,14 @@ test('a send during tool discovery claims the standby without opening a second c
     try {
       const concurrent = await Promise.all([request(route+'/turn', input), request(route+'/turn', input)]);
       assert.deepEqual(concurrent.map(response => response.status).sort(), [200, 202]);
-      assert.equal((await request(route+'/turn', body())).status, 409);
+      await request.expect(409, route+'/turn', body());
       const adapter = await nativeClient(t, fake, id);
       assert.equal((await canvasContext(adapter)).isError, true);
       assert.equal(chat.state, 'connecting');
       assert.equal(fake.prompts.length, 1);
       assert.equal(fake.registrations.length, 3);
       if (ending === 'cancel') {
-        await request(route+'/cancel', {requestId:input.requestId});
-        await until(() => chat.state === 'cancelled');
+        await cancelTurn(request, chat, input.requestId);
         assert.equal(fake.prompts.length, 1);
         assert.equal(fake.registrations.length, 3);
         assert.equal(chat.events.some(e => e.kind==='started' && e.requestId===input.requestId), false);
@@ -852,7 +845,7 @@ test('failed warm configuration and cold startup cannot dispatch another prompt'
   };
   fake.onRegister=({mcpServers})=>{if(mcpServers.length)throw startupError();};
   await request(route+'/turn',body());
-  await until(()=>chat.state==='failed');
+  await waitForState(chat, 'failed');
   assert.equal(attempted, warmed.process);
   assert.equal(warmed.process.closed,true);
   assert.equal(fake.prompts.length,1);
@@ -876,8 +869,7 @@ test('cancelling while configuring a claimed standby sends no prompt and does no
   const input=body();
   await request(route+'/turn',input);
   await until(()=>configuring);
-  await request(route+'/cancel',{requestId:input.requestId});
-  await until(()=>chat.state==='cancelled');
+  await cancelTurn(request, chat, input.requestId);
   assert.equal(fake.prompts.length,1);
   assert.equal(fake.registrations.length,3);
   assert.equal(chat.events.filter(e=>e.requestId===input.requestId&&e.kind==='started').length,0);
@@ -996,7 +988,7 @@ test('native turns send only the user text and opted-in attachments, with frozen
   assert.ok(fake.responses.find(r=>r.id===23).error);
   await request(route+'/cancel',{requestId:input.requestId});
   acp.consume(Buffer.from(JSON.stringify({id:sent[0].id,result:{stopReason:'cancelled'}})+'\n'));
-  await until(()=>chat.state==='cancelled');
+  await waitForState(chat, 'cancelled');
   assert.equal(sent.length,1);
   read(24,briefPath);
   assert.ok(fake.responses.find(r=>r.id===24).error);
@@ -1040,7 +1032,7 @@ test('restored chats sharing the legacy workspace isolate identical request IDs 
   assert.equal(resultB.pageId, 'second-page');
   const asset = await request(`/chats/${first.id}/assets/${attachment.id}`);
   assert.deepEqual(Buffer.from(await asset.arrayBuffer()), original);
-  assert.equal((await request(`/chats/${second.id}/assets/${attachment.id}`)).status, 400);
+  await request.expect(400, `/chats/${second.id}/assets/${attachment.id}`);
   assert.equal(first.assets[attachment.id].path, attachment.path);
 
   const [fileA, fileB] = [turnConfig(b, first.id, requestId), turnConfig(b, second.id, requestId)];
@@ -1052,8 +1044,7 @@ test('restored chats sharing the legacy workspace isolate identical request IDs 
   assert.match((await canvasContext(clientA)).content[0].text, /不匹配/);
   await fs.writeFile(fileA, configA);
 
-  await request(`/chats/${first.id}/cancel`, {requestId:first.requestId});
-  await until(() => first.state === 'cancelled');
+  await cancelTurn(request, first);
   await assert.rejects(fs.access(fileA), { code: 'ENOENT' });
   assert.equal(toolValue(await canvasContext(clientB)).pageId, 'second-page');
   assert.equal((await canvasContext(clientA)).isError, true);
@@ -1068,24 +1059,26 @@ test('maintenance refuses active native work and atomically rejects new turns un
   const root=path.resolve(b.store.root,'../..'),port=b.server.address().port;
   await assert.rejects(acquireMaintenance({data:root,port}),{issue:'active_tasks'});assert.equal(chat.state,'running');
   await fake.finish(chat);
-  const release=await acquireMaintenance({data:root,port});assert.equal((await request(`/chats/${chat.id}/turn`,body())).status,503);await release();assert.equal((await request(`/chats/${chat.id}/turn`,body())).status,202);
+  const release=await acquireMaintenance({data:root,port});
+  await request.expect(503, `/chats/${chat.id}/turn`,body());
+  await release();
+  await request.expect(202, `/chats/${chat.id}/turn`,body());
 });
 
 test('an occupied but unhealthy port is not permission to stop a service',async t=>{
   const server=http.createServer((req,res)=>{res.end('not health json');});await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>new Promise(r=>server.close(r)));
-  const data = await fs.mkdtemp(path.join(os.tmpdir(),'vd-occupied-'));
-  t.after(()=>fs.rm(data,{recursive:true,force:true}));
+  const data = scratch(t, 'vd-occupied-');
   await assert.rejects(inspectInstallation(data,{port:server.address().port,data,
     label:'com.vizzie.deskmate.doubao',binary:process.execPath,release:data}),{issue:'repair'});
 });
 
 test('a maintenance lease cannot be stolen or released by another owner or bridge instance',async t=>{
-  const {request}=await fixture(t);const owner=randomUUID(),other=randomUUID();const first=await(await request('/maintenance',{owner})).json();
-  assert.equal((await request('/maintenance',{owner:other})).status,409);
-  assert.equal((await request('/maintenance',{active:false,owner:other,instanceId:first.instanceId})).status,409);
-  assert.equal((await request('/maintenance',{active:false,owner,instanceId:randomUUID()})).status,409);
-  assert.equal((await request('/maintenance',{active:false,owner,instanceId:first.instanceId})).status,200);
-  assert.equal((await request('/maintenance',{owner:other})).status,200);
+  const {request}=await fixture(t);const owner=randomUUID(),other=randomUUID();const first=await request.json('/maintenance',{owner});
+  await request.expect(409, '/maintenance',{owner:other});
+  await request.expect(409, '/maintenance',{active:false,owner:other,instanceId:first.instanceId});
+  await request.expect(409, '/maintenance',{active:false,owner,instanceId:randomUUID()});
+  await request.expect(200, '/maintenance',{active:false,owner,instanceId:first.instanceId});
+  await request.expect(200, '/maintenance',{owner:other});
 });
 
 test('native MCP canvas calls keep target and replay safeguards and revoke on completion',async t=>{
@@ -1221,8 +1214,7 @@ test('mixed canvas batches replay full reads only in the live turn and retain in
     {op:'export_image_fill',nodeId:'1:4',fillIndex:0},
   ]};
   const first = canvasOperations(client, args);
-  await until(()=>peer.calls().length===1);
-  const [{operationKey,digest,callId,binding}]=peer.calls();
+  const [{operationKey,digest,callId,binding}] = await peer.waitForCalls(1);
   const {fileKey,pageId,requestId}=binding;
   const text='Private inspection'.repeat(300);
   const card={id:'1:3',name:'Card',width:320,height:100,x:10,y:20};
@@ -1268,7 +1260,7 @@ test('reconnection checks unresolved writes only on the original target, without
   const readArgs={callId:randomUUID(),description:'Lost read',operations:[{op:'inspect',nodeId:'page'}]};
   const write = canvasOperations(client, writeArgs);
   const read = canvasOperations(client, readArgs);
-  await until(()=>original.calls().length===2);
+  await original.waitForCalls(2);
   const batch=original.calls().find(message=>message.callId===writeArgs.callId);
   const bystander=await canvasPeer(t,bridge,selection);
   assert.equal(bystander.lookups().length,0,'live writes must not be queried');
@@ -1337,8 +1329,7 @@ for(const inFlight of [false,true])test(`late canvas success requests one fresh 
   const { b, id, input, chat, fake, client, peer: original } = bridge;
   const args={callId:randomUUID(),description:'Late write',operations:[{op:'create',type:'FRAME',deliverable:true}]};
   const write = canvasOperations(client, args);
-  await until(()=>original.calls().length===1);
-  const {operationKey,callId,digest}=original.calls()[0];
+  const [{ operationKey, callId, digest }] = await original.waitForCalls(1);
   const receipt=chat.toolReceipts[operationKey];
   const result={fileKey:selection.fileKey,pageId:selection.pageId,deliverables:[{fileKey:selection.fileKey,nodeId:'1:23',name:'From storage'}]};
   const late={type:'canvas_result',operationKey,callId,digest,chatId:id,requestId:input.requestId,result:{...result,deliverables:[]}};
@@ -1408,8 +1399,7 @@ for(const inFlight of [false,true])test(`late canvas success requests one fresh 
 });
 
 test('restart recovers only journaled pending writes and rejects incomplete or stale receipt proofs',async t=>{
-  const root=await fs.mkdtemp(path.join(os.tmpdir(),'vd-receipts-'));
-  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const root = scratch(t, 'vd-receipts-');
   const store=new DoubaoStore(path.join(root,'chats'),'1234');
   const older=randomUUID(),latest=randomUUID();
   const chat=store.create();
@@ -1463,7 +1453,7 @@ test('restart recovers only journaled pending writes and rejects incomplete or s
   await peer.target(selection);
   await answerVisit((lookup,result)=>lookup.callId===unavailable?{state:'done',result:{...result,pageId:'9:0'}}:{state:'done',result});
   assert.equal(peer.lookups().length,4);
-  const events=await(await restart.request(`/chats/${chat.id}/events`)).json();
+  const events=await restart.request.json(`/chats/${chat.id}/events`);
   const done=events.events.filter(e=>e.kind==='canvas_finished');
   assert.equal(done.length,1);
   assert.deepEqual([done[0].requestId,done[0].data.callId,done[0].data.state],[older,recover,'done']);
@@ -1544,8 +1534,7 @@ test('HTTP and stdio share the canvas catalog, with distinct receipt ownership a
   await peer.target({...selection, pagedReads:1});
   assert.equal(toolValue(await canvasContext(native)).pagedReads, true);
   const read = call([{op:'find',offset:200}]);
-  await until(() => peer.calls().length === 1);
-  const [message] = peer.calls();
+  const [message] = await peer.waitForCalls(1);
   assert.equal(message.operations[0].offset, 200);
   peer.reply(message, [{total:200,next:null,nodes:[]}]);
   assert.deepEqual(toolValue(await read).results, [{total:200,next:null,nodes:[]}]);
@@ -1633,31 +1622,12 @@ test('canvas batch identities distinguish STDIO delivery, separate tool calls, a
   assert.equal(peer.calls().length,7);
   assert.ok(chat.events.some(event=>event.kind==='canvas_finished'&&event.data.callId===unknownId));
 
-  await request(`/chats/${chat.id}/cancel`,{requestId:input.requestId});
-  await until(()=>chat.state==='cancelled');
+  await cancelTurn(request, chat, input.requestId);
   assert.equal((await wire.call(10,args)).isError,true);
   assert.equal(peer.calls().length,7);
   assert.ok(!chat.events.some(event => event.kind==='mcp'));
   const observed = canvasTimings(b).filter(row=>row.stage==='mcp' && row.tool==='figma_operations');
   assert.ok(observed.length && observed.every(row=>!('arguments' in row) && !('_meta' in row)));
-});
-
-test('a long stream reconnects from a compact snapshot, finishes and continues the same session once', async t => {
-  const { chat, fake, request, route, input, submit } = await runningTurn(t);
-  const original = chat.sessionId;
-  const emit = () => emitNative(fake.prompts[0].process, original, historyText('same', '绿色方块'));
-  const start = chat.seq;
-  for (let i = 0; i < 40001; i++) emit();
-  const replay = await (await request(route + '/events?after=' + (start + 50))).json();
-  assert.ok(replay.reset);
-  assert.equal(replay.seq, start + 40001);
-  assert.deepEqual(replyBodies(replay), [['绿色方块'.repeat(40001)]]);
-  assert.equal((await request(route + '/turn', body())).status, 409);
-  await fake.finish(chat);
-  assert.equal((await request(route + '/turn', input)).status, 200);
-  await submit();
-  assert.equal(fake.prompts[1].id, original);
-  assert.equal(fake.registrations.at(-1).method, 'load');
 });
 
 test('turn validation preserves the page, rejects incomplete selections and marks long text excerpts',()=>{
@@ -1683,18 +1653,18 @@ test('malformed and oversized unpaired websocket frames cannot stop the bridge o
   await sendBadFrame(Buffer.from([0x81,0x00]));
   const oversized=Buffer.alloc(14);oversized[0]=0x81;oversized[1]=0xff;oversized.writeBigUInt64BE(BigInt(13*1024*1024),2);await sendBadFrame(oversized);
   assert.equal((await(await fetch(url+'/health')).json()).connected,true);assert.equal(chat.state,'running');
-  fake.emit('notification',{method:'session/update',params:{sessionId:chat.sessionId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'survived'}}}});await until(()=>messages.some(m=>m.event?.data?.content?.text==='survived'));
-  await request(`/chats/${chat.id}/cancel`,{requestId:chat.requestId});await until(()=>chat.state==='cancelled');
+  emitNative(fake, chat.sessionId, historyText(undefined, 'survived'));
+  await until(()=>messages.some(m=>m.event?.data?.content?.text==='survived'));
+  await cancelTurn(request, chat);
 });
 
 test('native account verification rejects changed accounts and keeps probe diagnostics local', async t => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-account-'));
+  const root = scratch(t, 'vd-account-');
   const accountFile = path.join(root, 'account');
   const checks = path.join(root, 'checks');
   const windows = process.platform === 'win32';
   const binary = path.join(root, windows ? 'doubao.cmd' : 'doubao');
   const launcher = windows ? path.join(root, 'node_modules', '@bytedance', 'doubao-cli', 'scripts', 'run.cjs') : binary;
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
   await fs.mkdir(path.dirname(launcher), { recursive: true });
   await fs.writeFile(launcher, `#!/usr/bin/env node
     if (process.argv[2] !== 'auth' || process.argv[3] !== 'status') process.exit(1);
@@ -1717,7 +1687,7 @@ test('native account verification rejects changed accounts and keeps probe diagn
     return [{ name: 'previous-account-fixture', key: 'enterprise:e2', sourceType: 'enterprise', file:'/fixture/SKILL.md', available: true, verified: true }];
   } });
   const { request, fake } = bridge;
-  assert.equal((await (await request('/capabilities')).json()).skills.length, 1);
+  assert.equal((await request.json('/capabilities')).skills.length, 1);
   const paired = await canvasPeer(t, bridge);
   const late = request('/capabilities');
   await until(() => inspected.length===2);
@@ -1775,16 +1745,16 @@ test('native account verification rejects changed accounts and keeps probe diagn
   // Drop the panel after upload, while the account check still precedes acceptance.
   bridge.b.server.once('request', (req,res) => req.once('end', () => res.destroy()));
   await assert.rejects(request(route+'/turn',body()));
-  assert.equal((await (await request(route)).json()).seq,0,'an abandoned send must not start later');
+  assert.equal((await request.json(route)).seq,0,'an abandoned send must not start later');
   await fs.writeFile(checks,'');
   const input = {...body(),skill:'previous-account-fixture',expectedSkillAccount:skillAccountScope('1234'),expectedSkillKey:'enterprise:e2'};
-  assert.equal((await request(route+'/turn',input)).status,202);
+  await request.expect(202, route+'/turn',input);
   await until(() => peer.messages.some(message => message.type==='account_issue'));
   assert.equal(await fs.readFile(checks,'utf8'),'..','verify at admission and after registration, without a duplicate check');
   assertRedacted(JSON.stringify(peer.messages));
-  assert.equal((await request(route+'/events')).status,409);
+  await request.expect(409, route+'/events');
   await fs.writeFile(accountFile,'1234');
-  assert.equal((await request('/capabilities')).status,200);
+  await request.expect(200, '/capabilities');
   const history = await (await request(route+'/events')).text();
   assertRedacted(history);
   assert.ok(history.includes(safeMessage));
@@ -1807,16 +1777,16 @@ test('new conversations prefer always_allow with native fallback while existing 
     const route = '/chats/' + chat.id;
     const input = body();
     if (selected) input.permissionMode = selected;
-    assert.equal((await request(route + '/turn', input)).status, 202);
+    await request.expect(202, route + '/turn', input);
     await until(() => native.prompts.length === count + 1);
-    const saved = await (await request(route)).json();
+    const saved = await request.json(route);
     assert.equal(saved.permissionMode, expected);
     assert.equal(native.config.get(saved.sessionId)._permissions, expected);
     await native.finish(b.store.get(chat.id));
   }
   const first = await create();
   assert.equal(first.permissionMode, 'always_allow');
-  assert.equal((await (await request('/chats/' + first.id)).json()).permissionMode, 'always_allow');
+  assert.equal((await request.json('/chats/' + first.id)).permissionMode, 'always_allow');
   await turn(first, 'always_allow');
   await turn(first, 'ask_always', 'ask_always');
   await turn(first, 'ask_always');
@@ -1871,9 +1841,7 @@ test('reply file downloads are authorized by completed native text and the chat 
   await handle.close();
 
   const add = (kind, data, requestId) => b.store.event(chat, kind, data, requestId);
-  const reply = (requestId, messageId, text) => add('native', {
-    sessionUpdate: 'agent_message_chunk', content: { type: 'text', text }, messageId,
-  }, requestId);
+  const reply = (requestId, messageId, text) => add('native', historyText(messageId, text), requestId);
   const declare = (requestId, file) => reply(requestId, randomUUID(), path.basename(file) + '\n\nPath: ' + file);
   const first = randomUUID();
   const second = randomUUID();
@@ -1882,7 +1850,7 @@ test('reply file downloads are authorized by completed native text and the chat 
   add('user', { text: 'Report the result' }, first);
   for (const file of [report, otherReport, credential, protectedFile, symlink, path.join(symlinkDir, 'other.md'), oversized, missing]) declare(first, file);
   reply(first, randomUUID(), path.basename(unreferenced));
-  assert.deepEqual(await (await request(route)).json(), {});
+  assert.deepEqual(await request.json(route), {});
   add('finished', { state: 'done' }, first);
 
   add('user', { text: 'Path: ' + unreferenced }, second);
@@ -1891,7 +1859,7 @@ test('reply file downloads are authorized by completed native text and the chat 
   add('finished', { state: 'done' }, second);
 
   assert.equal((await fetch(url + route)).status, 401);
-  const listing = await (await request(route)).json();
+  const listing = await request.json(route);
   assert.deepEqual(Object.keys(listing), [first]);
   const [entry] = listing[first];
   assert.deepEqual(Object.keys(entry).sort(), ['bytes', 'id', 'name', 'reference']);
@@ -1903,14 +1871,14 @@ test('reply file downloads are authorized by completed native text and the chat 
   assert.equal(download.status, 200);
   assert.equal(download.headers.get('content-disposition'), 'attachment');
   assert.equal(await download.text(), 'Canvas review and notes\n');
-  assert.equal((await request(`${route}/${second}/${entry.id}`)).status, 404);
-  assert.equal((await request(`/chats/${peer.id}/files/${first}/${entry.id}`)).status, 404);
-  assert.equal((await request(`${route}?path=${encodeURIComponent(otherReport)}`)).status, 200);
-  assert.equal((await (await request(`${route}?path=${encodeURIComponent(otherReport)}`)).json())[first].length, 1);
+  await request.expect(404, `${route}/${second}/${entry.id}`);
+  await request.expect(404, `/chats/${peer.id}/files/${first}/${entry.id}`);
+  await request.expect(200, `${route}?path=${encodeURIComponent(otherReport)}`);
+  assert.equal((await request.json(`${route}?path=${encodeURIComponent(otherReport)}`))[first].length, 1);
 
   await fs.writeFile(report, 'A newer version is available but the prior id is stale');
-  assert.equal((await request(`${route}/${first}/${entry.id}`)).status, 404);
-  const refreshed = await (await request(route)).json();
+  await request.expect(404, `${route}/${first}/${entry.id}`);
+  const refreshed = await request.json(route);
   assert.notEqual(refreshed[first][0].id, entry.id);
 
   chat.cwd = path.join(b.store.root, 'workspace');
@@ -1921,13 +1889,12 @@ test('reply file downloads are authorized by completed native text and the chat 
   add('user', { text: 'Report from this turn' }, third);
   declare(third, legacyShared);
   add('finished', { state: 'done' }, third);
-  assert.deepEqual(await (await request(route)).json(), {});
+  assert.deepEqual(await request.json(route), {});
 });
 
 test('native downloads survive same-name edits, removal and a restart without crossing turns', async t => {
   const { chat, submit, fake, request, root, close } = await chatFixture(t);
   const route = `/chats/${chat.id}/files`;
-  const readListing = async () => (await request(route)).json();
 
   async function deliver(content) {
     const input = body();
@@ -1935,48 +1902,44 @@ test('native downloads survive same-name edits, removal and a restart without cr
     assert.equal(chat.state, 'running');
     const file = path.join(chat.cwd, 'report.csv');
     await fs.writeFile(file, content);
-    fake.emit('notification', { method: 'session/update', params: {
-      sessionId: chat.sessionId, update: {
-        sessionUpdate: 'agent_message_chunk', messageId: randomUUID(), content: { type: 'text', text: 'report.csv\n\nPath: ' + file },
-      },
-    } });
+    emitNative(fake, chat.sessionId, historyText(randomUUID(), 'report.csv\n\nPath: ' + file));
     await fake.finish(chat);
     return input.requestId;
   }
 
   const first = await deliver('First version');
-  const [entry] = (await readListing())[first];
+  const [entry] = (await request.json(route))[first];
   assert.equal(await (await request(`${route}/${first}/${entry.id}`)).text(), 'First version');
 
   const second = await deliver('Second version');
-  const after = await readListing();
+  const after = await request.json(route);
   assert.deepEqual(after[first], [entry]);
   const peer = await createChat(request);
-  assert.equal((await request(`/chats/${peer.id}/files/${first}/${entry.id}`)).status, 404);
+  await request.expect(404, `/chats/${peer.id}/files/${first}/${entry.id}`);
   assert.equal((await request(`/chats/${chat.id}/assets/${chat.replyFiles[first][0].digest}`)).ok, false);
   assert.notEqual(after[second][0].id, entry.id);
   assert.equal(await (await request(`${route}/${first}/${entry.id}`)).text(), 'First version');
-  assert.equal((await request(`${route}/${second}/${entry.id}`)).status, 404);
+  await request.expect(404, `${route}/${second}/${entry.id}`);
   assert.equal(await (await request(`${route}/${second}/${after[second][0].id}`)).text(), 'Second version');
-  const raw = await (await request(`/chats/${chat.id}`)).json();
+  const raw = await request.json(`/chats/${chat.id}`);
   assert.equal(raw.replyFiles, undefined);
 
   const third = await deliver('Second version');
   assert.equal(Object.keys(chat.assets).length, 2);
-  const versions = await readListing();
+  const versions = await request.json(route);
   assert.equal(versions[third][0].name, 'report.csv');
   const saved = chat.replyFiles;
   // Histories predating file fingerprints can claim only the latest matching path.
   delete chat.replyFiles;
-  const legacy = await readListing();
+  const legacy = await request.json(route);
   assert.deepEqual(Object.keys(legacy), [third]);
-  assert.equal((await request(`${route}/${first}/${entry.id}`)).status, 404);
+  await request.expect(404, `${route}/${first}/${entry.id}`);
   chat.replyFiles = saved;
 
   await fs.unlink(path.join(chat.cwd, 'report.csv'));
   await close();
   const restarted = await fixture(t,{root});
-  assert.deepEqual(await (await restarted.request(route)).json(), versions);
+  assert.deepEqual(await restarted.request.json(route), versions);
   for (const [turn, [file]] of Object.entries(versions)) {
     const bytes = await restarted.request(`${route}/${turn}/${file.id}`);
     assert.equal(await bytes.text(), turn === first ? 'First version' : 'Second version');
@@ -2000,9 +1963,9 @@ test('publish_file validates and lists the finished artifact without requiring a
   assert.equal((await publish('deliverable.bin')).isError,undefined);
   assert.equal(chat.events.filter(event => event.kind === 'file').length, 1);
   await fs.writeFile(file,Buffer.from([4,3,2,1]));
-  assert.deepEqual(await(await request(route+'/files')).json(),{});
+  assert.deepEqual(await request.json(route+'/files'),{});
   await fake.finish(chat);
-  const files=await(await request(route+'/files')).json();
+  const files=await request.json(route+'/files');
   assert.deepEqual(files[input.requestId].map(({name,bytes})=>({name,bytes})),[{name:'deliverable.bin',bytes:4}]);
   const download=route+'/files/'+input.requestId+'/'+files[input.requestId][0].id;
   assert.deepEqual(Buffer.from(await(await request(download)).arrayBuffer()),bytes);
@@ -2035,14 +1998,14 @@ test('bridge shutdown waits for a completed ACP turn to finish recording its res
 test('only a paired panel can read the update state and it cannot set versions or launch helpers',async t=>{
   const {request,url,b} = await fixture(t);
   assert.equal((await fetch(url+'/connector-update')).status,401);
-  const status = await (await request('/connector-update')).json();
+  const status = await request.json('/connector-update');
   assert.equal(status.updateProtocol,3);
   assert.equal(status.phase,'idle');
   assert.equal(status.required,false);
   assert.equal(typeof status.installed.version,'string');
-  assert.equal((await request('/connector-update',{version:'1.2.3'})).status,405);
+  await request.expect(405, '/connector-update',{version:'1.2.3'});
   for (const route of ['/connector-release','/connector-update/open','/connector-update/preference','/setup/panel/start']) {
-    assert.equal((await request(route,{})).status,404);
+    await request.expect(404, route,{});
   }
   assert.equal(b.store.list().length,0);
 });
@@ -2050,8 +2013,7 @@ test('only a paired panel can read the update state and it cannot set versions o
 test('native export chunks deliver a large PDF through MCP and authenticated downloads without binary tool results', async t => {
   const { url, fake, request, chat, input, peer, client } = await canvasTurn(t);
   const result=canvasOperations(client, {description:'Export PDF',operations:[{op:'export',nodeId:'1:3',format:'PDF'}]});
-  await until(()=>peer.calls().length===1);
-  const call=peer.calls()[0];
+  const [call] = await peer.waitForCalls(1);
   const data=Buffer.alloc(9*1024*1024+9,65);data.write('%PDF-1.7\n');
   const base={type:'canvas_export_chunk',operationKey:call.operationKey,digest:call.digest,chatId:chat.id,requestId:input.requestId,callId:call.callId,index:0,nodeId:'1:3',format:'PDF',total:data.length};
   peer.send({...base,key:call.operationKey+'/0/0',offset:0,chatId:randomUUID(),data:data.subarray(0,EXPORT_CHUNK_BYTES).toString('base64')});
@@ -2084,7 +2046,7 @@ test('native export chunks deliver a large PDF through MCP and authenticated dow
   const combined=path.join(chat.cwd,'combined.pdf');await fs.copyFile(asset.path,combined);
   assert.equal((await client.callTool({name:'publish_file',arguments:{path:combined}})).isError,undefined);
   await fake.finish(chat);
-  const files=await(await request(`/chats/${chat.id}/files`)).json();
+  const files=await request.json(`/chats/${chat.id}/files`);
   const file=files[input.requestId][0];assert.equal(file.bytes,data.length);
   assert.deepEqual(Buffer.from(await(await request(`/chats/${chat.id}/files/${input.requestId}/${file.id}`)).arrayBuffer()),data);
 });
@@ -2092,8 +2054,8 @@ test('native export chunks deliver a large PDF through MCP and authenticated dow
 test('disconnect discards an incomplete export and a false success cannot claim a missing file',async t=>{
   const { chat, input, peer, client } = await canvasTurn(t);
   const args={name:'figma_operations',arguments:{description:'Export SVG',operations:[{op:'export',nodeId:'1:3',format:'SVG'}]}};
-  const bad=client.callTool(args);await until(()=>peer.calls().length===1);
-  const first=peer.calls()[0];
+  const bad = client.callTool(args);
+  const [first] = await peer.waitForCalls(1);
   const reply={type:'canvas_result',operationKey:first.operationKey,digest:first.digest,chatId:chat.id,requestId:input.requestId,
     callId:first.callId,result:{fileKey:selection.fileKey,pageId:selection.pageId,results:[{nodeId:'1:3',asset:{path:'/fake.svg'}}]}};
   for(const callId of [undefined,randomUUID()]){
@@ -2103,8 +2065,9 @@ test('disconnect discards an incomplete export and a false success cannot claim 
   }
   peer.send(reply);
   assert.match((await bad).content[0].text,/未收到完整导出文件/);
-  const interrupted=client.callTool(args);await until(()=>peer.calls().length===2);
-  const call=peer.calls()[1],data=Buffer.alloc(EXPORT_CHUNK_BYTES,32);data.write('<svg xmlns="http://www.w3.org/2000/svg">');
+  const interrupted = client.callTool(args);
+  const [, call] = await peer.waitForCalls(2);
+  const data=Buffer.alloc(EXPORT_CHUNK_BYTES,32);data.write('<svg xmlns="http://www.w3.org/2000/svg">');
   peer.send({type:'canvas_export_chunk',key:call.operationKey+'/0/0',operationKey:call.operationKey,digest:call.digest,chatId:chat.id,
     requestId:input.requestId,callId:call.callId,index:0,offset:0,total:EXPORT_CHUNK_BYTES+1,nodeId:'1:3',format:'SVG',data:data.toString('base64')});
   await until(()=>peer.messages.some(m=>m.type==='canvas_export_ack'));
@@ -2131,14 +2094,14 @@ test('skill-only and attachment-only turns work without effort options', async t
     const { id } = await createChat(request);
     const route = '/chats/' + id + '/turn';
     const turn = { ...body(), prompt: '', effort: '', ...input };
-    assert.equal((await request(route, turn)).status, 202);
+    await request.expect(202, route, turn);
     const chat = b.store.get(id);
     assert.equal(chat.title, title);
     if (state === 'done') {
       await until(() => fake.pending.has(chat.sessionId));
       assert.deepEqual(fake.config.get(chat.sessionId), { model: 'sol' });
       await fake.finish(chat);
-    } else await until(() => chat.state === state);
+    } else await waitForState(chat, state);
   }
   assert.ok(fake.prompts[0].text.includes('/skills/check/SKILL.md'));
   assert.equal(fake.prompts[1].text, '');
@@ -2151,10 +2114,10 @@ test('renaming a chat persists its title without changing its event cursor', asy
   await fake.finish(chat);
   const { seq, updatedAt } = chat;
   const route = '/chats/' + chat.id + '/rename';
-  assert.equal((await request(route, { title: '  ' })).status, 400);
-  assert.equal((await request(route, { title: 'a'.repeat(41) })).status, 400);
-  assert.equal((await request(route, { title: '  新的方案  ' })).status, 200);
-  const row = (await (await request('/chats')).json()).find(item => item.id === chat.id);
+  await request.expect(400, route, { title: '  ' });
+  await request.expect(400, route, { title: 'a'.repeat(41) });
+  await request.expect(200, route, { title: '  新的方案  ' });
+  const row = (await request.json('/chats')).find(item => item.id === chat.id);
   assert.equal(row.title, '新的方案');
   assert.equal(row.renamed, true);
   assert.equal(row.seq, seq);
@@ -2196,7 +2159,7 @@ test('installer approval survives a restart until the original 24 hour deadline 
   now = other.expiresAt;
   assert.equal((await claim(last,other.verifier)).status,202);
   assert.equal((await approve(last,otherGrant)).status,400);
-  assert.equal((await last.request('/chats',undefined,{Authorization:'Bearer '+token})).status,200);
+  await last.request.expect(200, '/chats',undefined,{Authorization:'Bearer '+token});
   const records = await fs.readFile(path.join(first.root,'setup-approvals.json'),'utf8');
   assert.ok(!records.includes(token) && !records.includes(other.verifier));
 });
@@ -2225,7 +2188,7 @@ for (const failure of ['skill removed','ACP disconnected']) test('no dispatch du
     return [skill];
   }});
   const input = {...body(),skill:skill.name,expectedSkillAccount:skillAccountScope('1234'),expectedSkillKey:skill.key};
-  assert.equal((await request(route+'/turn',input)).status,202);
+  await request.expect(202, route+'/turn',input);
   await until(() => chat.state==='failed' || fake.prompts.length);
   assert.equal(fake.prompts.length,0);
   assert.equal(chat.sessionId,undefined);
@@ -2248,7 +2211,7 @@ test('ordinary maintenance waits for the last panel and a fresh 30 seconds after
   assert.equal((await lease()).status,409);
   const chat = b.store.create();
   await request('/chats/'+chat.id+'/turn',body());
-  await until(()=>chat.state==='running');
+  await waitForState(chat, 'running');
   now += 60000;
   assert.equal((await lease()).status,409);
   await fake.finish(chat);
@@ -2257,7 +2220,7 @@ test('ordinary maintenance waits for the last panel and a fresh 30 seconds after
   now++;
   const granted = await (await lease()).json();
   assert.equal(granted.idleChecked,true);
-  assert.equal((await request('/chats/'+chat.id+'/turn',body())).status,503);
+  await request.expect(503, '/chats/'+chat.id+'/turn',body());
   await request('/maintenance',{owner,instanceId:granted.instanceId,active:false});
 });
 
@@ -2289,11 +2252,11 @@ test('invalid input batches are rejected before accepting a turn or charging cha
   assert.deepEqual(chat.requests, {});
   assert.equal(fake.prompts.length, 0);
   const corrected = { ...input, attachments: [file, { ...file, name: 'two.txt' }] };
-  assert.equal((await request(route, corrected)).status, 202);
+  await request.expect(202, route, corrected);
   await until(() => fake.prompts.length === 1);
   assert.equal(Object.keys(chat.assets).length, 2);
   assert.deepEqual(promptResources(fake.prompts[0]).map(block => block.name), ['one.txt', 'two.txt']);
-  assert.equal((await request(route, corrected)).status, 200);
+  await request.expect(200, route, corrected);
 });
 
 test('16 MiB of attachments take priority over previews without losing layer metadata', async t => {
@@ -2312,8 +2275,8 @@ test('16 MiB of attachments take priority over previews without losing layer met
 });
 
 async function completeCanvasCall(peer, pending) {
-  await until(() => peer.calls().length === 1);
-  peer.reply(peer.calls()[0]);
+  const [call] = await peer.waitForCalls(1);
+  peer.reply(call);
   const result = await pending;
   assert.equal(result.isError, undefined);
   return result;
@@ -2339,7 +2302,7 @@ test('parallel MCP turns use only the originating panel for off-page execution',
   }
   assert.deepEqual(await Promise.all(clients.map(liveState)),['ready','ready']);
   const both=Promise.all(clients.map(inspectPage));
-  await until(()=>original.calls().length===2);
+  await original.waitForCalls(2);
   assert.equal(unrelated.calls().length,0);
   for(const call of original.calls().reverse()){
     assert.equal(call.pinned,true);
@@ -2424,19 +2387,18 @@ test('messages on a different page are unmodified, and detached requests cannot 
 test('empty and invalid drafts stay out of history until a first message is accepted',async t=>{
   const {request}=await fixture(t);
   const draft=await createChat(request);
-  const get=async path=>(await request(path)).json();
-  const list=async ()=>(await get('/chats')).map(row=>row.id);
+  const list=async ()=>(await request.json('/chats')).map(row=>row.id);
   assert.deepEqual(await list(),[]);
   const journal='/chats/'+draft.id;
   const route=journal+'/turn';
   assert.ok((await request(route,{...body(),prompt:''})).status>=400);
   assert.deepEqual(await list(),[]);
-  assert.equal((await get(journal)).requests,undefined);
+  assert.equal((await request.json(journal)).requests,undefined);
   const input=body();
-  assert.equal((await request(route,input)).status,202);
-  const accepted=await get(journal+'?requestId='+input.requestId);
+  await request.expect(202, route,input);
+  const accepted=await request.json(journal+'?requestId='+input.requestId);
   assert.deepEqual(accepted.requests,{[input.requestId]:{state:accepted.state}});
-  assert.equal((await get(journal)).requests,undefined);
+  assert.equal((await request.json(journal)).requests,undefined);
   assert.deepEqual(await list(),[draft.id]);
 });
 
@@ -2451,24 +2413,22 @@ test('a failed first snapshot frees the turn and a failed index cannot uncommit 
   assert.equal(chat.state,'idle');
   assert.deepEqual(chat.requests,{});
   assert.deepEqual(chat.events,[]);
-  assert.deepEqual(await (await request('/chats')).json(),[]);
+  assert.deepEqual(await request.json('/chats'),[]);
   assert.equal(fake.prompts.length,0);
   await fs.rmdir(temp);
   const unavailable=b.store.indexFile+'.tmp';
   await fs.mkdir(unavailable);
-  assert.equal((await request(route+'/turn',draft)).status,202);
+  await request.expect(202, route+'/turn',draft);
   await until(()=>fake.prompts.length===1);
-  assert.equal((await request(route+'/turn',draft)).status,200);
+  await request.expect(200, route+'/turn',draft);
   assert.equal(fake.prompts.length,1);
-  assert.equal((await request(route+'/cancel',{requestId:draft.requestId})).status,202);
-  await until(()=>chat.state==='cancelled');
+  await cancelTurn(request, chat, draft.requestId);
   await fs.rmdir(unavailable);
   assert.equal(chat.events.filter(e=>e.kind==='user').length,1);
 });
 
 test('a lost first submission can be distinguished from a damaged or retired chat after restart',async t=>{
-  const root = await fs.mkdtemp(path.join(os.tmpdir(),'vd-lost-draft-'));
-  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const root = scratch(t, 'vd-lost-draft-');
   const first=await fixture(t,{root,prewarm:true});
   const panel=await canvasPeer(t, first);
   panel.send({type:'chat_view',chatId:''});
@@ -2501,7 +2461,7 @@ test('a lost first submission can be distinguished from a damaged or retired cha
       assert.notEqual((await res.json()).issue,'chat_missing');
     }
   }
-  assert.deepEqual(await (await request('/chats')).json(),[]);
+  assert.deepEqual(await request.json('/chats'),[]);
   assert.equal(fake.prompts.length,0);
 });
 
@@ -2516,8 +2476,8 @@ test('only a touched output is read before editing and a cancelled check cannot 
   const edit=(nodeId,callId)=>canvasOperations(client, {callId,description:'Edit the frame',
     operations:[{op:'set',nodeId,props:{name:'replacement'}}]});
   const respond=async(index,results,expectedCalls=index+1)=>{
-    await until(()=>peer.calls().length===expectedCalls);
-    peer.reply(peer.calls()[index],results);
+    const calls = await peer.waitForCalls(expectedCalls);
+    peer.reply(calls[index], results);
   };
   const unrelated=edit('1:99');
   await respond(0,[{id:'1:99',ancestorIds:[]}]);
@@ -2527,7 +2487,7 @@ test('only a touched output is read before editing and a cancelled check cannot 
   assert.equal((await unrelated).isError,undefined);
   assert.deepEqual(Object.values(chat.canvasProofs).map(item => item.nodeId), ['1:8','1:9']);
   const guarded=edit('1:8');
-  await until(()=>peer.calls().length===3);
+  await peer.waitForCalls(3);
   assert.equal((await edit('1:8')).isError,true);
   assert.deepEqual(peer.calls()[2].operations,[{op:'check_delivery',nodeId:'1:8'}]);
   await respond(2,[{id:'1:8',type:'FRAME',name:'one',native:true,signature:'initial'}]);
@@ -2538,7 +2498,7 @@ test('only a touched output is read before editing and a cancelled check cannot 
   const callId=randomUUID();
   let completed;
   const delayed=edit('1:8',callId).then(result=>completed=result);
-  await until(()=>peer.calls().length===5);
+  await peer.waitForCalls(5);
   const inspect=canvasOperations(client, {callId,description:'Read the frame',
     operations:[{op:'inspect',nodeId:'1:8'}]});
   await respond(5,[{id:'1:8'}]);
@@ -2549,7 +2509,7 @@ test('only a touched output is read before editing and a cancelled check cannot 
   assert.match((await delayed).content[0].text,/已绑定其他操作/);
 
   const stopped=edit('1:9').catch(()=>null);
-  await until(()=>peer.calls().length===7);
+  await peer.waitForCalls(7);
   assert.deepEqual(peer.calls()[6].operations,[{op:'check_delivery',nodeId:'1:9'}]);
   await request(route+'/cancel',{requestId:chat.requestId});
   await respond(6,[{id:'1:9',type:'FRAME',name:'two',native:true,signature:'initial'}]);
@@ -2557,7 +2517,7 @@ test('only a touched output is read before editing and a cancelled check cannot 
   const {revokeId}=peer.messages.find(m=>m.type==='revoke_request');
   peer.send({type:'request_revoked',revokeId,chatId:chat.id,requestId:chat.requestId});
   await stopped;
-  await until(()=>chat.state==='cancelled');
+  await waitForState(chat, 'cancelled');
   assert.equal(peer.calls().length,7);
 });
 
@@ -2570,8 +2530,8 @@ test('a nested edit respects one decision per change of the enclosing frame',asy
   const peer=await canvasPeer(t,bridge,selection);
   let cursor=0;
   const respond=async(op,result)=>{
-    await until(()=>peer.calls().length===cursor+1);
-    const call=peer.calls()[cursor++];
+    const calls = await peer.waitForCalls(cursor + 1);
+    const call = calls[cursor++];
     assert.equal(call.operations[0].op,op);
     peer.reply(call,[result]);
   };
@@ -2584,7 +2544,7 @@ test('a nested edit respects one decision per change of the enclosing frame',asy
     const first=edit();
     await ancestry();
     await respond('check_delivery',{id:'4:21',type:'FRAME',native:true,name:'Edited',signature:'manual'});
-    await until(()=>chat.state==='waiting_permission');
+    await waitForState(chat, 'waiting_permission');
     const question=chat.events.at(-1).data;
     assert.match(question.tool.title,/Edited.*已有改动/);
     assert.equal(peer.calls().some(call=>call.operations[0].op==='set'),false);
@@ -2707,10 +2667,10 @@ test('a missing handoff with a split title cannot report success or accept anoth
   toolEvent(prompt,'read','in_progress');
   t.mock.timers.tick(8_000);
   assert.equal(chat.state,'cancelling');
-  assert.equal((await request(route+'/turn',body())).status,409);
+  await request.expect(409, route+'/turn',body());
   t.mock.timers.tick(8_000);
   t.mock.timers.reset();
-  await until(() => chat.state === 'interrupted');
+  await waitForState(chat, 'interrupted');
   assert.equal(doubaoReplies(chat.events,chat.state).at(-1).status,'timeout');
   assert.equal(fake.prompts.length,1);
 });
@@ -2738,7 +2698,7 @@ test('a running tool has bounded extra silence without extending ordinary inacti
     assert.equal(chat.state,'running');
     if (complete) toolEvent(prompt, 'test', 'completed');
     t.mock.timers.tick(complete ? 2 * idle : 5 * idle);
-    await until(()=>chat.state==='failed');
+    await waitForState(chat, 'failed');
     assert.equal(doubaoReplies(chat.events,chat.state).at(-1).status,'timeout');
   }
 });
@@ -2765,7 +2725,7 @@ test('unrelated reads never unlock an unresolved creation but allow independent 
   const { peer, client } = bridge;
   const create=()=>canvasOperations(client, {description:'New card',operations:[{op:'create',type:'FRAME'}]});
   const write=create();
-  await until(()=>peer.calls().length===1);
+  await peer.waitForCalls(1);
   await peer.close();
   assert.equal((await write).isError,true);
   const reopened=await canvasPeer(t,bridge,selection,null);
@@ -2778,8 +2738,8 @@ test('unrelated reads never unlock an unresolved creation but allow independent 
   const repair=canvasOperations(client, {
     description:'An independent design',operations:[{op:'create',type:'FRAME',props:{name:'Another card'}}],
   });
-  await until(()=>reopened.calls().length===2);
-  reopened.reply(reopened.calls()[1], [{id:'1:3'}]);
+  const [, second] = await reopened.waitForCalls(2);
+  reopened.reply(second, [{id:'1:3'}]);
   assert.equal((await repair).isError,undefined);
 });
 
@@ -2827,7 +2787,7 @@ for (const title of [localContext, localOperations]) {
     assert.deepEqual(chat.events.filter(e => e.kind === 'permission_resolved').map(e => e.data), [{id,outcome:'cancelled'}]);
     t.mock.timers.tick(1000);
     t.mock.timers.reset();
-    await until(() => chat.state === 'failed');
+    await waitForState(chat, 'failed');
     assert.equal(chat.events.at(-1).data.timedOut, true);
   });
 }
@@ -2954,221 +2914,6 @@ test('pasted commands retain every character', async t => {
   assert.equal(fake.prompts[1].text, '/other 示例');
 });
 
-const historyText = (messageId, text, sessionUpdate = 'agent_message_chunk') =>
-  ({ sessionUpdate, messageId, content: { type: 'text', text } });
-const replayTool = (toolCallId, status = 'completed') =>
-  ({ sessionUpdate: 'tool_call', toolCallId, title: 'Design task', kind: 'other', status });
-const failedTool = toolCallId => ({ sessionUpdate: 'tool_call_update', toolCallId, status: 'failed' });
-const emitNative = (process, sessionId, update) =>
-  process.emit('notification', { method: 'session/update', params: { sessionId, update } });
-
-const firstQuestion = 'Give me a name and a tagline.';
-const draft = historyText('notice', 'Draft in progress');
-const firstResult = 'Bright Day\nMorning starts here';
-const firstAnswer = historyText('answer-a', firstResult);
-const secondAnswer = historyText('answer-b', '13');
-const question = historyText('user-a', firstQuestion, 'user_message_chunk');
-const activeHistory = [question, replayTool('work', 'in_progress'), draft];
-const draftHistory = [question, replayTool('work'), draft];
-const pendingDelivery = [...draftHistory, replayTool('delivery', 'in_progress'), firstAnswer];
-const completeHistory = [...draftHistory, replayTool('delivery'), firstAnswer];
-const replyBodies = ({events, state}) => doubaoReplies(events, state).map(turn => turn.body.map(row => row.text));
-
-async function delayedAnswer(t, prewarm = false) {
-  const bridge = await runningTurn(t, { prewarm, historyDelays: [0, 0] }, { ...body(), prompt: firstQuestion });
-  const { fake, chat } = bridge;
-  // Hold each read-only load until the test supplies the native transcript.
-  const reads = [];
-  fake.onRegister = async ({ method, process, sessionId, mcpServers }) => {
-    if (method !== 'load' || mcpServers.length) return;
-    const { promise, resolve } = Promise.withResolvers();
-    reads.push({ process, resolve });
-    for (const update of await promise) emitNative(process, sessionId, update);
-  };
-  const nextRead = async () => {
-    await until(() => reads.length);
-    return reads.shift();
-  };
-  for (const update of [replayTool('work', 'in_progress'), historyText('notice', 'Dra'),
-    historyText('notice', 'ft in progress'), failedTool('work')])
-    emitNative(fake.prompts[0].process, chat.sessionId, update);
-  await fake.finish(chat);
-  return { ...bridge, reads, nextRead, replies: () => doubaoReplies(chat.events, chat.state) };
-}
-
-test('native history recovers a delayed answer without tools, private text or other sessions', async t => {
-  const { chat, fake, replies, nextRead } = await delayedAnswer(t);
-  (await nextRead()).resolve(activeHistory);
-  const { process, resolve } = await nextRead();
-  assert.equal(replies()[0].backgroundRunning,true);
-  assert.equal(process.options.readTextFile, false);
-  assert.equal(process.options.formElicitation, false);
-  const requests = ['session/request_permission', 'fs/read_text_file', 'elicitation/create'];
-  for (const method of requests) process.emit('request', { method, id: method, params: { sessionId: chat.sessionId } });
-  assert.deepEqual(fake.responses.filter(r => r.error && !r.result).map(r => r.id).sort(), requests.sort());
-  assert.equal(fake.responses.length, requests.length);
-  for (const update of completeHistory) emitNative(process, chat.sessionId, update);
-  emitNative(process, 'another-session', historyText('unknown', 'outside'));
-  emitNative(process, chat.sessionId, historyText('private', 'reasoning', 'agent_thought_chunk'));
-  resolve([]);
-  await until(() => !replies()[0].checkingReplyUntil);
-  assert.equal(replies()[0].backgroundRunning,false);
-  assert.deepEqual(replyBodies(chat), [['Draft in progress', firstResult]]);
-  assert.doesNotMatch(JSON.stringify(chat.events), /outside|reasoning|history must not duplicate/);
-  assert.deepEqual(fake.prompts.map(item => item.text), [firstQuestion]);
-});
-
-const interleaved = (...answers) => [replayTool('work', 'in_progress'), replayTool('delivery', 'in_progress'),
-  ...answers, failedTool('work'), failedTool('delivery')];
-
-for (const { name, prompt = '9 + 4?', stream = interleaved(firstAnswer, secondAnswer), prewarm = true, reopen } of [
-  { name: 'prewarmed connection and restart', reopen: true },
-  { name: 'reverse order', stream: interleaved(secondAnswer, firstAnswer) },
-  { name: 'cold connection', prewarm: false, stream: [historyText('child-a', 'Morning starts here'),
-    replayTool('child-work'), replayTool('child-wait'), historyText('child-result', firstResult),
-    historyText('child-b', 'Bright Day'), secondAnswer] },
-  { name: 'repeated prompt', prompt: firstQuestion },
-  { name: 'attachment only', prompt: '' },
-]) {
-  test('native history owns the delayed answer across ' + name, async t => {
-    const { request, route, submit, fake, chat, root, close, replies, reads, nextRead } = await delayedAnswer(t, prewarm);
-    const first = await nextRead();
-    assert.deepEqual(replyBodies(chat), [['Draft in progress']]);
-    const attachments = prompt ? [] : [{ name: 'example.txt', mimeType: 'text/plain', data: 'YQ==' }];
-    // A stalled previous reader cannot hold up the newly accepted prompt.
-    await submit({ ...body(), prompt, attachments });
-    first.resolve(activeHistory);
-    assert.equal(startedRegistration(chat).prewarmHit, prewarm);
-    const prior = ['Draft in progress'];
-    assert.deepEqual(replyBodies(chat), [prior, []]);
-    for (const update of stream) {
-      emitNative(fake.prompts[1].process, chat.sessionId, update);
-      const second = replies()[1];
-      assert.deepEqual(second.body, []);
-      assert.deepEqual(second.steps, []);
-    }
-    assert.equal(reads.length, 0);
-    fake.pending.get(chat.sessionId)({ stopReason: 'end_turn' });
-    (await nextRead()).resolve(pendingDelivery);
-    const check = await nextRead();
-    assert.deepEqual(replyBodies(chat), [prior, []]);
-    assert.equal(replies()[1].status, null);
-    const user = prompt || '[example.txt](<' + fake.prompts[1].blocks[0].uri + '>)';
-    check.resolve([...completeHistory, historyText('user-b', user, 'user_message_chunk'), secondAnswer]);
-    await until(() => !replies()[1].checkingReplyUntil);
-    const owners = kind => chat.events.filter(e => e.kind === kind).map(e => e.requestId).sort();
-    assert.deepEqual(owners('native_history'), owners('user'));
-    const expected = [['Draft in progress', firstResult], ['13']];
-    assert.deepEqual(replyBodies(chat), expected);
-    assert.deepEqual(replies().map(turn => turn.status), ['done', 'done']);
-    assert.doesNotMatch(JSON.stringify(chat.events), /history must not duplicate/);
-    if (reopen) {
-      assert.deepEqual(replyBodies(await (await request(route + '/events?after=0')).json()), expected);
-      await close();
-      const reopened = await fixture(t, { root, fake, historyDelays: [0] });
-      assert.deepEqual(replyBodies(await (await reopened.request(route)).json()), expected);
-      await delay(0);
-    }
-    assert.equal(reads.length, 0);
-    assert.deepEqual(fake.prompts.map(item => item.text), [firstQuestion, prompt]);
-  });
-}
-
-test('a single completed live follow-up stays visible when background replay is unavailable', async t => {
-  const { submit, fake, chat, nextRead } = await delayedAnswer(t);
-  const previous = await nextRead();
-  await submit({ ...body(), prompt: '9 + 4?' });
-  previous.resolve([]);
-  for (const digit of ['1', '3']) emitNative(fake.prompts[1].process, chat.sessionId, historyText('answer-b', digit));
-  await fake.finish(chat);
-  assert.deepEqual(replyBodies(chat), [['Draft in progress'], ['13']]);
-  for (let i = 0; i < 2; i++) (await nextRead()).resolve([]);
-  await until(() => chat.events.some(e => e.kind === 'history_checked'));
-  assert.deepEqual(replyBodies(chat), [['Draft in progress'], ['13']]);
-  assert.equal(fake.prompts.length, 2);
-});
-
-test('a restart after dispatch preserves the request key and recovers only the original answer without resubmission', async t => {
-  const prior = await runningTurn(t, {}, { ...body(), prompt: firstQuestion });
-  const saved = structuredClone(prior.chat);
-  assert.deepEqual(saved.events.map(e => e.kind), ['user', 'started']);
-  await prior.close();
-  prior.b.store.save(saved);
-  const { b, request, fake } = await fixture(t, { root: prior.root, historyDelays: [0] });
-  const chat = b.store.get(saved.id);
-  fake.onRegister = ({ process, method, sessionId, mcpServers }) => {
-    assert.equal(method, 'load');
-    assert.equal(sessionId, saved.sessionId);
-    assert.deepEqual(mcpServers, []);
-    for (const update of [question, firstAnswer]) emitNative(process, sessionId, update);
-  };
-  const route = prior.route + '/turn';
-  const repeated = await request(route, prior.input);
-  assert.equal(repeated.status, 200);
-  assert.equal((await repeated.json()).state, 'interrupted');
-  assert.equal((await request(route, { ...prior.input, prompt: 'different' })).status, 409);
-  assert.equal((await request(prior.route)).status, 200);
-  await until(() => chat.events.some(e => e.kind === 'native_history'));
-  assert.deepEqual(replyBodies(chat), [[firstResult]]);
-  assert.equal(chat.state, 'interrupted');
-  assert.deepEqual(fake.registrations.filter(r => r.cwd === saved.cwd).map(r => r.method), ['load']);
-  assert.equal(fake.prompts.length, 0);
-});
-
-test('ordinary complete streams never schedule a history read', async t => {
-  const { request, fake, chat, route } = await runningTurn(t, { historyDelays: [0] });
-  const emit = update => emitNative(fake.prompts[0].process, chat.sessionId, update);
-  emit(replayTool('read'));
-  emit(historyText('answer', 'Hello'));
-  assert.equal(doubaoReplies(chat.events, chat.state)[0].body[0].text, 'Hello');
-  await fake.finish(chat);
-  await request(route + '/events?after=0');
-  await delay(0);
-  assert.equal(fake.registrations.filter(r => r.method === 'load').length, 0);
-});
-
-test('an interrupted stream without tools does not quarantine a new reply', async t => {
-  const { submit, fake, chat } = await runningTurn(t, { historyDelays: [1] });
-  fake.prompts[0].process.emit('disconnect', Error('disconnected'));
-  await until(() => chat.state === 'interrupted');
-  await submit();
-  emitNative(fake.prompts[1].process, chat.sessionId, historyText('answer', 'Hello'));
-  assert.equal(doubaoReplies(chat.events, chat.state)[1].body[0].text, 'Hello');
-  await fake.finish(chat);
-});
-
-test('a stopped follow-up frees a foreground slot without cancelling the previous reply', async t => {
-  const { b, request, submit, route, chat, fake, nextRead } = await delayedAnswer(t);
-  const pending = await nextRead();
-  const followUp = body();
-  await submit(followUp);
-  pending.resolve([]);
-  for (let i = 0; i < 4; i++) {
-    const other = b.store.create();
-    assert.equal((await request('/chats/' + other.id + '/turn', body())).status, i === 3 ? 429 : 202);
-  }
-  assert.equal((await request(route + '/cancel', { requestId: followUp.requestId })).status, 202);
-  await until(() => chat.state === 'cancelled');
-  (await nextRead()).resolve(completeHistory);
-  await until(() => chat.events.some(e => e.kind === 'native_history'));
-  const turns = doubaoReplies(chat.events, chat.state);
-  assert.equal(turns[0].body.at(-1).text, firstResult);
-  assert.equal(turns[1].status, 'cancelled');
-  assert.equal(fake.prompts.filter(prompt => prompt.id === chat.sessionId).length, 2);
-});
-
-test('an incomplete or conflicting replay expires without guessing a successful answer', async t => {
-  const { chat, fake, replies, nextRead } = await delayedAnswer(t);
-  (await nextRead()).resolve(draftHistory);
-  (await nextRead()).resolve([...draftHistory, historyText('other', firstQuestion, 'user_message_chunk'),
-    replayTool('work'), historyText('foreign', 'Wrong')]);
-  await until(() => chat.events.some(e => e.kind === 'history_checked'));
-  const [turn] = replies();
-  assert.deepEqual(turn.body.map(row=>row.text), ['Draft in progress']);
-  assert.ok(!chat.events.some(e=>e.kind==='native_history'));
-  assert.equal(fake.prompts.length, 1);
-});
-
 test('all explicit inputs arrive once, with one text budget and owned links for binary and overflow',async t=>{
   const {b,fake,request}=await fixture(t);
   const chat=b.store.create();
@@ -3182,7 +2927,7 @@ test('all explicit inputs arrive once, with one text budget and owned links for 
   fake.onPrompt=()=>({stopReason:'end_turn'});
   for(const batch of [attachments.slice(0,1),attachments.slice(-2),attachments]){
     await request('/chats/'+chat.id+'/turn',{...body(),prompt:'',attachments:batch});
-    await until(()=>chat.state==='done');
+    await waitForState(chat, 'done');
     const prompt=fake.prompts.at(-1);
     assert.equal(prompt.text,'');
     const blocks=promptResources(prompt);
@@ -3212,7 +2957,7 @@ test('an unreadable or non-owned attachment stops the entire turn before prompt'
     }
     if(mode==='missing')fake.onConfigure=async()=>fs.rm(path.join(workspace,'assets'),{recursive:true,force:true});
     await request('/chats/'+chat.id+'/turn',{...body(),attachments:[{name:'input.bin',data:'YQ=='}]});
-    await until(()=>chat.state==='failed');
+    await waitForState(chat, 'failed');
     assert.equal(fake.prompts.length,0);
     assert.ok(!chat.events.some(e=>e.kind==='started'));
     assert.ok(!(await fs.readdir(shared)).some(name=>name==='assets'||name.endsWith('.bin')));
@@ -3227,8 +2972,7 @@ test('an older or mismatched write error remains ambiguous regardless of its tex
   for(const [index,proof] of [undefined,{fileKey:selection.fileKey,pageId:'9:0'}].entries()){
     const name='Card '+index;
     const pending=draw(name);
-    await until(()=>peer.calls().length===index+1);
-    const {operationKey,callId,digest,binding}=peer.calls()[index];
+    const {operationKey,callId,digest,binding} = (await peer.waitForCalls(index + 1))[index];
     peer.send({type:'canvas_result',operationKey,callId,digest,chatId:chat.id,requestId:binding.requestId,
       error:'交付节点标记无效。',notApplied:proof});
     assert.equal((await pending).isError,true);
@@ -3246,7 +2990,7 @@ test('a rejected input never permits replacing a missing session, including afte
     const initial=body();
     first.fake.onPrompt=()=>{throw Object.assign(Error('Invalid params'),{code:-32602})};
     await first.request(route,initial);
-    await until(()=>chat.state==='failed');
+    await waitForState(chat, 'failed');
     assert.equal(chat.events.at(-1).data.rejected,true);
     await first.close();
     const next=await fixture(t,{root:first.root});
@@ -3255,9 +2999,9 @@ test('a rejected input never permits replacing a missing session, including afte
       if(method==='load')throw Object.assign(Error('Resource not found'),{code:-32002});
     };
     next.fake.confirmsMissing=(sessionId,cwd)=>sessionId===chat.sessionId && cwd===chat.cwd && confirmed;
-    assert.equal((await next.request(route,initial)).status,200);
-    assert.equal((await next.request(route,body())).status,202);
-    await until(()=>loaded.state==='failed');
+    await next.request.expect(200, route,initial);
+    await next.request.expect(202, route,body());
+    await waitForState(loaded, 'failed');
     assert.equal(Boolean(loaded.historyOnly),confirmed);
     assert.equal(loaded.sessionId,chat.sessionId);
     assert.equal(next.fake.prompts.length,0);
@@ -3277,10 +3021,10 @@ test('native busy rejection keeps the input recoverable and never triggers a ret
   fake.onPrompt=()=>{throw Object.assign(Error('The session is busy.'),{code:-32901})};
   const input=body();
   await request(route+'/turn',input);
-  await until(()=>chat.state==='failed');
+  await waitForState(chat, 'failed');
   assert.equal(chat.events.at(-1).data.rejected,true);
   assert.ok(!chat.historyOnly);
-  assert.equal((await request(route+'/turn',input)).status,200);
+  await request.expect(200, route+'/turn',input);
   assert.equal(fake.prompts.length,1);
 });
 
@@ -3292,7 +3036,7 @@ test('history-only sessions keep their messages and reject new inputs across res
     const input=body();
     fake.onPrompt=()=>{throw Object.assign(Error('Internal error'),{code:-32603,data:{reason:'stop_unconfirmed'}});};
     await request(route+'/turn',input);
-    await until(()=>chat.state==='failed');
+    await waitForState(chat, 'failed');
     const finished=chat.events.at(-1).data;
     assert.equal(finished.historyOnly,true);
     assert.equal(finished.rejected,true);
@@ -3305,10 +3049,10 @@ test('history-only sessions keep their messages and reject new inputs across res
     }
     await close();
     const next=await fixture(t,{root});
-    const stored=await (await next.request(route)).json();
+    const stored=await next.request.json(route);
     assert.equal(!!stored.historyOnly,mode!=='similar');
     assert.equal(stored.events[0].data.text,input.prompt);
-    assert.equal((await next.request(route+'/turn',input)).status,200);
+    await next.request.expect(200, route+'/turn',input);
     const response=await next.request(route+'/turn',body());
     if(mode==='similar'){
       assert.equal(response.status,202);
@@ -3329,13 +3073,12 @@ test('discovery loss reaches paired panels without closing the canvas or prompti
   bridge.b.client.emit('disconnect', Error('private diagnostic'));
   await until(() => peer.messages.length > 1);
   assert.deepEqual(peer.messages[1], { type: 'doubao_disconnected' });
-  assert.equal((await (await bridge.request('/capabilities')).json()).connected, true);
+  assert.equal((await bridge.request.json('/capabilities')).connected, true);
   assert.equal(bridge.fake.prompts.length, 0);
 });
 
 test('login can lag behind OS startup without losing pairing, accepting work or blocking maintenance', async t => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-cold-'));
-  t.after(() => fs.rm(root, {recursive:true, force:true}));
+  const root = scratch(t, 'vd-cold-');
   const token = randomBytes(32).toString('hex');
   await fs.writeFile(path.join(root,'pairing-token'), token);
   const windows = process.platform === 'win32';
@@ -3385,8 +3128,8 @@ test('login can lag behind OS startup without losing pairing, accepting work or 
   const release = await acquireMaintenance({data:root,port});
   await release();
   const {request,fake} = await pending;
-  assert.equal((await (await request('/capabilities')).json()).connected, true);
-  assert.deepEqual(await (await request('/chats')).json(),[]);
+  assert.equal((await request.json('/capabilities')).connected, true);
+  assert.deepEqual(await request.json('/chats'),[]);
   assert.equal(await fs.readFile(path.join(root,'pairing-token'),'utf8'),token);
   assert.equal(fake.prompts.length,0);
 });
@@ -3409,8 +3152,7 @@ test('shutdown drains the service even with a stalled panel HTTP request', async
 });
 
 test('a chosen skill uses only the verified source even when two commands share a name', async t => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-same-name-'));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const root = scratch(t, 'vd-same-name-');
   const workspace = path.join(root, 'agent_mode/1234/workspace');
   const state = path.join(root, 'sandbox_envs_dir/.state');
   await fs.mkdir(state, { recursive: true });
@@ -3426,7 +3168,7 @@ test('a chosen skill uses only the verified source even when two commands share 
   const { request, fake, b } = await fixture(t, {
     discoverSkills: (user, commands, _, selection) => discoverAccountSkills(user, commands, root, selection),
   });
-  const caps = await (await request('/capabilities')).json();
+  const caps = await request.json('/capabilities');
   assert.equal(caps.accountSkillProtocol, 2);
   assert.deepEqual(caps.skills.map(s => s.key).sort(), ['enterprise:e1', 'personal:shared']);
   assert.ok(caps.skills.every(s => !s.file));
@@ -3464,9 +3206,9 @@ test('panel polling cannot reopen ACP while a mandatory update waits for the CLI
   draining = true;
   await release();
   assert.equal(original.closed,true);
-  const probe = async () => (await (await request('/capabilities')).json()).connected;
+  const probe = async () => (await request.json('/capabilities')).connected;
   assert.deepEqual(await Promise.all([probe(),probe()]),[false,false]);
-  assert.equal((await (await request('/refresh',{})).json()).connected,false);
+  assert.equal((await request.json('/refresh',{})).connected,false);
   assert.equal(fake.registrations.length,1);
   draining = false;
   assert.equal(await probe(),true);
@@ -3494,7 +3236,7 @@ test('the last panel can close during approval without starting the idle ACP tim
   const health = await (await fetch(url+'/health')).json();
   assert.equal(health.localReady,true);
   assert.equal(health.connected,false);
-  assert.equal((await (await request('/capabilities')).json()).connected,true);
+  assert.equal((await request.json('/capabilities')).connected,true);
   assert.notEqual(discovery,b.client);
   assert.equal(fake.prompts.length,1);
 });

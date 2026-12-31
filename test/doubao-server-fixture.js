@@ -18,7 +18,7 @@ export class FakeACP {
   prompts=[];pending=new Map();config=new Map();registrations=[];responses=[];clients=new Map();
   async finish(chat) {
     this.pending.get(chat.sessionId)({stopReason:'end_turn'});
-    await until(() => chat.state === 'done');
+    await waitForState(chat, 'done');
   }
   createClient(options) {
     const process=new EventEmitter();
@@ -41,7 +41,7 @@ export class FakeACP {
       },
       load:async (sessionId,cwd,mcpServers=[])=>{
         await register('load',sessionId,cwd,mcpServers);
-        process.emit('notification',{method:'session/update',params:{sessionId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'history must not duplicate'}}}});
+        emitNative(process, sessionId, historyText(undefined, 'history must not duplicate'));
         return {configOptions:this.configOptions?.()||[]};
       },
       configure:async (sessionId,key,value)=>{
@@ -86,18 +86,25 @@ export async function fixture(t,{root:existingRoot,fake=new FakeACP(),...options
   t.after(async()=>{await close();if(!existingRoot)await fs.rm(root,{recursive:true,force:true});});
   const token=await fs.readFile(path.join(root,'pairing-token'),'utf8');
   const url=`http://127.0.0.1:${b.server.address().port}`;
-  const request=(route,value,headers={})=>fetch(url+route,{method:value===undefined?'GET':'POST',headers:{Authorization:'Bearer '+token,...(value!==undefined?{'Content-Type':'application/json'}:{}),...headers},...(value===undefined?{}:{body:JSON.stringify(value)})});
-  return{b,fake,request,url,root,close};
+  const request = (route, value, headers) => fetch(url + route, {
+    method: value === undefined ? 'GET' : 'POST',
+    headers: { Authorization: 'Bearer ' + token, ...(value !== undefined && { 'Content-Type': 'application/json' }), ...headers },
+    body: JSON.stringify(value),
+  });
+  request.json = async (...args) => (await request(...args)).json();
+  request.expect = async (status, route, ...args) => {
+    const response = await request(route, ...args);
+    assert.equal(response.status, status, route);
+    return response;
+  };
+  return { b, fake, request, url, root, close };
 }
 export async function createChat(request) {
-  const response = await request('/chats', {});
-  assert.equal(response.status, 201);
-  return response.json();
+  return (await request.expect(201, '/chats', {})).json();
 }
 export function toolEvent(prompt,toolCallId,status,title,rawInput) {
   const sessionUpdate=['pending','in_progress'].includes(status)?'tool_call':'tool_call_update';
-  prompt.process.emit('notification',{method:'session/update',params:{sessionId:prompt.id,
-    update:{sessionUpdate,toolCallId,status,title,rawInput}}});
+  emitNative(prompt.process, prompt.id, { sessionUpdate, toolCallId, status, title, rawInput });
 }
 export function nativeOperation(prompt, args) {
   const id=randomUUID();
@@ -120,12 +127,16 @@ export async function nativeClient(t, fake, chatId) {
   return client;
 }
 // Fixture polling stays independent of the bridge's mocked deadlines.
-export async function until(check) {
+export async function until(check, describe) {
   for (let i=0;i<200;i++) {
     if (check()) return;
     await delay(5);
   }
-  throw Error('Condition not reached');
+  throw Error(describe ? describe() : 'Condition not reached');
+}
+
+export function waitForState(chat, state) {
+  return until(() => chat.state === state, () => `Expected ${state}, got ${chat.state}`);
 }
 
 export async function panelSocket(t,{url,root,codexScope},options){
@@ -162,12 +173,48 @@ export async function canvasPeer(t,bridge,initialTarget,receiptLookup=1,host){
     const {chatId,requestId,fileKey,pageId} = binding;
     send({type:'canvas_result',operationKey,callId,digest,chatId,requestId,result:{fileKey,pageId,results}});
   }
-  return {socket:peer,messages,send,flush,target,close,reply,
-    calls:()=>messages.filter(message=>message.type==='canvas_call'),
+  const calls = () => messages.filter(message => message.type === 'canvas_call');
+  async function waitForCalls(count) {
+    let batch;
+    await until(() => (batch = calls()).length === count, () => `Expected ${count} canvas calls, got ${batch.length}`);
+    return batch;
+  }
+  return {socket:peer,messages,send,flush,target,close,reply,calls,waitForCalls,
     lookups:()=>messages.filter(message=>message.type==='canvas_receipt_lookup')};
 }
 
 export function toolValue({isError,content}) {
   if(isError)throw Error(content[0].text);
   return JSON.parse(content[0].text);
+}
+
+export async function chatFixture(t, options) {
+  const bridge = await fixture(t, options);
+  const { id } = await createChat(bridge.request);
+  const route = '/chats/' + id, chat = bridge.b.store.get(id);
+  async function submit(input = body(), current = chat) {
+    const count = bridge.fake.prompts.length;
+    await bridge.request.expect(202, '/chats/' + current.id + '/turn', input);
+    await until(() => bridge.fake.prompts.length === count + 1);
+    return bridge.fake.prompts[count];
+  }
+  return { ...bridge, id, route, chat, submit };
+}
+
+export async function runningTurn(t, options, input = body()) {
+  const bridge = await chatFixture(t, options);
+  const prompt = await bridge.submit(input);
+  const decide = (id, optionId = 'allow_once') => bridge.request(bridge.route + '/permission', { id, optionId });
+  return { ...bridge, input, prompt, decide };
+}
+
+export const startedRegistration = chat => chat.events.findLast(e=>e.kind==='started').data.mcpRegistration;
+export const historyText = (messageId, text, sessionUpdate = 'agent_message_chunk') =>
+  ({ sessionUpdate, ...(messageId !== undefined && { messageId }), content: { type: 'text', text } });
+export const emitNative = (process, sessionId, update) =>
+  process.emit('notification', { method: 'session/update', params: { sessionId, update } });
+
+export async function cancelTurn(request, chat, requestId = chat.requestId) {
+  await request.expect(202, '/chats/' + chat.id + '/cancel', { requestId });
+  await waitForState(chat, 'cancelled');
 }
