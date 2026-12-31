@@ -750,7 +750,7 @@ export function createCanvasBroker({
     }
 
     const closed = exports && exports.close();
-    if (!msg.operationKey) return unknown(error);
+    if (!msg.operationKey && (writes || !msg.cancelled)) return unknown(error);
     const partial = writes && error && receiptEvidence(msg.partial, binding, 'partial', operations.length);
     if (writes && error && !partial && !(typeof error === 'string' && rejectedBeforeWrite(msg, binding)))
       return unknown(error);
@@ -810,6 +810,8 @@ export function createCanvasBroker({
       const call = peer.canvasCalls.get(key);
       if (call?.exports) void call.exports.close();
       if (unresolvedReceipt(receipt)) targets.add(peer);
+      // Only writes need to drain late receipts after cancellation.
+      if (call && !receipt.write) call.finish({ cancelled:true, error:'本轮画布读取已取消。' });
     }
     turn.revoked = Promise.all([...targets].map(peer => {
       if (peer.readyState !== 1) return false;

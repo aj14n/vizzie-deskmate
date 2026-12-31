@@ -1090,3 +1090,71 @@ for (const changed of ['text','parent']) test('a changed '+changed+' during font
   assert.equal(canvas.undoSteps(),0);
   await finish();
 });
+
+for (const interrupt of ['manual edit','cancel']) test('nested continuation survives '+interrupt+' and retry',async t=>{
+  const {host,canvas,peer,submit,finish,stop}=await hostedCanvas(t);
+  const first=await submit('Create a card');
+  toolValue(await invokeCanvas(first,
+    {op:'create',type:'FRAME',as:'card',name:'Card',deliverable:true},
+    {op:'create',type:'TEXT',parentId:'@card',props:{characters:'Draft'}}));
+  await finish();
+  const [card]=host.currentPage.children, [title]=card.children;
+  const other=canvas.create('FRAME');
+  host.currentPage.selection=[card];
+  const second=await submit('Revise the title');
+  let delayed;
+  const callId=randomUUID();
+  const edit=(client,id=callId)=>client.callTool({name:'figma_operations',arguments:{
+    callId:id,description:'Edit title',operations:[{op:'set',nodeId:title.id,props:{characters:'Revised'}}],
+  }});
+  if (interrupt==='manual edit') {
+    beforeNextWrite(host,'set',()=>{title.characters='Manual';});
+    const rejected=await edit(second);
+    assert.equal(rejected.isError,true);
+    assert.match(rejected.content[0].text,/再次变化/);
+    assert.equal((await edit(second)).isError,true);
+    await finish();
+  } else {
+    // Deliver the old proof only after cancellation and a new submission.
+    const send=host.ui.postMessage;
+    host.ui.postMessage=message=>{
+      if (message.type==='canvas_result' && !delayed) delayed=message;
+      else send(message);
+    };
+    let settled=false;
+    const pending=edit(second).catch(()=>null).finally(()=>{settled=true;});
+    await until(()=>delayed);
+    assert.equal(delayed.result.results[0].ownerChecks[0].id,card.id);
+    await stop();
+    await until(()=>settled);
+    const stale=await pending;
+    assert.ok(!stale || stale.isError);
+    host.ui.postMessage=send;
+  }
+  assert.equal(canvas.undoSteps(),1);
+  const retry=await submit('Retry title');
+  host.currentPage.selection=[other];
+  if (delayed) {
+    peer.send(delayed);
+    await peer.flush();
+    assert.equal(peer.calls().length,2);
+    assert.equal(title.characters,'Draft');
+  }
+  const id=randomUUID();
+  const result=toolValue(await edit(retry,id));
+  const calls=peer.calls().length;
+  assert.deepEqual(toolValue(await edit(retry,id)),result);
+  assert.equal(peer.calls().length,calls);
+  assert.equal(canvas.undoSteps(),2);
+  if (interrupt==='manual edit') {
+    const copy=host.currentPage.children[2];
+    assert.deepEqual(result.protectedCopies,[copy.id]);
+    assert.equal(result.requiresReadback,true);
+    assert.equal(copy.children[0].characters,'Manual');
+    assert.equal(title.characters,'Manual');
+  } else {
+    assert.equal(title.characters,'Revised');
+  }
+  assert.equal(other.children.length,0);
+  await finish();
+});
