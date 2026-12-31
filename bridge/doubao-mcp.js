@@ -12,13 +12,13 @@ const dimension = {type:'number',exclusiveMinimum:0,maximum:100000};
 export const canvasTools = [{
   name: 'figma_operations',
   description: [
-    '批量读写本轮 Figma 目标。新建单件用 create，填 type、width、height、name、fill、deliverable:true。空页省略坐标居中。图层按用途命名，不写颜色。',
-    '单件改纯色一次 set，填 nodeId、fill、deliverable:true。无选区续改唯一原件直接用 last。必要时同项改自己起的颜色名，保留用户命名。',
-    '成品标 deliverable:true，核对批末 verified 足够就不再 inspect。requiresReadback 需补查，pendingEdits 先读副本再改。text_edit 和 replace_image_fill 也可指定祖先作为成品。',
-    'create 支持 FRAME、RECTANGLE、ELLIPSE、TEXT、COMPONENT、VECTOR、LINE、STAR、POLYGON。parentId 指容器，as 定义 @别名。props 设原生属性，RGB 为 0–1。',
-    'inspect 取 fields 或 children。find 按 type、name、nameContains、textContains 查找。分页从 offset:0 开始，按 next 续查。fonts 按 family 查。main_component 读主组件，instance 创建实例，instance_properties 用 values 修改。',
-    'text_ranges 按 end 续读。text_edit 用 text 替换 UTF-16 区间 [start,end)，省略 end 插入，均省略则追加。可指定 fontName。',
-    'image 新增，replace_image_fill 保留裁切。用 path 或 assetId。多图填 fillIndex（从 0 起）。export_image_fill 导出原图。export 位图可选 scale 或 constraint，最长边 16384，最多 64 MiPixels。导出至 results[].asset，限 64 MB。',
+    '只读批次：唯一选中层用 selected，直接 inspect、find、text_ranges、main_component 或导出。查全部选中层属性仅发一项 inspect，nodeId:selection，指定 fields，不含子层，按选区顺序返回。',
+    '同批用 as 定义 @别名，parentId 指容器。单件直接 create，填 type、width、height、name、fill，空页省略坐标居中。按用途命名，不写颜色。选中单个顶层纯色图形，直接单项 set（selected）改 fill、width、height 或 name，保留用户命名。',
+    '成品标 deliverable:true。results 省略与批末 verified 相同的写入属性；核对足够不再查。requiresReadback 需补查，pendingEdits 先读副本再改。text_edit、replace_image_fill 可标祖先为成品。',
+    'create: FRAME/RECTANGLE/ELLIPSE/TEXT/COMPONENT/VECTOR/LINE/STAR/POLYGON。props 原生属性，RGB 0–1。',
+    'inspect 用 fields、children；find 用 type/name/nameContains/textContains。offset 从 0 按 next 续查。fonts 用 family，instance 创建实例，instance_properties 用 values。',
+    'text_ranges 按 end 续读。text_edit 用 text 替换 UTF-16 [start,end)，缺 end 插入，均缺则追加。可填 fontName。',
+    'image 新增，replace_image_fill 保留裁切，用 path 或 assetId。多图填 fillIndex（从 0 起）。export_image_fill 导原图。export 位图选 scale 或 constraint，边≤16384、≤64 MiPixels。results[].asset 限 64 MB。',
   ].join('\n'),
   inputSchema: {
     type: 'object', additionalProperties:false,
@@ -29,7 +29,7 @@ export const canvasTools = [{
           type: 'object', required:['op'],
           properties: {
             op:{type:'string',enum:OPERATION_KINDS},
-            nodeId:{type:'string',description:'图层 ID、page 或 @别名。单一纯色图形改色也可用 selected（发送时唯一选中）或 last（无选区且上一件已核实、未变化）。'},
+            nodeId:{type:'string',description:'图层 ID、page 或 @别名。selected 指发送时唯一选中；last 仅限无选区续改上一件已核实且未变化的纯色图形颜色。'},
             type:{type:'string'},name:{type:'string'},family:{type:'string'},
             width:dimension,height:dimension,parentId:{type:'string'},values:{type:'object'},
             fill:{type:'string',pattern:'^#[0-9a-fA-F]{6}$',description:'纯色 #RRGGBB，与 props.fills 互斥。'},
@@ -68,7 +68,7 @@ export const canvasTools = [{
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
 }, {
   name: 'figma_context',
-  description: '读取发送时的页面、视口和选区。live 含当前图层和子层的 ID、文字、字号、位置及尺寸。改稿目标清楚且信息足够时，直接用这些 ID 调 figma_operations，无需另查文件。livePartial 表示摘要不全，liveCanvas 只表示连接状态。传 nodeId 可取选中层文字与预览，截断后用 text_ranges 续读。',
+  description: '发送时的页面、视口、选区；live 为当前图层及子层摘要，信息足够直接按 ID 改稿。livePartial 表示不全，liveCanvas 仅连接状态。传 nodeId 取选中层文字与预览，截断用 text_ranges 续读。',
   inputSchema: { type: 'object', additionalProperties: false, properties: { nodeId: { type: 'string' } } },
   annotations: { readOnlyHint: true },
 }, {

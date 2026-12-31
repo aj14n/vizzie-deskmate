@@ -159,7 +159,7 @@ export async function executeOperations(host:PluginAPI,binding:Binding,operation
         const node = nodes.get(color.nodeId) as SceneNode;
         const shape = solidShapeState(node);
         if (!shape || (color.selected ? shape !== limits.target?.shape : node.x !== color.x || node.y !== color.y)) {
-          throw Error('图层已变化或不适合快捷改色，请重新读取现稿。');
+          throw Error('图层已变化或不适合快捷修改，请重新读取现稿。');
         }
       }
       if (limits.guard?.center && page.children.length) throw Error('页面已有设计，请先查看现稿并指定空白位置。');

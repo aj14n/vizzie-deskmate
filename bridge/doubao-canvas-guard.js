@@ -202,14 +202,19 @@ export function lastVerifiedOutput(chat, binding) {
   return last;
 }
 
-export function bindColorTarget(chat, binding, operations) {
+export function bindShapeTarget(chat, binding, operations) {
   const short = operations.find(op => op.nodeId === 'last' || op.nodeId === 'selected');
   if (!short) return;
   const reject = () => { throw Error('无法核对唯一的纯色图层，未修改。请用 figma_context 查看本轮目标。'); };
-  if (operations.length !== 1 || short.op !== 'set' || short.props?.fills?.length !== 1 ||
-      short.props.fills[0].type !== 'SOLID' || short.width !== undefined || short.height !== undefined ||
-      Object.keys(short.props).some(key => key !== 'name' && key !== 'fills')) reject();
   const selected = short.nodeId === 'selected';
+  const {fills, ...rest} = short.props ?? {};
+  if (operations.length !== 1 || short.op !== 'set' ||
+      Object.keys(rest).some(key => key !== 'name')) reject();
+  // Only the pinned selection has a full send-time shape snapshot. Keep
+  // the unselected "last" shortcut limited to its original color edit.
+  const resize = short.width !== undefined || short.height !== undefined;
+  if (fills !== undefined && (fills.length !== 1 || fills[0].type !== 'SOLID')) reject();
+  if (!selected && (resize || !fills)) reject();
   const last = !selected && binding.nodes.length === 0 && lastVerifiedOutput(chat, binding);
   const nodeId = selected ? binding.nodes.length === 1 && binding.nodes[0].id : last?.id;
   if (!validNodeId(nodeId)) reject();

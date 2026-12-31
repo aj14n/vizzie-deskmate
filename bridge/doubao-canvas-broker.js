@@ -8,10 +8,10 @@ import {
   checkWriteIntent,
   protectOriginals,
   recordCopies,
-  bindColorTarget,
+  bindShapeTarget,
   lastVerifiedOutput,
 } from './doubao-canvas-guard.js';
-import { appendReadback, acceptReadback, createsNode, createsOutput, toolResult } from './doubao-canvas-tools.js';
+import { appendReadback, acceptReadback, bindSelectionReads, createsNode, createsOutput, toolResult } from './doubao-canvas-tools.js';
 import { ownsWorkspace } from './doubao-workspace.js';
 import {
   AXIS_SIZING_FIELDS,
@@ -558,14 +558,15 @@ export function createCanvasBroker({
     if (writes && turn.selection.detached) throw Error('这条消息没有附带画布，不能修改图层。');
     const checkWrite = writes && claimWrite();
     let expiresAt = Date.now() + 45000;
-    let operations = [...args.operations];
+    let operations = bindSelectionReads(args.operations, binding.nodes, writes);
     const guard = {};
     let protection;
     if (writes) {
       checkWriteIntent(args.operations, turn.prompt);
       turn.scope ??= writeScope(chat, binding.fileKey);
       guard.created = [...turn.scope.created];
-      guard.color = bindColorTarget(chat, binding, args.operations);
+      // Protocol 6 calls the solid-shape snapshot guard "color".
+      guard.color = bindShapeTarget(chat, binding, args.operations);
     }
     for (const [index, operation] of args.operations.entries()) {
       if (operation.op !== 'image' && operation.op !== 'replace_image_fill') continue;
@@ -793,7 +794,7 @@ export function createCanvasBroker({
     }
     if (failure) throw Error(failure);
     // Internal reads bind a call ID too, but only MCP operations can replay it.
-    const reply = toolResult(result, receipt.inputCount);
+    const reply = toolResult(result, plan);
     if (replayable) entry.result = reply;
     return reply;
   }

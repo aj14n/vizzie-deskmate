@@ -3,6 +3,29 @@ import { READABLE_FIELDS, validNodeId } from './doubao-operation-contract.js';
 export const createsOutput = op => ['create', 'clone', 'instance', 'image'].includes(op.op);
 export const createsNode = op => createsOutput(op) || op.op === 'component_from_node';
 
+// Resolve only read-only batches against the immutable send-time selection.
+// A flat selection query keeps one result per layer, in selection order.
+export function bindSelectionReads(operations, nodes, writes) {
+  const query = operations.find(op => op.nodeId === 'selection');
+  if (query) {
+    if (operations.length !== 1 || query.op !== 'inspect' || query.children || !nodes.length ||
+        nodes.some(node => !validNodeId(node.id))) {
+      throw Error('selection 仅用于单项 inspect 读取非空选区本身。请用 figma_context 确认目标。');
+    }
+    return nodes.map(({id}) => ({op:'inspect', nodeId:id, fields:query.fields}));
+  }
+  if (writes) return [...operations];
+  for (const op of operations) {
+    if (op.nodeId !== 'selected') continue;
+    if (nodes.length !== 1 || !validNodeId(nodes[0].id) ||
+        !['inspect','find','text_ranges','main_component','export','export_image_fill'].includes(op.op)) {
+      throw Error('需要唯一选中图层。请用 figma_context 确认目标。');
+    }
+    op.nodeId = nodes[0].id;
+  }
+  return operations;
+}
+
 const contextFields = ['name','x','y','width','height','characters','fontName','fontSize',
   'textAutoResize','fills','layoutMode','visible','locked','cornerRadius'];
 
@@ -127,8 +150,20 @@ export function acceptReadback(result, plan) {
   }
 }
 
-export function toolResult(result, count) {
-  if (!result?.verified || count === undefined) return result;
-  // Keep aliases, exports and explicit reads available for later operations.
-  return {...result, results:result.results.slice(0,count)};
+export function toolResult(result, plan) {
+  if (!result?.verified || !plan) return result;
+  const results = result.results.slice(0,plan.count);
+  // Only successful readbacks correspond one-to-one with the plan. Keep
+  // intermediate values that differ, explicit reads, IDs and asset metadata.
+  if (!result.requiresReadback) {
+    for (const [offset,{index}] of plan.readbacks.entries()) {
+      const verified = result.verified[offset];
+      const item = {...results[index]};
+      for (const key of Object.keys(item)) {
+        if (key !== 'id' && item[key] === verified[key]) delete item[key];
+      }
+      results[index] = item;
+    }
+  }
+  return {...result, results};
 }
