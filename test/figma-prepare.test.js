@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
-import { scratch } from './doubao-release-fixture.js';
+import { scratch } from './scratch.js';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -31,7 +31,7 @@ test('the built panel has one auditable message target matching the manifest', a
 });
 
 test('the packaged panel requires the registered plugin, stable channel and no Latest or REST API', async t => {
-  const root = await scratch(t);
+  const root = scratch(t);
   const { panel } = artifact();
   for (const [name, bytes] of Object.entries(panel)) await fs.writeFile(path.join(root, name), bytes);
   assert.deepEqual(await readPanel(root), panel);
@@ -66,7 +66,7 @@ test('the packaged panel requires the registered plugin, stable channel and no L
 });
 
 test('portable output has verifiable hashes and safely reuses identical files', async t => {
-  const root = await scratch(t);
+  const root = scratch(t);
   const bundle = artifact();
   const [output, repeated] = await Promise.all([writeArtifact(root, commit, bundle), writeArtifact(root, commit, bundle)]);
   assert.equal(repeated, output);
@@ -87,7 +87,7 @@ test('portable output has verifiable hashes and safely reuses identical files', 
 });
 
 test('unrelated files at the output path are preserved', async t => {
-  const root = await scratch(t);
+  const root = scratch(t);
   const existing = path.join(root, 'vizzie-deskmate-figma-' + commit);
   await fs.mkdir(existing);
   await fs.writeFile(path.join(existing, 'unrelated.txt'), 'leave this alone');

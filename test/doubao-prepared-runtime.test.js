@@ -8,11 +8,12 @@ import {
   stageNode,
 } from '../scripts/setup/prepared-runtime.mjs';
 import { platform } from '../scripts/doubao-files.mjs';
-import { scratch, catalogFor, writeTestRelease } from './doubao-release-fixture.js';
+import { scratch } from './scratch.js';
+import { catalogFor, writeTestRelease } from './doubao-release-fixture.js';
 import { sha256, zipFiles } from '../scripts/release-archive.mjs';
 
 test('Node reuse survives unrelated connector changes and never overwrites a corrupted in-use runtime', async (t) => {
-  const base = await scratch(t, 'vd-node-');
+  const base = scratch(t, 'vd-node-');
   const archive = await zipFiles({
     [process.platform === 'win32' ? 'node.exe' : 'node']: 'node',
     LICENSE: 'node license',
@@ -46,7 +47,7 @@ test('Node reuse survives unrelated connector changes and never overwrites a cor
 });
 
 test('a candidate extracts dependencies only from its verified production archive', async (t) => {
-  const directory = await scratch(t);
+  const directory = scratch(t);
   const { version, proof } = await writeTestRelease(directory);
   const archive = path.join(directory, 'production.zip');
   const bytes = await fs.readFile(archive);
@@ -64,7 +65,7 @@ test('a candidate extracts dependencies only from its verified production archiv
 });
 
 test('background setup keeps the approved platform launcher for offline recovery, never reuses altered bytes', async (t) => {
-  const base = await scratch(t, 'vd-launcher-');
+  const base = scratch(t, 'vd-launcher-');
   const bytes = Buffer.from('launcher');
   const entry = { size: bytes.length, sha256: sha256(bytes) };
   const catalog = { scripts: { [platform]: entry } };

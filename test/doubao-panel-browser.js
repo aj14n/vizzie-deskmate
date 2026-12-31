@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { scratch } from './scratch.js';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -117,8 +117,7 @@ export async function runPanel(t, scenario, setup, width) {
   if (!process.env.CI && !chrome) return t.skip('requires Chrome or CHROME_BIN');
   assert.ok(chrome, 'set CHROME_BIN to run panel tests');
   assert.ok(existsSync(panel), 'build the panel with npm run build first');
-  const dir = mkdtempSync(join(tmpdir(), 'vd-panel-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = scratch(t, 'vd-panel-');
   const file = join(dir, 'panel.html');
   const html = readFileSync(panel, 'utf8').replace('<head>', () => '<head><script>(' + launch + ')(' + scenario + ',' + setup + ')</script>');
   // Headless Chrome enforces a 500px minimum window width. An iframe uses the actual plugin viewport.

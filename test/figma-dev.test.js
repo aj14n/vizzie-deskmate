@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
-import { scratch, testRelease } from './doubao-release-fixture.js';
+import { scratch } from './scratch.js';
+import { testRelease } from './doubao-release-fixture.js';
 import path from 'node:path';
 import test from 'node:test';
 import { VERSION } from '../bridge/doubao-version.js';
@@ -10,7 +11,7 @@ import { sha256, zipFiles } from '../scripts/release-archive.mjs';
 import { CONNECTOR_PORT, DEV_SETUP } from '../src/doubao-plugin-config.js';
 
 async function fixture(t, version = VERSION) {
-  const root = await scratch(t, 'vd-dev-build-');
+  const root = scratch(t, 'vd-dev-build-');
   const bytes = await zipFiles(await testRelease(version));
   const filename = 'local.zip', hash = sha256(bytes), archive = path.join(root, filename);
   await fs.writeFile(archive, bytes);

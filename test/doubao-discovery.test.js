@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
-import os from 'node:os';
+import { scratch } from './scratch.js';
 import path from 'node:path';
 import { panelSkills } from '../src/v7-catalog.js';
 import { clearAccountSkillCache, discoverAccountSkills, resolveAccountSkill, skillAccountScope } from '../bridge/doubao-discovery.js';
@@ -20,8 +20,7 @@ async function writeSkill(dir, name, text) {
 }
 
 test('tier and display order are independent of installation source', async t => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-account-skills-'));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const root = scratch(t, 'vd-account-skills-');
   const workspace = path.join(root, 'agent_mode/123/workspace');
   const remote = path.join(workspace, '.skills'), personal = path.join(workspace, '.user_skills');
   const write = (dir, name, tier, order) => writeSkill(dir, name,
@@ -46,8 +45,7 @@ test('tier and display order are independent of installation source', async t =>
 });
 
 test('same-name selections are resolved against the current source even inside the display cache lifetime', async t => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-source-'));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const root = scratch(t, 'vd-source-');
   const workspace = path.join(root, 'agent_mode/123/workspace');
   const entry = { name: 'shared', id: 'e1', skill_source_type: 'ENTERPRISE', status: 'READY' };
   await recordInstall(root, workspace, [entry]);
@@ -76,8 +74,7 @@ test('same-name selections are resolved against the current source even inside t
 
 test('discoverAccountSkills caches scans until invalidated', async t => {
   clearAccountSkillCache();
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-account-cache-'));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const root = scratch(t, 'vd-account-cache-');
   const workspace = path.join(root, 'agent_mode/123/workspace');
   await writeSkill(path.join(workspace, '.skills'), 'demo', '---\nname: demo\ndescription: v1\n---\n');
   await recordInstall(root, workspace, [
@@ -97,10 +94,8 @@ test('discoverAccountSkills caches scans until invalidated', async t => {
 
 test('discoverAccountSkills rejects invalid userId and skips symlink escapes', async t => {
   clearAccountSkillCache();
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-account-guard-'));
-  const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-account-outside-'));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
-  t.after(() => fs.rm(outside, { recursive: true, force: true }));
+  const root = scratch(t, 'vd-account-guard-');
+  const outside = scratch(t, 'vd-account-outside-');
   await assert.rejects(discoverAccountSkills('not-digits', [], root), /无效/);
 
   const workspace = path.join(root, 'agent_mode/123/workspace');

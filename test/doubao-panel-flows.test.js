@@ -1,6 +1,10 @@
 import test from 'node:test';
 import { runPanel } from './doubao-panel-browser.js';
 
+function flowTest(name, width, scenario) {
+  test(name, t => runPanel(t, scenario, panel, width));
+}
+
 // Only model the external boundaries. All navigation and edits exercise the
 // bundled panel, including the real WebSocket and host message handlers.
 async function panel({ $, native, check, tick, connector, editor }) {
@@ -169,8 +173,8 @@ async function home({ $, tick, check, start, routes, calls, click, turns, starte
   check(outgoing.filter(m => m.type === 'target').map(m => m.pageId).join() === 'page,second', 'wrong target registration');
 }
 
-for (const width of [320, 400]) test(`history stays complete when ${width === 320 ? 'paging' : 'reset'} finishes last`, t =>
-  runPanel(t, async ({ $, start, open, routes, tick, click, input, editor, sockets, check }) => {
+for (const width of [320, 400]) flowTest(`history stays complete when ${width === 320 ? 'paging' : 'reset'} finishes last`, width,
+  async ({ $, start, open, routes, tick, click, input, editor, sockets, check }) => {
     const slow = Promise.withResolvers(), resetLast = innerWidth === 400;
     const page = (seq, text, before) => ({
       before, state:'done', seq:302, events:[
@@ -205,7 +209,7 @@ for (const width of [320, 400]) test(`history stays complete when ${width === 32
     const log = $('#messages-area').innerText;
     check(log.includes('最新一轮') && editor().textContent === '保留草稿', 'lost latest turn or local draft');
     check(log.includes(resetLast ? '补回的答复' : '中间一轮'), 'stale response hid history');
-  }, panel, width));
+  });
 
 async function history({ $, start, open, a, b, routes, click, check, input, editor, calls, turns, outgoing, emit, px, radius, geometry, tick, copied }) {
   await start();
@@ -262,8 +266,8 @@ async function history({ $, start, open, a, b, routes, click, check, input, edit
 }
 
 for (const width of [320, 400]) {
-  test(`editable home, IME, permissions and manual follow-up at ${width}px`, t => runPanel(t, home, panel, width));
-  test(`paged history, rename and read-only boundaries at ${width}px`, t => runPanel(t, history, panel, width));
+  flowTest(`editable home, IME, permissions and manual follow-up at ${width}px`, width, home);
+  flowTest(`paged history, rename and read-only boundaries at ${width}px`, width, history);
 }
 
 async function onboarding({ $, check, start, routes, current, capabilities, token, copied, host, calls, click, wake, tick, px, geometry }) {
@@ -513,12 +517,12 @@ async function account({ $, check, start, open, routes, capabilities, sockets, h
 
 for (const width of [320, 400]) {
   for (const flow of [onboarding, upgradeGuide, migration, repair, account]) {
-    test(`${flow.name} uses the built panel at ${width}px`, t => runPanel(t, flow, panel, width));
+    flowTest(`${flow.name} uses the built panel at ${width}px`, width, flow);
   }
 }
 
-test('late assistant output stays with the original request and a timeout remains copyable', t =>
-  runPanel(t, async ({ $, check, start, open, a, emit, beginTurn, input, turns, copied, tick }) => {
+flowTest('late assistant output stays with the original request and a timeout remains copyable', 320,
+  async ({ $, check, start, open, a, emit, beginTurn, input, turns, copied, tick }) => {
     await start();
     await open('A');
     await beginTurn(a, 'job', '请助手想个名字', {sessionId:'shared'});
@@ -541,10 +545,10 @@ test('late assistant output stays with the original request and a timeout remain
     replies[2].querySelector('.vd-exec-toggle').click();
     await tick();
     check($('.vd-exec-badge') && $('.vd-exec-steps li') && $('.vd-exec-count')?.innerText.includes('步'), 'missing execution details or step count');
-  }, panel, 320));
+  });
 
-test('pending assets cannot be inserted, confirmed output is only located, and files retry independently', t =>
-  runPanel(t, async ({ $, check, start, open, a, emit, beginTurn, routes, native, host, click, tick, geometry, nextPlacement, calls }) => {
+flowTest('pending assets cannot be inserted, confirmed output is only located, and files retry independently', 320,
+  async ({ $, check, start, open, a, emit, beginTurn, routes, native, host, click, tick, geometry, nextPlacement, calls }) => {
     await start();
     await open('A');
     const assetId = 'a'.repeat(64), previewId = 'b'.repeat(64);
@@ -627,10 +631,10 @@ test('pending assets cannot be inserted, confirmed output is only located, and f
     await tick();
     check($('.vd-img-canvas-btn:enabled')?.innerText.includes('定位图层') && $('#vd-toast')?.innerText === '已定位「preview.png」',
       'lost receipt did not resolve to the indexed layer');
-  }, panel, 320));
+  });
 
-test('unpaired local connector offers one authorization action without exposing the composer', t =>
-  runPanel(t, async ({ $, start, calls, check, routes, token, geometry, editor, px, radius, click, tick, host, wake }) => {
+flowTest('unpaired local connector offers one authorization action without exposing the composer', 320,
+  async ({ $, start, calls, check, routes, token, geometry, editor, px, radius, click, tick, host, wake }) => {
     await start({});
     const action = '.vd-service button';
     check(!editor().isContentEditable && $(action)?.innerText.includes('复制授权指令') &&
@@ -655,10 +659,10 @@ test('unpaired local connector offers one authorization action without exposing 
     await wake();
     check(editor().isContentEditable && !$('.vd-service') && !calls('/chats').some(r => r.method === 'POST'),
       'authorization did not recover the blank editor');
-  }, panel, 320));
+  });
 
-test('capacity rejection leaves a local draft, separate from read-only history and a new chat', t =>
-  runPanel(t, async ({ $, start, routes, click, tick, editor, input, turns, calls, check, a, open, wake, outgoing, capabilities, sockets }) => {
+flowTest('capacity rejection leaves a local draft, separate from read-only history and a new chat', 400,
+  async ({ $, start, routes, click, tick, editor, input, turns, calls, check, a, open, wake, outgoing, capabilities, sockets }) => {
     await start();
     await input('没占名额');
     routes['POST /chats/C/turn'] = () => Response.json({ error:'已有 4 个任务在运行' }, {status:409});
@@ -701,10 +705,10 @@ test('capacity rejection leaves a local draft, separate from read-only history a
     routes['/capabilities'] = capabilities;
     await wake();
     check(!editor().textContent && !$(local) && turns().length === 1, 'a confirmed switch kept unbound home data or sent a turn');
-  }, panel, 400));
+  });
 
-test('attachment limits apply before reads and accepted chips stay on their original draft', t =>
-  runPanel(t, async ({ $, start, check, click, open, attach }) => {
+flowTest('attachment limits apply before reads and accepted chips stay on their original draft', 320,
+  async ({ $, start, check, click, open, attach }) => {
     await start();
     const reads = [];
     const reader = FileReader.prototype.readAsDataURL;
@@ -731,10 +735,10 @@ test('attachment limits apply before reads and accepted chips stay on their orig
     check(reads.length === 10 && document.querySelectorAll('.vd-draft-chip').length === 8 &&
       $('.vd-notice')?.innerText.includes('8 个附件') && list.scrollTop + list.clientHeight >= list.scrollHeight - 1,
       'count limit or newest attachment outside scroller');
-  }, panel, 320));
+  });
 
-test('live and replayed starts update shared permissions without consuming a newer local choice', t =>
-  runPanel(t, async ({ $, start, click, input, turns, check, open, a, emit, beginTurn, routes, sockets, tick, wake, accept }) => {
+flowTest('live and replayed starts update shared permissions without consuming a newer local choice', 400,
+  async ({ $, start, click, input, turns, check, open, a, emit, beginTurn, routes, sockets, tick, wake, accept }) => {
     accept('A');
     a.permissionMode = 'always_allow';
     const mode = () => $('#run-settings-btn').title;
@@ -783,10 +787,10 @@ test('live and replayed starts update shared permissions without consuming a new
     check(third.permissionMode === 'ask_risky', 'next choice was not sent');
     await beginTurn(a, third.requestId, third.prompt, {permissionMode:'ask_always'});
     check(mode().includes('始终询问'), 'native fallback not reflected');
-  }, panel, 400));
+  });
 
-test('a lost Doubao login protects the draft and leaves Codex available for a new chat', t =>
-  runPanel(t, async ({ $, start, open, click, input, editor, routes, capabilities, sockets, tick, check, wake, a, turns }) => {
+flowTest('a lost Doubao login protects the draft and leaves Codex available for a new chat', 400,
+  async ({ $, start, open, click, input, editor, routes, capabilities, sockets, tick, check, wake, a, turns }) => {
     const codex = { ...capabilities, agent:'codex', accountScope:'native', permissionOptions:[],
       models:[{ agent:'codex', id:'other', name:'Native' }], preferred:{ model:'other' } };
     capabilities.codex = codex;
@@ -808,10 +812,10 @@ test('a lost Doubao login protects the draft and leaves Codex available for a ne
     await wake();
     await open('A');
     check(editor().textContent === '原对话草稿' && !turns().length, 'original draft lost or replayed');
-  }, panel, 400));
+  });
 
-test('the first confirmed native mode survives capability changes on the same panel', t =>
-  runPanel(t, async ({ $, start, input, click, turns, check, emit, beginTurn, capabilities, wake, accept }) => {
+flowTest('the first confirmed native mode survives capability changes on the same panel', 320,
+  async ({ $, start, input, click, turns, check, emit, beginTurn, capabilities, wake, accept }) => {
     accept('C');
     const options = capabilities.permissionOptions;
     capabilities.permissionOptions = options.filter(item => item.value !== 'always_allow');
@@ -828,10 +832,10 @@ test('the first confirmed native mode survives capability changes on the same pa
     await input('继续');
     await click('#send-btn');
     check(!Object.hasOwn(turns().at(-1).body,'permissionMode'), 'reset mode on an existing session');
-  }, panel, 320));
+  });
 
-test('a verified empty first request returns to local drafts and never retries on wake', t =>
-  runPanel(t, async ({ $, start, click, input, routes, turns, calls, open, wake, editor, check, tick }) => {
+flowTest('a verified empty first request returns to local drafts and never retries on wake', 320,
+  async ({ $, start, click, input, routes, turns, calls, open, wake, editor, check, tick }) => {
     await start();
     routes['POST /chats/C/turn'] = () => { throw Error('network'); };
     routes['/chats/C'] = {id:'C',events:[],requests:{},seq:0,state:'idle'};
@@ -847,10 +851,10 @@ test('a verified empty first request returns to local drafts and never retries o
     check(turns().length === 1 && calls('/chats/C').length === 1 &&
       calls('/chats').filter(r => r.method === 'POST').length === 1, 'replayed a confirmed miss');
     check(editor().textContent === '断线前写的', 'draft not reachable after switching chats');
-  }, panel, 320));
+  });
 
-test('first-send recovery requires explicit evidence after restart and keeps each draft reachable', t =>
-  runPanel(t, async ({ $, start, click, input, routes, turns, calls, open, wake, editor, check, tick, sockets, current }) => {
+flowTest('first-send recovery requires explicit evidence after restart and keeps each draft reachable', 400,
+  async ({ $, start, click, input, routes, turns, calls, open, wake, editor, check, tick, sockets, current }) => {
     await start();
     routes['POST /chats/C/turn'] = () => { sockets.at(-1).close(); throw Error('network'); };
     routes['/chats/C'] = () => Response.json({error:'暂时无法读取'}, {status:404});
@@ -875,10 +879,10 @@ test('first-send recovery requires explicit evidence after restart and keeps eac
       $(local).textContent.includes('新的首页草稿'), 'a confirmed missing chat blocked sending or overwrote a different home draft');
     await open('A');
     check(editor().textContent === '另一段对话' && turns().length === 1, 'another chat affected or first request replayed');
-  }, panel, 400));
+  });
 
-test('a background first send can settle outside the latest page without losing later typing', t =>
-  runPanel(t, async ({ $, start, input, click, open, routes, turns, editor, check, a, accept, host }) => {
+flowTest('a background first send can settle outside the latest page without losing later typing', 400,
+  async ({ $, start, input, click, open, routes, turns, editor, check, a, accept, host }) => {
     const pending = Promise.withResolvers();
     await start();
     routes['POST /chats/C/turn'] = () => pending.promise;
@@ -901,10 +905,10 @@ test('a background first send can settle outside the latest page without losing 
     accept('C');
     await click('#send-btn');
     check(turns().length === 2 && turns()[1].body.prompt === '下一版' && turns()[1].body.requestId !== requestId, 'replayed first send');
-  }, panel, 400));
+  });
 
-test('a retry captures the selected title before confirming the first send was absent', t =>
-  runPanel(t, async ({start,open,input,click,check,turns,a,routes,accept,selection,host,tick}) => {
+flowTest('a retry captures the selected title before confirming the first send was absent', 400,
+  async ({start,open,input,click,check,turns,a,routes,accept,selection,host,tick}) => {
     a.requests = {};
     await start(undefined,[{id:'a',name:'Spring',type:'TEXT'}]);
     await open('A');
@@ -922,10 +926,10 @@ test('a retry captures the selected title before confirming the first send was a
     const retry = turns()[1]?.body, binding = host.findLast(m => m.type === 'bind-page');
     check(retry?.selection.nodes[0].id === 'a' && retry.requestId === turns()[0].body.requestId, 'wrong retry target');
     check(binding?.requestId === retry.requestId && binding.snapshotId !== binding.requestId,'stale binding');
-  }, panel, 400));
+  });
 
-test('a first turn accepted before disconnect is read back without dispatching or erasing a newer draft', t =>
-  runPanel(t, async ({ $, start, click, input, routes, turns, calls, wake, editor, check, tick, sockets, current, host }) => {
+flowTest('a first turn accepted before disconnect is read back without dispatching or erasing a newer draft', 400,
+  async ({ $, start, click, input, routes, turns, calls, wake, editor, check, tick, sockets, current, host }) => {
     await start();
     routes['POST /chats/C/turn'] = () => { sockets.at(-1).close(); throw Error('lost response'); };
     routes['/chats/C'] = () => { throw Error('offline'); };
@@ -950,10 +954,10 @@ test('a first turn accepted before disconnect is read back without dispatching o
       !$('#send-btn').disabled && turns().length === 1 && !$('.vd-drawer-item-main:not([data-chat-id])'),
       'journal recovery replayed or misclassified an accepted first request');
     check(released() && calls('/chats').filter(r => r.method === 'POST').length === 1, 'replay kept its page or reserved another chat');
-  }, panel, 400));
+  });
 
-test('only a verified new instance can restore a shorter journal without losing visible text', t =>
-  runPanel(t, async ({ $, start, click, input, routes, turns, a, b, open, wake, editor, emit, check, tick, sockets, current, copied }) => {
+flowTest('only a verified new instance can restore a shorter journal without losing visible text', 400,
+  async ({ $, start, click, input, routes, turns, a, b, open, wake, editor, emit, check, tick, sockets, current, copied }) => {
     const id = 'original';
     const events = [
       {seq:1,kind:'user',requestId:id,at:Date.now(),data:{text:'画一个圆'}},
@@ -996,10 +1000,10 @@ test('only a verified new instance can restore a shorter journal without losing 
     await emit(durable,'native_history',{sessionId:'same',answers:[{messageId:'color',text:'圆形是蓝色的，已完成',final:true}],tools:[]},id,durable.state);
     check(log().includes('圆形是蓝色的，已完成') && log().split('圆形是蓝色的').length === 2 &&
       !$('#send-btn').disabled && !turns().length, 'reused seq duplicated or discarded a recovered response');
-  }, panel, 400));
+  });
 
-test('background assistant indicators expire without a final socket notification', t =>
-  runPanel(t, async ({ $, start, a, open, emit, beginTurn, tick, input, check, turns }) => {
+flowTest('background assistant indicators expire without a final socket notification', 320,
+  async ({ $, start, a, open, emit, beginTurn, tick, input, check, turns }) => {
     await start();
     await open('A');
     await input('下个任务');
@@ -1015,10 +1019,10 @@ test('background assistant indicators expire without a final socket notification
     await tick(1700);
     check(!labels().length && !$('#send-btn').disabled && !turns().length &&
       $('#messages-area').innerText.includes('未收到最终回复'), 'idle connection kept an expired assistant');
-  }, panel, 320));
+  });
 
-test('collapsed models keep their selection and both connected agents remain visible', t =>
-  runPanel(t, async ({ $, start, capabilities, click, check, geometry, px }) => {
+flowTest('collapsed models keep their selection and both connected agents remain visible', 320,
+  async ({ $, start, capabilities, click, check, geometry, px }) => {
     capabilities.codex = { ...capabilities, agent:'codex', accountScope:'native', permissionOptions:[],
       models:[{ agent:'codex', id:'other', name:'Native' }], preferred:{ model:'other' } };
     await start();
@@ -1033,10 +1037,10 @@ test('collapsed models keep their selection and both connected agents remain vis
     await click('#settings-btn');
     check($('.vd-topo-state').innerText.includes('2 个 Agent') && $('.vd-topo-graph').innerText.includes('Codex'), 'missing agent');
     geometry();
-  }, panel, 320));
+  });
 
-test('a hundred delivered files share one collapsed list while single downloads remain direct', t =>
-  runPanel(t, async ({ $, start, a, check, open, click }) => {
+flowTest('a hundred delivered files share one collapsed list while single downloads remain direct', 400,
+  async ({ $, start, a, check, open, click }) => {
     for (const n of [1, 100]) {
       const add = (kind, data) => a.events.push({ kind, data, seq:++a.seq, requestId:String(n), at:Date.now() });
       add('user', {text:'Export'});
@@ -1051,10 +1055,10 @@ test('a hundred delivered files share one collapsed list while single downloads 
     list.scrollTop = list.scrollHeight;
     check(list.clientHeight === 220 && list.children.length === 100 && list.lastElementChild.innerText.includes('100.pdf')
       && list.lastElementChild.getBoundingClientRect().bottom <= list.getBoundingClientRect().bottom + 1, 'last export unreachable');
-  }, panel, 400));
+  });
 
-test('an unfamiliar permission on a restored chat cannot leak the previous tooltip', t =>
-  runPanel(t, async ({ $, start, capabilities, a, open, check }) => {
+flowTest('an unfamiliar permission on a restored chat cannot leak the previous tooltip', 320,
+  async ({ $, start, capabilities, a, open, check }) => {
     capabilities.permissionOptions.push({value:'future_mode'});
     a.permissionMode = 'future_mode';
     await start();
@@ -1062,4 +1066,4 @@ test('an unfamiliar permission on a restored chat cannot leak the previous toolt
     await open('A');
     check($('#run-settings-btn').title === 'Model' && $('#run-settings-btn').getAttribute('aria-label') === '运行设置',
       'unknown permission left stale or missing labels');
-  }, panel, 320));
+  });

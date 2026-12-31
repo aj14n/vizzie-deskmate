@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { tmpdir } from 'node:os';
+import { scratch } from './scratch.js';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DoubaoStore } from '../bridge/doubao-store.js';
@@ -9,8 +9,7 @@ import { journalRoute, prependPage, rememberEvents } from '../src/doubao-session
 import { doubaoReplies } from '../bridge/doubao-reply.js';
 
 function fixture(t) {
-  const root = fs.mkdtempSync(join(tmpdir(), 'vd-chat-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const root = scratch(t, 'vd-chat-');
   const restart = (user = 'example') => new DoubaoStore(root, user);
   return { store: restart(), restart };
 }

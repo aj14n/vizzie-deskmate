@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
-import os from 'node:os';
+import { scratch } from './scratch.js';
 import path from 'node:path';
 import { skillVisuals } from '../bridge/doubao-skill-visuals.js';
 import { panelSkills, featuredSkills } from '../src/v7-catalog.js';
@@ -77,8 +77,7 @@ const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 11 11"><rect w
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII=', 'base64');
 
 test('fixed local assets fall back independently without changing skill eligibility', async t => {
-  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'vd-display-')));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const root = await fs.realpath(scratch(t, 'vd-display-'));
   const dir = path.join(root, 'skills/check'), vd = path.join(dir,'vd');
   await fs.mkdir(vd, { recursive: true });
   const icon = path.join(vd, 'icon.svg'), alternate = path.join(vd, 'icon.png'), art = path.join(vd, 'artwork.png');
