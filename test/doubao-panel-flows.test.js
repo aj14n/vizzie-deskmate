@@ -259,7 +259,10 @@ async function history({ $, start, open, a, b, routes, click, check, input, edit
   check($('.vd-readonly button').innerText.includes('新建会话') && px('.vd-readonly button','height') === 26 &&
     px('.vd-readonly button','borderRadius') === 8, 'read-only button style');
   const line = $('.vd-readonly');
-  check(getComputedStyle(line,'::before').width === getComputedStyle(line,'::after').width, 'unequal rules');
+  const before = parseFloat(getComputedStyle(line, '::before').width);
+  const after = parseFloat(getComputedStyle(line, '::after').width);
+  // Equal flex items can differ by one Blink layout unit (1/64px), rounded by CSSOM.
+  check(before > 0 && after > 0 && Math.abs(before - after) <= 0.017, `unequal rules: ${before}px vs ${after}px`);
   geometry();
   await click('.vd-readonly button');
   check(!editor().innerText && !turns().length && !calls('/chats').some(r => r.method === 'POST'), 'read-only was rebound or copied');
