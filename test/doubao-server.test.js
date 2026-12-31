@@ -2568,7 +2568,7 @@ test('a nested edit respects one decision per change of the enclosing frame',asy
   const bridge = await chatFixture(t);
   const {request,fake,chat,route,submit} = bridge;
   chat.delivery={fileKey:selection.fileKey,pageId:selection.pageId,startSeq:0,items:[
-    {key:'one',name:'One',nodeId:'4:21',signature:'original',type:'FRAME',state:'verified'},
+    {key:'one',name:'One',nodeId:'4:21',signature:'v3:original',type:'FRAME',state:'verified'},
   ]};
   const peer=await canvasPeer(t,bridge,selection);
   let cursor=0;
@@ -2576,6 +2576,8 @@ test('a nested edit respects one decision per change of the enclosing frame',asy
     await until(()=>peer.calls().length===cursor+1);
     const call=peer.calls()[cursor++];
     assert.equal(call.operations[0].op,op);
+    // Simulate an older panel that returns ancestry without owner proofs.
+    if (op==='inspect') assert.deepEqual(call.operations[0].checkOwners,['4:21']);
     peer.reply(call,[result]);
   };
   for(const allowed of [false,true]){

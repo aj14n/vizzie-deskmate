@@ -586,7 +586,9 @@ for (const marked of [false,true]) test('a manual move of ' +
   const seen=await inspect(cover);
   assert.deepEqual({x:seen.x,y:seen.y},position);
   assert.equal(canvas.creations(),3,'read-only references never clone');
+  const start=resumed.peer.calls().length;
   const response=toolValue(await edit(title.id));
+  if (!marked) assert.equal(resumed.peer.calls().length-start,2,'check the owner during the ancestry read, then write');
   const copy=host.currentPage.children[2];
   assert.equal(response.requiresReadback,true);
   assert.deepEqual(response.protectedCopies,[copy.id]);
@@ -732,6 +734,7 @@ test('one context call reads the sent title and a write verifies it without a se
   host.currentPage.selection = [frame];
   const client = await submit('Enlarge the headline');
   host.currentPage.selection = [];
+  assert.equal((await invokeCanvas(client,{op:'inspect',nodeId:title.id,ancestors:true,checkOwners:[frame.id]})).isError,true);
   const internal = await invokeCanvas(client, {op:'check_delivery',nodeId:frame.id});
   assert.equal(internal.isError,true);
   assert.equal(peer.calls().length,0,'the internal proof API is not a model-facing read');
@@ -739,6 +742,10 @@ test('one context call reads the sent title and a write verifies it without a se
   assert.equal(context.livePartial,false);
   assert.equal(context.live[0].id,frame.id);
   assert.equal(context.live[0].children[0].characters,'Headline');
+  assert.equal(context.nodes[0].name,frame.name);
+  assert.ok(!('name' in context.live[0]));
+  frame.name='Manual rename';
+  assert.equal((await contextOf(client)).live[0].name,'Manual rename');
   const result = toolValue(await invokeCanvas(client, {op:'set',nodeId:title.id,props:{fontSize:32},deliverable:true}));
   assert.equal(result.verified[0].id,title.id);
   assert.equal(result.verified[0].fontSize,32);

@@ -53,6 +53,13 @@ export async function liveContext(target, read) {
       throw Error('未能核对发送时的目标。');
     }
     const live = result.results.map(summary);
+    for (const [i,node] of live.entries()) {
+      const sent = target.node ?? target.nodes[i];
+      if (!sent) continue;
+      for (const key of ['name','x','y','width','height']) {
+        if (node[key] === sent[key]) delete node[key];
+      }
+    }
     const partial = ids.length > live.length || live.some(node =>
       node.truncated || node.textTruncated || node.children?.some(child => child.textTruncated));
     return { ...target, live, livePartial:partial };

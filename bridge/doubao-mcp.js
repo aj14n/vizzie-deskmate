@@ -68,7 +68,7 @@ export const canvasTools = [{
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
 }, {
   name: 'figma_context',
-  description: '发送时的页面、视口、选区；live 为当前图层及子层摘要，信息足够直接按 ID 改稿。livePartial 表示不全，liveCanvas 仅连接状态。传 nodeId 取选中层文字与预览，截断用 text_ranges 续读。',
+  description: '发送时的页面、视口、选区；live 为当前图层及子层摘要，与发送时相同的选中层名称、位置和尺寸省略，信息足够直接按 ID 改稿。livePartial 表示不全，liveCanvas 仅连接状态。传 nodeId 取选中层文字与预览，截断用 text_ranges 续读。',
   inputSchema: { type: 'object', additionalProperties: false, properties: { nodeId: { type: 'string' } } },
   annotations: { readOnlyHint: true },
 }, {
@@ -131,7 +131,7 @@ export async function handleMcp(req,res,body,{context,execute,publish,deliver,ru
       checkActive();
       // The host also understands private requests used to protect changed artwork.
       if (name === 'figma_operations' && Array.isArray(args?.operations) &&
-          args.operations.some(op => !OPERATION_KINDS.includes(op?.op))) {
+          args.operations.some(op => !OPERATION_KINDS.includes(op?.op) || op.checkOwners !== undefined)) {
         throw Error('不支持的画布操作，请检查操作名称。');
       }
       const result=name==='figma_context'?await context(args?.nodeId)

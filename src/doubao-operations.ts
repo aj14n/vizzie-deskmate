@@ -535,6 +535,14 @@ export async function executeOperations(host:PluginAPI,binding:Binding,operation
         for (let parent=n.parent; parent && parent.type!=='PAGE' && parent.type!=='DOCUMENT'; parent=parent.parent) {
           result.ancestorIds.push(parent.id);
         }
+        if (Array.isArray(op.checkOwners) && op.checkOwners.length <= 50) {
+          result.ownerChecks = [];
+          for (const nodeId of op.checkOwners) {
+            if (result.ancestorIds.includes(nodeId)) {
+              result.ownerChecks.push(await checkDelivery({op:'check_delivery',nodeId,version:3}));
+            }
+          }
+        }
       }
       if (op.children && 'children' in n) Object.assign(result, pageOf(n.children, op, 'children', op.preview ? 14 : 200));
       results.push(result);

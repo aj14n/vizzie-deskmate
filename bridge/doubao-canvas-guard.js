@@ -83,9 +83,17 @@ export async function checkOriginals(chat, binding, operations, { read, active, 
   const saved = next.length || targets.size > 1 || recheck.size
     ? Object.values(chat.canvasProofs ?? {}).filter(item => samePage(item, binding))
     : [...targets].map(proofFor).filter(Boolean);
+  let ownerChecks;
   while (saved.length && next.length) {
     const ids = next.splice(0, 100);
-    const result = await read(ids.map(nodeId => ({ op: 'inspect', nodeId, fields: ['id'], ancestors: true })));
+    const reads = ids.map(nodeId => ({ op: 'inspect', nodeId, fields: ['id'], ancestors: true }));
+    // Ask for fresh proofs of matching ancestors in the same trip. Old
+    // panels ignore this hint and still get the normal check_delivery batch.
+    if (targets.size === 1 && !recheck.size && saved.length <= 50 &&
+        saved.every(item => item.signature && proofVersion(item.signature) === 3)) {
+      reads[0].checkOwners = saved.map(item => item.nodeId);
+    }
+    const result = await read(reads);
     active();
     if (!samePage(result, binding) || result.results?.length !== ids.length) throw Error('无法确认图层所在的作品。');
     for (const [i, node] of result.results.entries()) {
@@ -93,6 +101,7 @@ export async function checkOriginals(chat, binding, operations, { read, active, 
       if (!Array.isArray(node.ancestorIds)) throw Error('无法确认图层所在的作品。');
       for (const id of node.ancestorIds) if (proofFor(id)) targets.add(id);
     }
+    if (reads[0].checkOwners) ownerChecks = result.results[0].ownerChecks;
   }
 
   const checks = saved.filter(item => targets.has(item.nodeId) || recheck.has(item.nodeId));
@@ -104,14 +113,19 @@ export async function checkOriginals(chat, binding, operations, { read, active, 
   const changes = [], originals = [];
   for (let i = 0; i < checks.length; i += 50) {
     const batch = checks.slice(i, i + 50);
-    const result = await read(batch.map(({ nodeId, signature }) => {
-      const version = signature ? proofVersion(signature) : 2;
-      return {op:'check_delivery',nodeId,...(version > 1 && {version})};
-    }));
-    active();
-    if (!samePage(result, binding) || result.results?.length !== batch.length) throw Error('无法核对原页面的回读结果。');
+    let proofs = ownerChecks;
+    if (!Array.isArray(proofs) || proofs.length !== batch.length ||
+        batch.some((item, index) => proofs[index]?.id !== item.nodeId)) {
+      const result = await read(batch.map(({ nodeId, signature }) => {
+        const version = signature ? proofVersion(signature) : 2;
+        return {op:'check_delivery',nodeId,...(version > 1 && {version})};
+      }));
+      active();
+      if (!samePage(result, binding) || result.results?.length !== batch.length) throw Error('无法核对原页面的回读结果。');
+      proofs = result.results;
+    }
     batch.forEach((item, index) => {
-      const current = result.results[index];
+      const current = proofs[index];
       const differs = changed(item, current);
       // A legacy comparison must not weaken this turn's approval or write guard.
       const signature = current.guardSignature ?? current.signature;
