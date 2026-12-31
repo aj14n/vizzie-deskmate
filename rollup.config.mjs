@@ -2,10 +2,9 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import svelte from 'rollup-plugin-svelte';
 import resolve from '@rollup/plugin-node-resolve';
-import commonjs from '@rollup/plugin-commonjs';
 import terser from '@rollup/plugin-terser';
 import typescript from '@rollup/plugin-typescript';
-import postcss from 'rollup-plugin-postcss';
+import postcss from 'postcss';
 import cssnano from 'cssnano';
 import autoprefixer from 'autoprefixer';
 import htmlBundle from 'rollup-plugin-html-bundle';
@@ -42,6 +41,19 @@ export default function buildConfigs({ development, outputDir = development?.sta
   return bundles(outputDir, pluginConfigPlugin);
 }
 
+// Both Svelte and the panel stylesheet emit plain CSS, in import order.
+function panelStyles() {
+  const styles = postcss([autoprefixer(), cssnano({ preset: ['default', { colormin: false, svgo: false }] })]);
+  return {
+    name: 'panel-styles',
+    async transform(source, id) {
+      if (!id.endsWith('.css')) return null;
+      const { css } = await styles.process(source, { from: id, map: false });
+      return `import inject from 'style-inject'; inject(${JSON.stringify(css)});`;
+    },
+  };
+}
+
 function bundles(outputDir, pluginConfigPlugin) {
   return [
     {
@@ -61,9 +73,8 @@ function bundles(outputDir, pluginConfigPlugin) {
           dedupe: (id) => id === 'svelte' || id.startsWith('svelte/'),
           extensions: ['.svelte', '.mjs', '.js', '.ts', '.json', '.node'],
         }),
-        commonjs(),
         typescript({ tsconfig: './tsconfig.json', declaration: false }),
-        postcss({ extensions: ['.css'], plugins: [autoprefixer(), cssnano({ preset: ['default', { colormin: false, svgo: false }] })] }),
+        panelStyles(),
         htmlBundle({ template: 'src/template.html', target: outputDir + '/index.html', inline: true }),
         terser(),
       ],
@@ -78,7 +89,6 @@ function bundles(outputDir, pluginConfigPlugin) {
       plugins: [
         pluginConfigPlugin,
         typescript({ tsconfig: './tsconfig.json', sourceMap: false, declaration: false }),
-        commonjs(),
         terser(),
       ],
     },
