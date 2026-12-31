@@ -1658,15 +1658,20 @@ test('malformed and oversized unpaired websocket frames cannot stop the bridge o
   await cancelTurn(request, chat);
 });
 
-test('native account verification rejects changed accounts and keeps probe diagnostics local', async t => {
-  const root = scratch(t, 'vd-account-');
-  const accountFile = path.join(root, 'account');
-  const checks = path.join(root, 'checks');
+async function fakeDoubaoCli(root, script) {
   const windows = process.platform === 'win32';
   const binary = path.join(root, windows ? 'doubao.cmd' : 'doubao');
   const launcher = windows ? path.join(root, 'node_modules', '@bytedance', 'doubao-cli', 'scripts', 'run.cjs') : binary;
   await fs.mkdir(path.dirname(launcher), { recursive: true });
-  await fs.writeFile(launcher, `#!/usr/bin/env node
+  await fs.writeFile(launcher, '#!/usr/bin/env node\n' + script, { mode: 0o755 });
+  return binary;
+}
+
+test('native account verification rejects changed accounts and keeps probe diagnostics local', async t => {
+  const root = scratch(t, 'vd-account-');
+  const accountFile = path.join(root, 'account');
+  const checks = path.join(root, 'checks');
+  const binary = await fakeDoubaoCli(root, `
     if (process.argv[2] !== 'auth' || process.argv[3] !== 'status') process.exit(1);
     require('node:fs').appendFileSync(${JSON.stringify(checks)}, '.');
     const value = require('node:fs').readFileSync(${JSON.stringify(accountFile)}, 'utf8');
@@ -1675,7 +1680,7 @@ test('native account verification rejects changed accounts and keeps probe diagn
       process.stderr.write(value);
       process.exitCode = 1;
     }
-  `, { mode: 0o755 });
+  `);
   await fs.writeFile(accountFile, '1234');
   const diagnostic = 'private-account-probe-fixture';
   const inspected = [], pending = Promise.withResolvers();
@@ -3081,12 +3086,8 @@ test('login can lag behind OS startup without losing pairing, accepting work or 
   const root = scratch(t, 'vd-cold-');
   const token = randomBytes(32).toString('hex');
   await fs.writeFile(path.join(root,'pairing-token'), token);
-  const windows = process.platform === 'win32';
-  const binary = path.join(root, windows ? 'doubao.cmd' : 'doubao');
-  const launcher = windows ? path.join(root,'node_modules','@bytedance','doubao-cli','scripts','run.cjs') : binary;
-  await fs.mkdir(path.dirname(launcher),{recursive:true});
   const flag = path.join(root,'attempted');
-  await fs.writeFile(launcher, `#!/usr/bin/env node
+  const binary = await fakeDoubaoCli(root, `
     const fs = require('node:fs');
     if (!fs.existsSync(${JSON.stringify(flag)})) {
       fs.writeFileSync(${JSON.stringify(flag)}, 'yes');
@@ -3094,7 +3095,7 @@ test('login can lag behind OS startup without losing pairing, accepting work or 
       process.exit(1);
     }
     console.log('User ID: 1234');
-  `, {mode:0o755});
+  `);
   const probe = net.createServer();
   probe.listen(0,'127.0.0.1');
   await once(probe,'listening');
