@@ -12,7 +12,8 @@ import {
 } from '../scripts/prepare-release.mjs';
 import { json, sha256 } from '../scripts/release-archive.mjs';
 import { nodeExecutableSha256 } from '../scripts/package-node.mjs';
-import { scratch, catalogFor } from './doubao-release-fixture.js';
+import { scratch } from './scratch.js';
+import { catalogFor } from './doubao-release-fixture.js';
 import { verifyLegacy, verifyLegacyAsset, verifyPublished } from '../scripts/verify-release.mjs';
 import { bootstrapFiles } from '../src/doubao-bootstrap.js';
 import { releasesPage, stableFeed, VERSION } from '../bridge/doubao-version.js';
@@ -29,7 +30,7 @@ test('public builds reject inherited organization settings and the optional inst
 });
 
 test('production dependencies omit build artifacts and reject local data before compression', async t => {
-  const directory = await scratch(t, 'vd-production-fixture-');
+  const directory = scratch(t, 'vd-production-fixture-');
   const module = path.join(directory, 'example');
   await fs.mkdir(module);
   const local = path.posix.join('/', 'Users', 'fixture', 'docs');

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
-import os from 'node:os';
+import { scratch } from './scratch.js';
 import path from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
@@ -19,8 +19,7 @@ test(
     skip: process.platform !== 'darwin' || process.arch !== 'arm64',
   },
   async (t) => {
-    const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'vd quick setup ')));
-    t.after(() => fs.rm(dir, { recursive: true, force: true }));
+    const dir = await fs.realpath(scratch(t, 'vd quick setup '));
     const home = path.join(dir, 'home');
     await fs.mkdir(home);
     const setup = createSetup();
@@ -149,8 +148,7 @@ cp "$FIXTURE/$file" "$output"
 );
 
 test('missing local modules request a clean repair while authorization stays local and reports no private path', async (t) => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-damaged-'));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const root = scratch(t, 'vd-damaged-');
   const entry = path.join(root, 'scripts', 'setup', 'first-install.mjs');
   await fs.mkdir(path.dirname(entry), { recursive: true });
   await fs.copyFile(new URL('../scripts/setup/first-install.mjs', import.meta.url), entry);

@@ -4,7 +4,7 @@ import {runtime, binding} from './doubao-canvas-fixture.js';
 import {randomUUID} from 'node:crypto';
 import {executeOperations} from '../src/doubao-operations.ts';
 import {checkOriginals, protectOriginals, rememberCanvasProofs} from '../bridge/doubao-canvas-guard.js';
-import {validateTurn} from '../bridge/doubao-server.js';
+import {validateTurn} from '../bridge/doubao-turn-input.js';
 import {figmaContext} from '../bridge/doubao-mcp.js';
 import * as contract from '../bridge/doubao-operation-contract.js';
 

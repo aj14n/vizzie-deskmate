@@ -17,7 +17,7 @@
   import DoubaoMessages from './DoubaoMessages.svelte';
   import { MAX_ASSET_BYTES, MAX_INPUT_BYTES, MAX_SELECTION, initialPermission, isActiveTaskState } from '../../bridge/doubao-operation-contract.js';
   import {
-    beginDelivery, blankSession, canRewind, hasInput, hasSubmission, journalRoute, matchesDraft,
+    beginDelivery, blankSession, canRewind, groupHistory, hasInput, hasSubmission, journalRoute, matchesDraft,
     needsRecovery, pendingInput, prependPage, recentChats, releaseIdleSessions, rememberEvents,
     replaceHistory, retryInput, sessionReplies, setSummary, unconfirmed,
   } from '../doubao-session.js';
@@ -26,7 +26,8 @@
   import { CONNECTOR_PORT } from '../doubao-plugin-config.js';
   import DoubaoSetup from './DoubaoSetup.svelte';
   import DoubaoRecovery from './DoubaoRecovery.svelte';
-  import Button from './Button.svelte';
+  import DoubaoHistory from './DoubaoHistory.svelte';
+  import DoubaoSelection from './DoubaoSelection.svelte';
   import MiniButton from './MiniButton.svelte';
   import IconButton from './IconButton.svelte';
 
@@ -52,19 +53,7 @@
 
   const pluginName = 'Vizzie Deskmate Local 设计同桌';
   const base = `http://localhost:${CONNECTOR_PORT}`;
-  const stateLabels: Record<string, string> = {
-    connecting: '正在准备', running: '处理中', waiting_permission: '等待授权', waiting_input: '等你回答',
-    cancelling: '正在停止', finishing: '处理中', failed: '处理失败', interrupted: '连接中断',
-    cancelled: '已停止',
-  };
   const effortLabels: Record<string, string> = { none: '无', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高' };
-  const layerLabels: Record<string, string> = {
-    FRAME: '画框', COMPONENT: '组件', COMPONENT_SET: '组件集', INSTANCE: '实例', GROUP: '编组',
-    TEXT: '文字', RECTANGLE: '矩形', ELLIPSE: '椭圆', VECTOR: '矢量', SECTION: '分区',
-    LINE: '直线', STAR: '星形', POLYGON: '多边形', BOOLEAN_OPERATION: '布尔图形', TEXT_PATH: '路径文字', SLICE: '切片',
-  };
-
-
   const service = $state(initialConnection());
   const token = $derived(service.token);
   const api = connectorApi(base, service);
@@ -1122,9 +1111,6 @@
   // Keep the closing frame and scroll position without sorting a hidden list on updates.
   const orderedHistory = $derived(drawer ? recentChats(history) : untrack(() => recentChats(history)));
   const historyGroups = $derived.by(() => {
-    const today = new Date().setHours(0,0,0,0);
-    const sorted = orderedHistory.filter(c => c.seq || c.renamed || c.title !== '新对话' || hasInput(sessions[c.id]?.draft));
-    const other = sorted.filter(c => !isActiveTaskState(c.state));
     const local = chatId ? [sessions[''], ...unsent] : unsent;
     const row = (item: Session, reserved = '') => ({
       local: item, reserved, title: item.draft.prompt.trim().slice(0, 36) || item.draft.skill ||
@@ -1134,23 +1120,8 @@
     for (const id of Object.keys(sessions)) {
       if (id !== chatId && pendingFirst(id)) drafts.push(row(sessions[id], id));
     }
-    return [
-      {label:'', items:drafts},
-      {label:'进行中', items:sorted.filter(c => isActiveTaskState(c.state))
-        .sort((a,b) => Number(b.state.startsWith('waiting_')) - Number(a.state.startsWith('waiting_')))},
-      {label:'今天', items:other.filter(c => c.updatedAt >= today)},
-      {label:'更早', items:other.filter(c => c.updatedAt < today)}
-    ].filter(g => g.items.length);
+    return groupHistory(orderedHistory, sessions, drafts);
   });
-
-  function historyTime(time: number) {
-    const date = new Date(time);
-    const pad = (value: number) => String(value).padStart(2,'0');
-    const today = new Date().setHours(0,0,0,0);
-    if (time >= today) return pad(date.getHours()) + ':' + pad(date.getMinutes());
-    if (time >= today - 86400000) return '昨天';
-    return pad(date.getMonth() + 1) + '-' + pad(date.getDate());
-  }
 
   async function editTitle(id: string) {
     renaming = id;
@@ -1379,26 +1350,8 @@
         <DoubaoRun {models} selected={selectedModel} {changeModel} bind:effort {effortLabels}
           permissions={capabilities?.permissionOptions} {permissionModes} {permissionMode} {changePermissionMode} {refresh} close={() => { popover=null; promptInput?.focus(); }} />
       {:else if popover === 'selection'}
-        <div id="selection-popover" class="vd-popover">
-          <div class="vd-popover-head">
-            <div class="vd-popover-title-row">
-              <strong>当前选区 <span style="font:500 10px/1 var(--font-mono);color:var(--vd-faint)">{selectionCount} 个图层</span></strong>
-              {#if capabilities?.detachedSelection}
-                <MiniButton onclick={toggleSelection}>不带选区提问</MiniButton>
-              {/if}
-              <IconButton small icon="close" id="selection-close-btn" label="关闭当前选区" onclick={closePopover} />
-            </div>
-          </div>
-          <div id="selection-list" class="vd-resource-list">
-            {#each selection?.nodes || [] as layer}
-              <div class="vd-resource-row vd-selection-item">
-                <span class="vd-thumb">{#if layer.previewDataUrl}<img src={layer.previewDataUrl} alt="" />{:else}{@html icon('layer')}{/if}</span>
-                <span class="vd-resource-name" title={layer.name}>{layer.name}</span>
-                <small>{layerLabels[layer.type] || layer.type}{#if layer.width != null && layer.height != null} · {Math.round(layer.width)} × {Math.round(layer.height)}{/if}</small>
-              </div>
-            {/each}
-          </div>
-        </div>
+        <DoubaoSelection nodes={selection?.nodes || []} count={selectionCount}
+          detach={capabilities?.detachedSelection ? toggleSelection : undefined} close={closePopover} />
       {/if}
     </div>
     {/if}
@@ -1440,53 +1393,8 @@
     <div id="vd-toast" class="vd-toast" class:vd-hidden={!notice} role="status" aria-atomic="true"><span>{notice?.text}</span></div>
   {/key}
   {#if !accountsHidden && !gate}
-  {#if drawer}<button type="button" id="history-scrim" class="vd-drawer-scrim" aria-label="收起历史对话" tabindex="-1" onclick={closeDrawer}></button>{/if}
-  <aside id="history-drawer" class="vd-history-drawer" aria-label="历史对话" aria-hidden={!drawer} inert={!drawer}
-    class:is-open={drawer} class:is-entering={drawer}>
-    <div class="vd-drawer-head"><strong>历史对话</strong></div>
-    <div class="vd-drawer-new-wrap">
-      <Button id="drawer-new-chat" size="drawer" full icon="plus" disabled={!!openingChat || sending} onclick={newChat}>新对话</Button>
-    </div>
-    <div id="history-list" class="vd-drawer-list vd-scroll">
-      {#each historyGroups as group (group.label)}
-        {#if group.label}<div class="vd-drawer-group-label">{group.label}</div>{/if}
-        {#each group.items as chat (chat.local ?? chat.id)}
-          <div class="vd-drawer-item" class:is-active={chat.id===chatId && !welcome}>
-            {#if drawer && renaming===chat.id}
-              {@render titleInput(chat.id,chat.title)}
-            {:else}
-              {@const title = chat.title}
-              <button type="button" class="vd-drawer-item-main" data-chat-id={chat.id} disabled={!connected || !!openingChat} onclick={() => chat.local ? openHome(chat.local, chat.reserved) : selectChat(chat.id)}>
-                <span class="vd-drawer-item-title" title={title}>{title}</span>
-                {#if !chat.local}
-                <span class="vd-drawer-item-meta">
-                  {#if stateLabels[chat.state]}
-                    {@const working = ['connecting','running','finishing','cancelling'].includes(chat.state)}
-                    <span class={working ? 'vd-work-ring' : 'vd-status-dot'}
-                      class:is-waiting={chat.state.startsWith('waiting_')} class:is-error={['failed','interrupted'].includes(chat.state)}
-                      class:is-stopped={chat.state==='cancelled'} role="img" title={stateLabels[chat.state]} aria-label={stateLabels[chat.state]}>
-                      {#if working}
-                        <svg width="12.6" height="12.6" viewBox="0 0 28 28" aria-hidden="true">
-                          <circle cx="14" cy="14" r="11" pathLength="100" />
-                        </svg>
-                      {/if}
-                    </span>
-                  {/if}
-                  {#if chat.state?.startsWith('waiting_')}<span>{stateLabels[chat.state]}</span>{/if}
-                  <span>{historyTime(chat.updatedAt)}</span>
-                </span>
-                {/if}
-              </button>
-              {#if !chat.local}
-                <IconButton compact class="vd-drawer-rename" label="重命名对话" icon="pencil" onclick={() => editTitle(chat.id)} />
-              {/if}
-            {/if}
-          </div>
-        {/each}
-      {:else}
-        <div class="vd-empty">暂无历史对话</div>
-      {/each}
-    </div>
-  </aside>
+    <DoubaoHistory {drawer} {closeDrawer} {newChat} canOpen={connected && !openingChat} canCreate={!openingChat && !sending}
+      groups={historyGroups} activeId={welcome ? undefined : chatId} {renaming} {titleInput}
+      {editTitle} select={chat => chat.local ? openHome(chat.local, chat.reserved) : selectChat(chat.id)} />
   {/if}
 </main>

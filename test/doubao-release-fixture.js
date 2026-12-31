@@ -64,12 +64,6 @@ export function catalogFor(version, bytes = Buffer.from('connector'), minSupport
   };
 }
 
-export async function scratch(t, prefix = 'vd-test-') {
-  const folder = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
-  t.after(() => fs.rm(folder, { recursive: true, force: true }));
-  return folder;
-}
-
 export async function freePort() {
   for (let attempt = 0; attempt < 20; attempt++) {
     const port = randomInt(20000, 40000);

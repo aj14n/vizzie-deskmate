@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { miniStatus, pixel, skillSeed } from '../src/v7-motion.js';
+import { miniStatus } from '../src/v7-motion.js';
+import { pixel, skillForm, skillSeed } from '../src/v7-skill-art.js';
 
 test('V7 art keys use trimmed, case-sensitive identifiers and whole Unicode code points', () => {
   assert.equal(skillSeed(' sample-banner '), 2680558492);
@@ -36,4 +37,13 @@ test('the compact window returns to idle without declaring completed work', () =
   assert.equal(miniStatus('cancelled').mode, 'idle');
   assert.equal(miniStatus('cancelled').label, '已停止');
   assert.deepEqual(miniStatus(undefined), miniStatus('idle'));
+});
+
+test('all twelve skill motifs supply a complete, ordered set of finite samples', () => {
+  for (let seed = 0; seed < 12; seed++) {
+    const { form } = skillForm(seed);
+    assert.equal(form.length, 2304);
+    assert.ok(form.every(({ x, y, z, order }, i) =>
+      [x, y, z, order].every(Number.isFinite) && (!i || form[i - 1].order <= order)));
+  }
 });

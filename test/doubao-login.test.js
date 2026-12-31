@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import os from 'node:os';
+import { scratch } from './scratch.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { panelLogin, scanLogin } from '../bridge/doubao-login.js';
 
@@ -79,8 +79,7 @@ test('a transient identity failure never opens a QR flow or shows the native dia
 });
 
 test('the CLI supplies a temporary PNG on either desktop launcher and invalid images never leave the host',async t=>{
-  const root=await fs.mkdtemp(path.join(os.tmpdir(),'vd-login-'));
-  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const root = scratch(t, 'vd-login-');
   const binary=path.join(root,'login.cjs'), image=path.join(root,'scan.png');
   await fs.writeFile(binary,`
     if (process.argv.slice(2).join(' ') !== 'login --qr=png') process.exit(1);

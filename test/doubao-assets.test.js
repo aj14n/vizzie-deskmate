@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
-import os from 'node:os';
+import { scratch } from './scratch.js';
 import path from 'node:path';
 import { saveReplyAsset, readStoredAsset, saveAsset, publishImage, assetBytes, prepareInputs, saveInputs } from '../bridge/doubao-assets.js';
 
@@ -11,14 +11,10 @@ async function captureInputs(chat, body) {
 
 const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII=','base64');
 
-async function fileChat(t) {
-  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'vd-assets-'));
-  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
-  return { cwd };
-}
+const fileChat = t => ({ cwd: scratch(t, 'vd-assets-') });
 
 test('selected image is retained independently of source and can be read after metadata restore', async t => {
-  const chat = await fileChat(t);
+  const chat = fileChat(t);
   const node = { id: '1:2', name: 'reference', previewDataUrl: 'data:image/png;base64,' + png.toString('base64') };
   const { selectionImages: [image] } = await captureInputs(chat, { selection: { nodes: [node] } });
   assert.equal(image.nodeId, node.id);
@@ -28,7 +24,7 @@ test('selected image is retained independently of source and can be read after m
 });
 
 test('output publishing rejects outside paths and symlinks and detects altered retained data', async t => {
-  const chat = await fileChat(t), other = await fileChat(t);
+  const chat = fileChat(t), other = fileChat(t);
   const outside = path.join(other.cwd, 'outside.png');
   const link = path.join(chat.cwd, 'link.png');
   await fs.writeFile(outside, png);
@@ -42,7 +38,7 @@ test('output publishing rejects outside paths and symlinks and detects altered r
 });
 
 test('an invalid PNG claim is rejected without rejecting other explicit file formats', async t => {
-  const chat = await fileChat(t);
+  const chat = fileChat(t);
   const selection = { nodes: [] };
   const format = (name, mimeType, value) => ({ name, mimeType, data: Buffer.from(value).toString('base64') });
   const invalid = format('invalid.png', 'image/png', 'arbitrary bytes');
@@ -56,7 +52,7 @@ test('an invalid PNG claim is rejected without rejecting other explicit file for
 });
 
 test('resubmitting an attachment or preview repairs a missing or changed asset at full quota', async t => {
-  const chat = await fileChat(t);
+  const chat = fileChat(t);
   const data = png.toString('base64');
   const attachment = { attachments: [{ name: 'input.png', data }], selection: { nodes: [] } };
   const preview = { selection: { nodes: [{ id: '1:1', name: 'Frame', previewDataUrl: 'data:image/png;base64,' + data }] } };
@@ -74,7 +70,7 @@ test('resubmitting an attachment or preview repairs a missing or changed asset a
 });
 
 test('only an explicit upload makes retained reply bytes eligible as input', async t => {
-  const chat = await fileChat(t);
+  const chat = fileChat(t);
   const [first, second] = await Promise.all(['example.txt', 'copy.csv'].map(name => saveReplyAsset(chat, name, png)));
   assert.equal(first.path, second.path);
   assert.equal((await fs.readdir(path.join(chat.cwd, 'assets'))).length, 1);
@@ -90,7 +86,7 @@ test('only an explicit upload makes retained reply bytes eligible as input', asy
 });
 
 test('file downloads retain the export size allowance and share the per-chat quota', async t => {
-  const chat = await fileChat(t);
+  const chat = fileChat(t);
   const bytes = Buffer.alloc(8 * 1024 * 1024 + 1, 41);
   chat.assets = { prior: { bytes: 256 * 1024 * 1024 - bytes.length } };
   const [first, duplicate] = await Promise.all(['report.bin', 'duplicate.bin'].map(name => saveReplyAsset(chat, name, bytes)));

@@ -266,21 +266,21 @@ test('a forced rollback can be retried once by the paired panel, never by status
     root: info.root, binary: path.join(info.root, 'no-cli'), createUpdater: () => updater,
   });
   try {
-    const read = async () => (await panel.request('/connector-update')).json();
+    const read = () => panel.request.json('/connector-update');
     const failed = await read();
     assert.equal(failed.required, true);
     assert.equal(failed.issue, 'restored');
     const checks = state.checks;
-    assert.equal((await panel.request(route)).status, 405);
-    assert.equal((await panel.request('/connector-update', {})).status, 405);
-    assert.equal((await panel.request(route, {}, { Authorization: 'Bearer wrong' })).status, 401);
-    assert.equal((await panel.request(route, {}, { Origin: 'https://example.invalid' })).status, 403);
+    await panel.request.expect(405, route);
+    await panel.request.expect(405, '/connector-update', {});
+    await panel.request.expect(401, route, {}, { Authorization: 'Bearer wrong' });
+    await panel.request.expect(403, route, {}, { Origin: 'https://example.invalid' });
     const owner = randomUUID();
-    const lease = await (await panel.request('/maintenance', { owner })).json();
+    const lease = await panel.request.json('/maintenance', { owner });
     assert.equal(lease.maintenance, true);
-    assert.deepEqual(await (await panel.request(route, {})).json(), failed);
+    assert.deepEqual(await panel.request.json(route, {}), failed);
     const release = { owner, instanceId: lease.instanceId, active: false };
-    assert.equal((await panel.request('/maintenance', release)).status, 200);
+    await panel.request.expect(200, '/maintenance', release);
     assert.deepEqual(await read(), failed);
     assert.equal(state.checks, checks);
     assert.equal(state.launches.length, 2);

@@ -90,6 +90,24 @@ export function replaceHistory(history, rows, expired) {
 
 export const recentChats = history => [...history.values()].sort((a, b) => b.updatedAt - a.updatedAt);
 
+export function groupHistory(ordered, sessions, drafts) {
+  const midnight = new Date().setHours(0, 0, 0, 0);
+  const waiting = [], running = [], today = [], older = [];
+  for (const chat of ordered) {
+    if (!chat.seq && !chat.renamed && chat.title === '新对话' && !hasInput(sessions[chat.id]?.draft)) continue;
+    if (isActiveTaskState(chat.state)) {
+      (chat.state.startsWith('waiting_') ? waiting : running).push(chat);
+    } else if (chat.updatedAt >= midnight) today.push(chat);
+    else if (chat.updatedAt < midnight) older.push(chat);
+  }
+  return [
+    { label: '', items: drafts },
+    { label: '进行中', items: waiting.concat(running) },
+    { label: '今天', items: today },
+    { label: '更早', items: older },
+  ].filter(group => group.items.length);
+}
+
 export function blankSession() {
   return { events: [], pending: new Map(), state: 'idle', cursor: 0, draft: { prompt: '', attachments: [], answers: new Map() } };
 }

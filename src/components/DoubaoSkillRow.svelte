@@ -1,6 +1,6 @@
 <script lang="ts">
   import { icon } from '../v7-icons.js';
-  import { pixel } from '../v7-motion.js';
+  import { pixel } from '../v7-skill-art.js';
 
   let { item, selected, liked, choose, favorite, compact = true, highlighted = false, preview } = $props();
   let failedIcon = $state('');

@@ -23,9 +23,11 @@ import { mcpConfigFile } from './doubao-mcp-connection.js';
 import { VERSION } from './doubao-version.js';
 import { publicUpdateFailure } from './doubao-update-issues.js';
 import { connectorUpdater } from './doubao-connector-update.js';
-import { CANVAS_PROTOCOL, modifiesCanvas, MAX_SELECTION, selectionTextLimit, initialPermission } from './doubao-operation-contract.js';
+import { CANVAS_PROTOCOL, modifiesCanvas, initialPermission } from './doubao-operation-contract.js';
 import { publishImage, assetBytes, prepareInputs, saveInputs, attachmentBlocks } from './doubao-assets.js';
-import { listReplyFiles, readReplyFile, recordReplyFiles, verifyReplyFile } from './doubao-reply-files.js';
+import { validateTurn, turnFingerprint, turnRecord } from './doubao-turn-input.js';
+import { readChat } from './doubao-chat-read.js';
+import { recordReplyFiles, verifyReplyFile } from './doubao-reply-files.js';
 import { createCanvasBroker, canvasTargetKey, panelId } from './doubao-canvas-broker.js';
 
 import { readElicitation, validateElicitationAnswer } from './doubao-elicitation.js';
@@ -48,8 +50,6 @@ async function readBody(req, limit, message) {
 }
 const equal = (a,b) => { const x=Buffer.from(a||''),y=Buffer.from(b||'');return x.length===y.length&&timingSafeEqual(x,y); };
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
-const jsonDigest = value => sha256(JSON.stringify(value));
-const short = (s,n) => typeof s === 'string' ? s.slice(0,n) : '';
 const mcpStdio = fileURLToPath(new URL('./doubao-mcp-stdio.js', import.meta.url));
 const localOperations = 'vizzie-figma / figma_operations';
 const outerOperations = title => /mcp__[^\s]+__figma_operations/.test(title || '');
@@ -113,37 +113,8 @@ function acpRegistrationFailure(error) {
   if (error.code === -32602) return 'invalid-params';
   return 'acp-error';
 }
-export function validateTurn(body) {
-  if (!validId(body.requestId)) throw Error('这条消息格式有误，请重新打开插件。');
-  if (body.skill && (typeof body.skill !== 'string' || !body.skill.trim())) throw Error('所选技能无效。');
-  if (body.skill && body.skillOffset !== undefined &&
-    (!Number.isSafeInteger(body.skillOffset) || body.skillOffset < 0 || body.skillOffset > body.prompt?.length)) throw Error('技能位置无效。');
-  if (typeof body.prompt !== 'string' || (!body.prompt.trim() && !body.skill && !body.attachments?.length)) throw Error('请先输入消息。');
-  if (body.prompt.length > 32000) throw Error('消息太长，请缩短到 32,000 字符以内。');
-  if (!body.selection || !body.selection.fileKey || !body.selection.pageId || !Array.isArray(body.selection.nodes)) throw Error('未能读取当前 Figma 页面，请在设计文件中重新打开插件。');
-  if (body.selection.nodes.length > MAX_SELECTION || body.selection.total > MAX_SELECTION) {
-    throw Error('最多可选 ' + MAX_SELECTION + ' 个图层。请减少选中的图层再发送。');
-  }
-  const textLimit = selectionTextLimit(body.selection.nodes.length);
-  if (body.selection.nodes.some(node => !node?.id || node.id !== short(node.id,160)) ||
-      body.selection.fileKey !== short(body.selection.fileKey,160) || body.selection.pageId !== short(body.selection.pageId,120)) {
-    throw Error('未能读取完整选区，请重新选择图层再发送。');
-  }
-  if(body.selection.total!==undefined&&(!Number.isSafeInteger(body.selection.total)||body.selection.total!==body.selection.nodes.length))throw Error('未能读取完整选区，请重新选择图层再发送。');
-  const selection={fileKey:short(body.selection.fileKey,160),
-    ...(body.selection.fileName ? {fileName:short(body.selection.fileName,300)} : {}),
-    ...(body.selection.detached===true ? {detached:true} : {}),pageId:short(body.selection.pageId,120),pageName:short(body.selection.pageName,200),
-    nodes:body.selection.nodes.map(n=>({id:n.id,name:short(n.name,300),type:short(n.type,60),width:n.width,height:n.height,x:n.x,y:n.y,...(typeof n.text==='string'?{text:n.text.slice(0,textLimit),textTruncated:n.textTruncated===true||n.text.length>textLimit}:{})}))};
-  if (body.selection.viewport !== undefined) {
-    const { center, bounds, zoom } = body.selection.viewport ?? {};
-    if (![center?.x, center?.y, bounds?.x, bounds?.y, bounds?.width, bounds?.height, zoom].every(Number.isFinite)
-      || bounds.width <= 0 || bounds.height <= 0 || zoom <= 0) throw Error('未能读取当前 Figma 视口，请重新发送。');
-    selection.viewport = { center: { x: center.x, y: center.y },
-      bounds: { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height }, zoom };
-  }
-  if(body.attachments&&(!Array.isArray(body.attachments)||body.attachments.length>8))throw Error('每轮最多 8 个附件。');
-  return selection;
-}
+export { validateTurn };
+
 export async function createDoubaoBridge(options) {
   const server = http.createServer();
   try {
@@ -188,6 +159,11 @@ async function initializeBridge(server, { root, codexBinary, retryStartup = fals
     releaseIdle:()=>!starting && releaseIdle(),
     cliRequired:()=>startupIssue === 'doubao_upgrade' && !codex?.connected,
   });
+  function checkCliUpgrade(error) {
+    if (!needsCliUpdate(error)) return;
+    startupIssue = 'doubao_upgrade';
+    void updater.check().catch(()=>{});
+  }
   const maintaining = () => lease?.expiresAt > Date.now();
   const available = () => !closing && !maintaining();
   const acceptingTurns = () => available() && !updater.status().required;
@@ -650,10 +626,7 @@ async function initializeBridge(server, { root, codexBinary, retryStartup = fals
     if (!canDiscover() || (!force && Date.now() < retryDiscoveryAt)) return;
     recoveringDiscovery = refreshDiscovery().catch(error => {
       if (error.accountIssue) throw error;
-      if (needsCliUpdate(error)) {
-        startupIssue = 'doubao_upgrade';
-        void updater.check().catch(()=>{});
-      }
+      checkCliUpgrade(error);
       if (startupIssue) throw Object.assign(Error('正在等待豆包更新。'), {issue:startupIssue});
       throw Object.assign(Error('豆包尚未就绪，请确认已登录后刷新。'), {issue:'doubao_unavailable'});
     }).finally(() => {
@@ -826,10 +799,7 @@ async function initializeBridge(server, { root, codexBinary, retryStartup = fals
       issue = 'account_changed';
     } catch (error) {
       issue = error.accountIssue || 'account_unavailable';
-      if (needsCliUpdate(error)) {
-        startupIssue = 'doubao_upgrade';
-        void updater.check().catch(()=>{});
-      }
+      checkCliUpgrade(error);
     }
     if (accountIssue !== issue) {
       accountIssue = issue;
@@ -876,17 +846,8 @@ async function initializeBridge(server, { root, codexBinary, retryStartup = fals
     if ((body.agent || 'doubao') !== (chat.agent || 'doubao'))
       return send(409, { error:'当前模型不属于这段对话。' });
     const selection = validateTurn(body);
-    const { requestId, prompt, retryOf, skill, skillOffset, expectedSkillAccount, expectedSkillKey } = body;
-    // Keep field order stable for messages accepted before an upgrade.
-    const fingerprint = jsonDigest({
-      prompt, selection, previews:body.selection.nodes.map(n => n.previewDataUrl || ''),
-      attachments:body.attachments || [], model:body.model || '', effort:body.effort || '',
-      permissionMode:body.permissionMode || '', skill:skill || '',
-      ...(skill && skillOffset ? { skillOffset } : {}),
-      ...(retryOf ? { retryOf } : {}),
-      ...(expectedSkillAccount ? { expectedSkillAccount } : {}),
-      ...(expectedSkillKey ? { expectedSkillKey } : {}),
-    });
+    const { requestId, prompt, retryOf } = body;
+    const fingerprint = turnFingerprint(body, selection);
     const prior = chat.requests[requestId];
     if (prior) {
       if (prior.fingerprint !== fingerprint)
@@ -901,21 +862,10 @@ async function initializeBridge(server, { root, codexBinary, retryStartup = fals
     if (turns.size >= 4) return send(429, { error:'已有 4 个任务在运行，等一个结束后再发送。' });
 
     const files = prepareInputs(chat, isCodex ? { ...body, selection:{ nodes:[] } } : body);
-    const { nodes, ...target } = selection;
-    const attachments = files.filter(file => file.nodeId === undefined)
-      .map(({ id, name, mimeType, bytes }) => ({ id, name, mimeType, bytes:bytes.length, unsaved:true }));
-    const header = {
-      text:prompt, selection:{ ...target, nodes:nodes.map(({ id, name, type }) => ({ id, name, type })) },
-      skill:skill || null,
-      ...(skill && expectedSkillKey ? { skillKey:expectedSkillKey } : {}),
-      ...(skill && skillOffset !== undefined ? { skillOffset } : {}),
-      ...(retryOf ? { retryOf } : {}),
-      ...(attachments.length ? { attachments } : {}),
-    };
-    const title = prompt.trim() || (skill && '/' + skill) || short(body.attachments?.[0]?.name, 36).trim() || '附件';
+    const { header, title } = turnRecord(body, selection, files);
     let accepted;
     try {
-      accepted = owner(chat).accept(chat, requestId, fingerprint, header, title.slice(0, 36));
+      accepted = owner(chat).accept(chat, requestId, fingerprint, header, title);
     } catch {
       return send(507, { error:'消息未发送，无法保存对话。请检查本机存储空间和权限。' });
     }
@@ -1227,34 +1177,11 @@ async function initializeBridge(server, { root, codexBinary, retryStartup = fals
         return send(404,{error:'入口不存在。'});
       }
       if (!native) releaseCached(chat);
-      if (req.method==='GET' && resource === 'files') return send(200,await listReplyFiles(store.root,chat));
-      const file = resource?.match(/^(?:assets|files\/([a-f0-9-]{36}))\/([a-f0-9]{64})$/i);
-      if (req.method==='GET' && file) {
-        const [, requestId, digest] = file;
-        const {asset, bytes} = requestId
-          ? {bytes:await readReplyFile(store.root,chat,requestId,digest)}
-          : await assetBytes(chat,digest);
-        if (!bytes) return send(404,{error:'本轮交付文件已变化或无法读取。'});
-        res.writeHead(200,{'Content-Type':asset?.mimeType || 'application/octet-stream','Content-Length':bytes.length,
-          'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff',
-          ...(!asset || asset.exported ? {'Content-Disposition':'attachment'} : {})});
-        return res.end(bytes);
+      if (req.method === 'GET') {
+        return await readChat({ store, history, chat, resource, params: url.searchParams, res, send });
       }
-      if (req.method === 'GET' && (!resource || resource === 'events')) {
-        const params = url.searchParams;
-        const older = resource && params.has('before');
-        const cursor = Number(params.get(older ? 'before' : 'after'));
-        if (!Number.isSafeInteger(cursor) || cursor < 0) return send(400, { error:'消息位置无效。' });
-        if (older) return send(200, store.page(chat, cursor));
-        const from = Number(params.get('from')), through = Number(params.get('through'));
-        const loaded = Number.isSafeInteger(from) && from > 0 && Number.isSafeInteger(through) && through >= from
-          ? { from, through } : undefined;
-        if (!resource || !cursor) history.schedule(chat);
-        return send(200, resource
-          ? store.updates(chat, cursor, loaded)
-          : store.snapshot(chat, params.get('requestId'), cursor, loaded));
-      }
-      if(req.method==='POST'&&resource==='rename'){
+      if (req.method !== 'POST') return send(404, { error: '入口不存在。' });
+      if (resource === 'rename') {
         const title=typeof body.title==='string'?body.title.trim():'';
         if(!title||title.length>40||/[\x00-\x1f]/.test(title))return send(400,{error:'请输入 1 至 40 个字符的对话名称。'});
         const prior={title:chat.title,renamed:chat.renamed};
@@ -1263,19 +1190,19 @@ async function initializeBridge(server, { root, codexBinary, retryStartup = fals
         catch(error) { Object.assign(chat,prior); throw error; }
         return send(200,{title});
       }
-      if (req.method === 'POST' && resource === 'turn') {
+      if (resource === 'turn') {
         if (res.destroyed) return;
         return acceptTurn(chat, body, send);
       }
       const turn = turns.get(chat.id);
-      if(req.method==='POST'&&resource==='cancel'){
+      if (resource === 'cancel') {
         if(!validId(body?.requestId))return send(409,{error:'无法确认要停止的消息。请重新打开最新版插件再试。'});
         if(body.requestId!==turn?.requestId)return send(409,{error:'这条消息的处理已结束。'});
         stopTurn(turn);
         return send(202,{state:chat.state});
       }
       const prompt = turn && turnActive(chat, turn.requestId) && turn.pending.get(body?.id);
-      if (req.method === 'POST' && resource === 'answer') {
+      if (resource === 'answer') {
         if (prompt?.kind !== 'question') return send(409, { error: '这个提问已失效。' });
         const { action } = body;
         if (!['accept', 'decline', 'cancel'].includes(action)) return send(400, { error: '无效的回答操作。' });
@@ -1284,7 +1211,7 @@ async function initializeBridge(server, { root, codexBinary, retryStartup = fals
           { action, answers: answer?.answers, answerPairs: answer?.answerPairs, ...(action === 'cancel' && { closedByUser: true }) });
         return send(200, { ok: true });
       }
-      if (req.method === 'POST' && resource === 'permission') {
+      if (resource === 'permission') {
         if (prompt?.kind !== 'permission' || !prompt.data.options.some(o => o.optionId === body.optionId))
           return send(409, { error: '这次授权请求已失效。' });
         prompt.resolve({ outcome: 'selected', optionId: body.optionId });

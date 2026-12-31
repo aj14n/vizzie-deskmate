@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, unlink, writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
-import { tmpdir } from 'node:os';
+import { scratch } from './scratch.js';
 import path from 'node:path';
 import test from 'node:test';
 import { compile } from 'svelte/compiler';
@@ -661,8 +661,7 @@ test('bold and table links replace result buttons while code examples retain the
 });
 
 async function fileTurn(t) {
-  const root = await mkdtemp(path.join(tmpdir(), 'vd-reply-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = scratch(t, 'vd-reply-');
   const turn = transcript(undefined, randomUUID());
   const { events, requestId } = turn;
   const id = randomUUID();

@@ -6,13 +6,14 @@ import { zipFiles } from '../scripts/release-archive.mjs';
 import { prepareConnectorRelease } from '../bridge/doubao-release-download.js';
 import { confirmConnectorRelease, fetchConnectorCatalog, validateCatalog } from '../bridge/doubao-update-proof.js';
 import { releasesPage, stableFeed } from '../bridge/doubao-version.js';
-import { scratch, catalogFor, testRelease } from './doubao-release-fixture.js';
+import { scratch } from './scratch.js';
+import { catalogFor, testRelease } from './doubao-release-fixture.js';
 
 const version = '1.2.3';
 const packageBytes = async (extra, change) => zipFiles(await testRelease(version, extra, change));
 
 test('the protected feed is anonymous and fresh, validates the exact tag asset and ignores Latest',async t=>{
-  const directory=await scratch(t), zip=await packageBytes();
+  const directory=scratch(t), zip=await packageBytes();
   const catalog=catalogFor(version,zip);
   const url=releasesPage+'/download/v'+version+'/'+catalog.connector.name;
   const cdn='https://release-assets.githubusercontent.com/fixture';
@@ -59,8 +60,8 @@ test('withdrawals, unavailable or oversized manifests and a target below its req
 });
 
 test('invalid ZIP paths, digests, links, expanded size and insufficient space never leave a partial candidate', async t=>{
-  const directory=await scratch(t);
-  const archive=path.join(await scratch(t),'connector.zip');
+  const directory=scratch(t);
+  const archive=path.join(scratch(t),'connector.zip');
   async function unpack(zip) {
     await fs.writeFile(archive,zip);
     return prepareConnectorRelease(catalogFor(version,zip),directory,archive);
